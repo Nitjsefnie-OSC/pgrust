@@ -1,6 +1,6 @@
 //! D4373: a sort's block past W and G (`SPILL_WORK_WITHIN`: the statement's mapped temp file) is held free at its give and
-//! taken again by the next ask it covers, so a sort's runs share one put copy; a larger ask of its size class unmaps the
-//! free one before it maps anew. One test: it installs the process's spill factory and arms the process-wide pool.
+//! taken again by the next ask of its size class it covers, so a sort's runs share one put copy; a larger ask of its size
+//! class unmaps the free one before it maps anew. One test: it installs the process's spill factory and arms the process-wide pool.
 
 use gravity_driver_rig as common;
 
@@ -89,6 +89,22 @@ fn a_put_block_past_the_grant_is_mapped_once_for_the_asks_it_covers() {
         work_give(ctx, small);
     }
     assert_eq!((put(5 * MIB), maps() - m0, held() - h0), (larger, 3, 6 * MIB), "a free block of another size class stays");
+    unsafe { work_give(ctx, larger) };
+    let index = put(MIB);
+    assert_eq!((index, maps() - m0), (small, 3), "a small ask takes the free block of its own class");
+    let scratch = put(MIB);
+    assert_eq!((maps() - m0, held() - h0), (4, 7 * MIB), "and never the free put block: another small one is mapped");
+    assert_eq!((put(5 * MIB), maps() - m0), (larger, 4), "so the put copy finds its block free");
+    unsafe {
+        work_give(ctx, index);
+        work_give(ctx, scratch);
+    }
+
+    // runs a few bytes apart: the block is mapped a sixteenth of its power of two up and serves them all
+    let run = put(64 * MIB - 344);
+    assert_eq!((maps() - m0, held() - h0), (5, 71 * MIB), "the first run's put copy, mapped up to 64 MiB");
+    unsafe { work_give(ctx, run) };
+    assert_eq!((put(64 * MIB - 40), maps() - m0), (run, 5), "a later run a few bytes longer takes it again");
 
     drop(carved);
     entry.end(exec, false);

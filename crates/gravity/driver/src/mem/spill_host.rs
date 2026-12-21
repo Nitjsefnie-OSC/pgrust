@@ -557,30 +557,37 @@ unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i6
         return 1;
     }
     let n = inner_of(ctx);
-    if let Some(b) = n.bigs.iter_mut().filter(|b| b.0 == 0 && b.2 >= bytes).min_by_key(|b| b.2) {
+    // a sort's own free mapped block serves an ask of its size class only (at least half of it): a run's order index
+    // taking the free put block left the put copy to map a file of the run's bytes again
+    let (bigs, work_maps) = (&mut n.bigs, &n.work_maps);
+    if let Some(b) = bigs.iter_mut().filter(|b| b.0 == 0 && b.2 >= bytes && (b.2 / 2 <= bytes || !work_maps.contains(&b.1))).min_by_key(|b| b.2) {
         b.0 = b.1;
         let p = b.1;
         own_reused(n, p);
         return p as i64;
     }
     let want = bytes.next_multiple_of(8);
+    let mut size = want;
     let mut p = crate::hostimpl::arena::spill_region_within(ctx, want, seal);
     // the permutation's copy past W and G: none, the rows are permuted in place (a temp file of the run's bytes would
     // be a spill PostgreSQL's in-memory sort never makes)
     if p.is_null() && keep {
+        // mapped a sixteenth of its power of two up, so the runs of one sort, a few bytes apart, share a block
+        let class = want.next_multiple_of((want.next_power_of_two() / 16).max(8));
         // a free mapped block too small for this ask, of its size class (at least half of it), is unmapped before the
         // larger one is mapped: the blocks a sort holds free stay at one of each size it has in use at once
         loop {
             let n = inner_of(ctx);
-            let Some(i) = n.bigs.iter().position(|b| b.0 == 0 && b.2 < want && b.2 >= want / 2 && n.work_maps.contains(&b.1)) else { break };
+            let Some(i) = n.bigs.iter().position(|b| b.0 == 0 && b.2 < class && b.2 >= class / 2 && n.work_maps.contains(&b.1)) else { break };
             let stale = n.bigs.swap_remove(i).1;
             n.work_maps.retain(|&m| m != stale);
             crate::hostimpl::arena::unmap_owners(ctx, stale as *mut u8);
         }
-        p = match crate::hostimpl::arena::map_owners(ctx, want) {
+        p = match crate::hostimpl::arena::map_owners(ctx, class) {
             Ok(m) if !m.is_null() => {
                 v4::SPILL_MAPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 inner_of(ctx).work_maps.push(m as usize); // alloc: Exec
+                size = class;
                 m
             }
             Ok(_) => v4::take_unzeroed(ctx, want),
@@ -593,7 +600,7 @@ unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i6
     if p.is_null() {
         return 0;
     }
-    inner_of(ctx).bigs.push((p as usize, p as usize, want)); // alloc: Exec
+    inner_of(ctx).bigs.push((p as usize, p as usize, size)); // alloc: Exec
     p as i64
 }
 

@@ -1,0 +1,100 @@
+# Builds the pgrust image (docker/pgrust/Dockerfile) for linux/amd64 and publishes it to
+# ghcr.io/<owner>/pgrust as <tag> and latest, on a pushed tag v*.
+#
+# Two jobs, so the job that runs the repository's build holds no write token: `build` compiles the
+# image and hands it over as an artifact; `publish` loads that artifact and pushes it, and runs
+# nothing from the repository.
+name: docker image
+
+on:
+  push:
+    tags: ['v*']
+
+# Without an explicit block the token inherits the repository default, which can be read/write.
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    # A release build of the whole workspace (thin LTO, one codegen unit) from an empty cache.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The hosted runner ships about 14 GiB free; the cargo target directory alone needs about 10.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af > /dev/null
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build id
+        run: echo "BUILD_ID=${GITHUB_SHA::10}" >> "$GITHUB_ENV"
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/pgrust/Dockerfile
+          build-args: |
+            PGRUST_BUILD_ID=${{ env.BUILD_ID }}
+          tags: pgrust:built
+          outputs: type=docker,dest=${{ runner.temp }}/pgrust-image.tar
+
+      # The image as it will ship: initialise a cluster, start, and answer a query over TCP.
+      - name: Smoke test
+        run: |
+          docker load -i "$RUNNER_TEMP/pgrust-image.tar"
+          docker run -d --name smoke -e POSTGRES_PASSWORD=smoke pgrust:built
+          for _ in $(seq 1 60); do
+            docker exec smoke psql -U postgres -d postgres -Atqc 'select 1' > /dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec -e PGPASSWORD=smoke smoke psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc \
+            'create table t (a int primary key, b text); insert into t select g, g::text from generate_series(1, 1000) g; update t set b = b || a where a % 2 = 0; select count(*), sum(length(b)) from t; select version()'
+          docker logs smoke 2>&1 | tail -20
+          docker rm -fv smoke
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgrust-image
+          path: ${{ runner.temp }}/pgrust-image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pgrust-image
+          path: ${{ runner.temp }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pgrust"
+          docker load -i "$RUNNER_TEMP/pgrust-image.tar"
+          for tag in "$GITHUB_REF_NAME" latest; do
+            docker tag pgrust:built "$image:$tag"
+            docker push "$image:$tag"
+          done

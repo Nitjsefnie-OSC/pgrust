@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1.7
+#
+# pgrust on Debian 13 "trixie" (glibc), the base of the official postgres:18 image.
+#
+#   docker build -f docker/pgrust/Dockerfile -t pgrust .
+#
+# Stages:
+#   build    Debian + the C/C++ build dependencies + the Rust toolchain rust-toolchain.toml pins,
+#            then cargo build of postgres, initdb and psql
+#   runtime  debian:trixie-slim with the three binaries, their share/ directory and an entrypoint
+#            that honours the official postgres image's main environment variables
+#
+# Build args:
+#   RUST_VERSION    must match rust-toolchain.toml
+#   CARGO_PROFILE   release (default) | fast-profile (no LTO, faster to build) | dist (fat LTO)
+#   PGRUST_BUILD_ID short commit stamped into version(); .git is not in the build context
+#
+# Native builds only: the image is built on a runner of its own architecture.
+
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+FROM ${DEBIAN_IMAGE} AS build
+ARG RUST_VERSION=1.96.0
+# perl + make: vendored OpenSSL's Configure. libre2-dev pulls libabsl-dev; pkg-config resolves both.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential perl pkg-config ca-certificates curl libre2-dev libabsl-dev; \
+    rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    CARGO_TERM_COLOR=never
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain "${RUST_VERSION}"; \
+    rustc --version; cargo --version
+ARG CARGO_PROFILE=release
+ARG PGRUST_BUILD_ID=""
+ENV PGRUST_BUILD_ID=${PGRUST_BUILD_ID}
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,id=pgrust-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=pgrust-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=pgrust-target,target=/src/target \
+    set -eux; \
+    cargo build --locked --profile "${CARGO_PROFILE}" -p main_main -p initdb -p psql; \
+    mkdir -p /out/bin; \
+    cp "target/${CARGO_PROFILE}/postgres" "target/${CARGO_PROFILE}/initdb" "target/${CARGO_PROFILE}/psql" /out/bin/; \
+    cp -a "target/${CARGO_PROFILE}/share" /out/bin/share; \
+    /out/bin/postgres --version; ldd /out/bin/postgres
+
+FROM ${DEBIAN_IMAGE} AS runtime
+# uid and gid 999: the official postgres image's, so a data volume moves between the two.
+RUN set -eux; \
+    groupadd -r -g 999 postgres; \
+    useradd -r -u 999 -g postgres -d /var/lib/postgresql -s /bin/bash postgres; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libre2-11 libstdc++6 tzdata gosu; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /var/lib/postgresql/data /var/run/postgresql /docker-entrypoint-initdb.d; \
+    chown -R postgres:postgres /var/lib/postgresql /var/run/postgresql; \
+    chmod 3777 /var/run/postgresql
+COPY --from=build /out/bin /usr/local/pgrust/bin
+COPY --chmod=0755 docker/pgrust/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN for b in postgres initdb psql; do ln -s /usr/local/pgrust/bin/$b /usr/local/bin/$b; done \
+ && /usr/local/bin/postgres --version
+
+# RUST_MIN_STACK: the deep-recursion headroom the README asks for on threads; the entrypoint raises
+# the main thread's stack up to the container's hard RLIMIT_STACK.
+# PGHOST: pgrust's psql defaults to /tmp, the official image's clients to /var/run/postgresql.
+ENV PGDATA=/var/lib/postgresql/data \
+    PGHOST=/var/run/postgresql \
+    RUST_MIN_STACK=33554432 \
+    LANG=C.UTF-8
+
+VOLUME /var/lib/postgresql/data
+STOPSIGNAL SIGINT
+EXPOSE 5432
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=6 \
+    CMD psql -U "${POSTGRES_USER:-postgres}" -d postgres -Atqc 'select 1' || exit 1
+ENTRYPOINT ["docker-entrypoint.sh"]
+CMD ["postgres"]

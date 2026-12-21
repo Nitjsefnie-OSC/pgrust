@@ -1,13 +1,16 @@
-# Builds the pgrust image (docker/pgrust/Dockerfile) for linux/amd64 and publishes it to
-# ghcr.io/<owner>/pgrust as <tag> and latest, on a pushed tag v*.
+# Builds the pgrust image (docker/pgrust/Dockerfile) for linux/amd64 on every pushed branch and
+# tag v*. Every run keeps the release binaries as the artifact `pgrust-bin`; a tag also publishes
+# the image to ghcr.io/<owner>/pgrust as <tag> and latest.
 #
 # Two jobs, so the job that runs the repository's build holds no write token: `build` compiles the
 # image and hands it over as an artifact; `publish` loads that artifact and pushes it, and runs
 # nothing from the repository.
 name: docker image
 
+# `main` mirrors upstream and carries no copy of this file, so it never runs.
 on:
   push:
+    branches: ['**']
     tags: ['v*']
 
 # Without an explicit block the token inherits the repository default, which can be read/write.
@@ -64,7 +67,23 @@ jobs:
           docker logs smoke 2>&1 | tail -20
           docker rm -fv smoke
 
+      # postgres, initdb, psql and share/ as the image holds them, for a host with the image's libraries.
+      - name: Extract the binaries
+        run: |
+          id="$(docker create pgrust:built)"
+          docker cp "$id:/usr/local/pgrust/bin" "$RUNNER_TEMP/pgrust-bin"
+          docker rm "$id"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/pgrust-bin.tar.gz" pgrust-bin
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgrust-bin
+          path: ${{ runner.temp }}/pgrust-bin.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
         with:
           name: pgrust-image
           path: ${{ runner.temp }}/pgrust-image.tar
@@ -74,6 +93,7 @@ jobs:
   publish:
     name: publish
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

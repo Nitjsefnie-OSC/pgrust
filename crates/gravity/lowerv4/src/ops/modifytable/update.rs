@@ -252,7 +252,7 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
     let gx = px.gx;
     let p = &gx.pipelines()[k];
     let node = p.node_id;
-    let (relid, routed, built) = admit(gx, k, w, px.arena);
+    let (relid, routed, built, lazy) = admit(gx, k, w, px.arena);
     // write.transition (M4-TRIG): the host fires a firing (or unknown) trigger set (hosts trigger*.rs). The trigger plan's make
     // declares it (ProtoKind::Transition) and refuses by name what the host does not fire. NotBuilt(write.transition) until M4-TRIG
     // registers it. Its step is the identity, so it is made and not lowered.
@@ -305,7 +305,10 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
     // M4-RET R4a: RETURNING OLD reads the version each UPDATE replaced, which the host fetches (no fetch otherwise)
     let plan = if w.returning.is_some() && w.old_new.old { plan.with_old() } else { plan };
     let plan = crate::ops::modifytable::ret_sys::sys_update(w, plan); // D774: RETURNING's system columns, the host's
-    let (loc, tid) = locate(px, node, w, built); // D838: a hashed target's junk ctid (write/update_built.rs)
+    let (loc, tid) = match lazy {
+        Some(false) => super::update_built::locate_junk(px, node, w),
+        _ => locate(px, node, w, built), // D838: a hashed target's junk ctid (write/update_built.rs)
+    };
     let decl = RowOpDecl { op: WRITE_UPDATE, relid, natts, plan, loc, conflict: false };
     (super::rowop_step::make_op(px, k, decl), cells, tid, None)
 }
@@ -334,7 +337,7 @@ impl EndMech for UpdateEnd<'_> {
 
 /// Every refusal by name of the module doc; the target relation when the UPDATE serves, and for a write of several result
 /// relations the arm's own target's range table index with the plan write.route routed over every target.
-fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, a: ArenaRef) -> (u32, Option<(u32, WritePlan)>, Option<usize>) {
+fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, a: ArenaRef) -> (u32, Option<(u32, WritePlan)>, Option<usize>, Option<bool>) {
     let p = &gx.pipelines()[k];
     let node = p.node_id;
     let several = w.targets.len() > 1;
@@ -418,6 +421,11 @@ fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, a: ArenaRef) -> (u32, Opt
         Source::Const => crate::ops::shared::dummy::dummy(gx, k, p.ops.len()),
         _ => false,
     };
+    // LAZY-RECHECK (lazy.rs): whatever the shape, with no recheck: the position the driving scan's locator over the
+    // target's own scan (`Some(true)`), else the junk ctid
+    if crate::ops::modifytable::lazy::takes(gx, k) {
+        return (relid, None, None, Some(crate::ops::modifytable::lazy::own(gx, k, w)));
+    }
     let arm = |o: &Op<'_>| several && matches!(o, Op::Append(AppendDesc::Arm { .. }));
     // D1933B: or the target's scan the inner of one nested loop (write/nest_write.rs `dml`: its view index)
     let nest = if !own && !several { crate::ops::modifytable::nest_write::dml(gx, k, w, node) } else { None };
@@ -461,7 +469,7 @@ fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, a: ArenaRef) -> (u32, Opt
     if w.returning.is_none() && p.ops.iter().skip_while(|o| !matches!(o, Op::Write(_))).nth(1).is_some() {
         crate::refuse!(node, Reason::Bug { payload: "an UPDATE with an op after its write and no RETURNING" });
     }
-    (relid, routed.map(|r| (r.0, r.2)), built)
+    (relid, routed.map(|r| (r.0, r.2)), built, None)
 }
 
 /// H-e (c): an UPDATE through a partitioned root whose row may leave its leaf gets its destinations (write.route's

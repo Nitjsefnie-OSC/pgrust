@@ -47,6 +47,19 @@ pub(crate) fn make_end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMe
     let Some(w) = p.ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }) else {
         crate::refuse!(node, Reason::Bug { payload: "write.lock's DELETE end without its write op" })
     };
+    // LAZY-RECHECK (lazy.rs): the row op at the driving scan's locator or the junk ctid, with no recheck
+    if super::lazy::takes(gx, k) {
+        if w.returning.is_some() {
+            return super::returning::make_end(px, k);
+        }
+        let plan = match &w.route {
+            Some(r) if w.members.has(Member::Route) || w.members.has(Member::Targets) => w.plan.copy_in(px.arena).with_route(px.arena, r.root_relid, &[]),
+            _ => w.plan.copy_in(px.arena),
+        };
+        let (loc, tid) = if super::lazy::own(gx, k, w) { locate(px, node, w, None) } else { super::update_built::locate_junk(px, node, w) };
+        let op = super::rowop_step::make_op(px, k, RowOpDecl { op: WRITE_DELETE, relid: w.plan.target_rel, natts: 0, plan, loc, conflict: false });
+        return mcx::pg_box_dyn!(px.mcx(), BuiltEnd { op, tid, node, union: None, epq: None } => dyn EndMech + 'g);
+    }
     // DELETE-UNION: the rows of a settled union of several result relations' scans (`union_end`)
     if let Some(end) = union_end(px, k, w, node) {
         return end;

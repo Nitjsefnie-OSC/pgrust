@@ -142,6 +142,10 @@ pub(crate) fn cte_in_ir(gx: &Gx<'_, '_>, k: usize) -> bool {
 }
 
 pub(crate) fn in_ir(gx: &Gx<'_, '_>, k: usize) -> bool {
+    // LAZY-RECHECK (lazy.rs): a write that fails at a recheck rechecks nowhere
+    if super::lazy::takes(gx, k) {
+        return false;
+    }
     let p = &gx.pipelines()[k];
     let Some((j, w)) = p.ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None }) else { return false };
     if p.desc.produces().is_none() {

@@ -56,6 +56,8 @@ plans/regress-full/random-014.plan	p4	on-demand
 plans/regress-full/random-015.plan	p4	on-demand
 plans/regress-full/random-016.plan	p4	on-demand
 plans/regress-full/returning-005.plan	p2	subhash-set
+plans/regress-full/returning-006.plan	p2	subhash-set
+plans/regress-full/returning-007.plan	p2	subhash-set
 plans/regress-full/rowtypes-033.plan	p1	pulled
 plans/regress-full/rowtypes-037.plan	p1	pulled
 plans/regress-full/select-006.plan	p3	on-demand

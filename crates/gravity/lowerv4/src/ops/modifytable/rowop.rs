@@ -94,7 +94,10 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
     // a join; M4-MERGE R2), an INSERT never rechecks; Append arms beside their siblings (write.route, M4-ROUTE R2) read none
     let w = p.ops.get(wi).and_then(|o| if let Op::Write(w) = o { Some(w) } else { None });
     let mut epq_ir = false;
+    let lazy = super::lazy::takes(px.gx, k);
     let marks = match plan.cmd {
+        // LAZY-RECHECK (lazy.rs): no marks; the row op fails at a recheck
+        Cmd::Update | Cmd::Delete if lazy => Marks::none(px.mcx()),
         // V4R-353, D886: a write into a view never rechecks (its INSTEAD OF triggers are the write: no heap version, no
         // EvalPlanQual; hosts view_write never answers Recheck): its marks are never read
         Cmd::Update | Cmd::Delete | Cmd::Merge if w.is_some_and(|w| w.members.has(gravity_decompose::ops::shared::modifytable::Member::TargetView)) => Marks::none(px.mcx()),
@@ -210,7 +213,8 @@ pub(crate) fn cte_write_alone(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &gravi
     let insert = w.cmd == Cmd::Insert && w.checks.is_empty() && w.merge.is_none();
     let in_ir = matches!(w.cmd, Cmd::Update | Cmd::Delete) && w.checks.is_empty() && gx.cte_write(k) && super::rowop_epq::in_ir(gx, k);
     let merge_inserts = w.cmd == Cmd::Merge && gx.cte_write(k) && w.on_conflict.is_none() && w.merge.as_ref().is_some_and(super::merge::nm::insert_only);
-    insert || in_ir || super::merge::epq::beside(gx, k, w) || merge_inserts
+    // LAZY-RECHECK (lazy.rs): or a write that fails at a recheck, which never stops for one either
+    insert || super::lazy::takes(gx, k) || in_ir || super::merge::epq::beside(gx, k, w) || merge_inserts
 }
 
 fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
@@ -237,7 +241,8 @@ fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let cte_merge_inserts = |k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| w.cmd == Cmd::Merge && gx.cte_write(k) && w.on_conflict.is_none() && w.merge.as_ref().is_some_and(super::merge::nm::insert_only);
     gx.pipelines().iter().enumerate().all(|(k, p)| {
         p.ops.iter().all(|o| match o {
-            Op::Write(w) => insert(w) || cte_rechecks_in_ir(k, w) || own_copies(k, w) || merge_inserts(k, w) || cte_merge_in_ir(k, w) || cte_merge_inserts(k, w),
+            // LAZY-RECHECK (lazy.rs): or a write that fails at a recheck
+            Op::Write(w) => insert(w) || super::lazy::takes(gx, k) || cte_rechecks_in_ir(k, w) || own_copies(k, w) || merge_inserts(k, w) || cte_merge_in_ir(k, w) || cte_merge_inserts(k, w),
             // D3488 CTECLAIM: or a writing CTE's job-queue claim, its lock and its write each rechecked in its own IR
             // D3507: or CTELOCK's claim beside the statement's write and data-modifying CTEs' writes rechecking in
             // their IR

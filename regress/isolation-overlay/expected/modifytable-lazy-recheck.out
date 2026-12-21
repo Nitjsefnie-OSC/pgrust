@@ -1,0 +1,67 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s3p s1c s2c
+step s3p: EXPLAIN (COSTS OFF) UPDATE lz_t SET v = v + 1 FROM lz_a a, lz_c c WHERE c.id = a.chat AND a.k = lz_t.k AND c.tid = lz_t.id;
+QUERY PLAN                                              
+--------------------------------------------------------
+Update on lz_t                                          
+  ->  Merge Join                                        
+        Merge Cond: ((c.id = a.chat) AND (lz_t.k = a.k))
+        ->  Sort                                        
+              Sort Key: c.id, lz_t.k                    
+              ->  Merge Join                            
+                    Merge Cond: (lz_t.id = c.tid)       
+                    ->  Sort                            
+                          Sort Key: lz_t.id             
+                          ->  Seq Scan on lz_t          
+                    ->  Sort                            
+                          Sort Key: c.tid               
+                          ->  Seq Scan on lz_c c        
+        ->  Sort                                        
+              Sort Key: a.chat, a.k                     
+              ->  Seq Scan on lz_a a                    
+(16 rows)
+
+step s1c: COMMIT;
+step s2c: COMMIT;
+
+starting permutation: s2u s2c s1c s3sel s3row
+step s2u: UPDATE lz_t SET v = v + 1 FROM lz_a a, lz_c c WHERE c.id = a.chat AND a.k = lz_t.k AND c.tid = lz_t.id;
+step s2c: COMMIT;
+step s1c: COMMIT;
+step s3sel: SELECT count(*), sum(v), count(*) FILTER (WHERE v > 0) FROM lz_t;
+count|sum|count
+-----+---+-----
+ 5000|400|  400
+(1 row)
+
+step s3row: SELECT id, k, v FROM lz_t WHERE id IN (9, 10, 11) ORDER BY id;
+id| k|v
+--+--+-
+ 9| 9|1
+10|10|1
+11|11|1
+(3 rows)
+
+
+starting permutation: s1u s2u s1c s2c s3sel s3row
+step s1u: UPDATE lz_t SET v = v + 100 WHERE id = 10;
+step s2u: UPDATE lz_t SET v = v + 1 FROM lz_a a, lz_c c WHERE c.id = a.chat AND a.k = lz_t.k AND c.tid = lz_t.id; <waiting ...>
+step s1c: COMMIT;
+step s2u: <... completed>
+ERROR:  gravity: could not recheck a concurrently updated row (kind 8: this plan shape's EvalPlanQual recheck is not served)
+step s2c: COMMIT;
+step s3sel: SELECT count(*), sum(v), count(*) FILTER (WHERE v > 0) FROM lz_t;
+count|sum|count
+-----+---+-----
+ 5000|100|    1
+(1 row)
+
+step s3row: SELECT id, k, v FROM lz_t WHERE id IN (9, 10, 11) ORDER BY id;
+id| k|  v
+--+--+---
+ 9| 9|  0
+10|10|100
+11|11|  0
+(3 rows)
+

@@ -94,7 +94,40 @@ pub fn lower_graph<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p>,
 /// D2597: inside `facts::order::lowering`, so a statement that acts keeps its raising folds in plan order and a licensed
 /// one's float folds raise wherever an input order could overflow.
 pub(crate) fn lower_in<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p>, facts: &dyn Facts, catalog: &dyn Catalog<'p>, plan: &mut dyn WordPlan<'p>, opts: gravity_lower::LowerOpts, diag: Option<&mut frame::diag::Report>) -> gravity_lower::Result<Lowered> {
-    gravity_decompose::facts::order::lowering(graph, || memo::scoped(graph, || lower_scoped(arena, mcx, graph, facts, catalog, plan, opts, diag)))
+    // the retry lowers over the word plan as it came: only one that came empty goes back to that
+    let retry = plan.nwords() == 0 && ops::modifytable::lazy::applies(graph);
+    let mut diag = diag;
+    let first = gravity_decompose::facts::order::lowering(graph, || memo::scoped(graph, || lower_scoped(arena, mcx, graph, facts, catalog, plan, opts, diag.as_deref_mut(), false)));
+    let named = |r: Refusal| {
+        if !matches!(r.reason, Reason::NotBuilt { .. } | Reason::Interrupted) {
+            eprintln!("gravity lowerv4: refused node={} {}", r.node, r.reason);
+        }
+        r.to_seam()
+    };
+    match first {
+        // LAZY-RECHECK (ops/modifytable/lazy.rs): a refused statement that writes is lowered again with every UPDATE /
+        // DELETE it serves so run without a recheck; refused again, the first refusal is the statement's
+        Err(r) if retry && matches!(r.reason, Reason::Shape { .. } | Reason::NotBuilt { .. }) && plan.reset() => {
+            let again = gravity_decompose::facts::order::lowering(graph, || memo::scoped(graph, || lower_scoped(arena, mcx, graph, facts, catalog, plan, opts, None, true)));
+            match again {
+                Ok(l) => {
+                    fires::fire("write.lazy_recheck"); // shapecheck fire signal: a refused write statement served with no recheck
+                    // the all-blockers mode reports as the mode-off lowering ends: a served statement has no blocker
+                    if let Some(report) = diag {
+                        *report = frame::diag::Report::default();
+                    }
+                    Ok(l)
+                }
+                Err(again) => {
+                    if !matches!(again.reason, Reason::Interrupted) {
+                        eprintln!("gravity lowerv4: refused again with no recheck node={} {}", again.node, again.reason);
+                    }
+                    Err(named(r))
+                }
+            }
+        }
+        other => other.map_err(named),
+    }
 }
 
 /// D1752 / D3437: the graph's pipelines in program order (frame/mechs.rs `arm_order` over drain/arms.rs `arm_runs`),
@@ -110,7 +143,8 @@ pub fn program_order<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p
     })
 }
 
-fn lower_scoped<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p>, facts: &dyn Facts, catalog: &dyn Catalog<'p>, plan: &mut dyn WordPlan<'p>, opts: gravity_lower::LowerOpts, diag: Option<&mut frame::diag::Report>) -> gravity_lower::Result<Lowered> {
+fn lower_scoped<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p>, facts: &dyn Facts, catalog: &dyn Catalog<'p>, plan: &mut dyn WordPlan<'p>, opts: gravity_lower::LowerOpts, diag: Option<&mut frame::diag::Report>, lazy: bool) -> Result<Lowered, Refusal> {
+    memo::write(memo::key_of(&graph.pipelines), |m| m.lazy = lazy);
     let over = crate::ops::group::regroup::regroup(arena, mcx, graph, facts, catalog); // D1210: the pair groups the pair set cannot hold, re-declared
     let gx = graph::Gx { graph, facts, catalog, over: over.as_ref(), mcx };
     crate::rerun::params::supply(&gx, plan); // M8 L0-w: every executor parameter's word, in both modes
@@ -133,11 +167,5 @@ fn lower_scoped<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p>, fa
         }
         l.descs.no_cache |= lists || hold;
         l
-    })
-    .map_err(|r| {
-        if !matches!(r.reason, Reason::NotBuilt { .. } | Reason::Interrupted) {
-            eprintln!("gravity lowerv4: refused node={} {}", r.node, r.reason);
-        }
-        r.to_seam()
     })
 }

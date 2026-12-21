@@ -56,8 +56,9 @@ pub(crate) fn make_op<'g>(px: &mut Px<'g, '_>, k: usize, d: RowOpDecl) -> PgBox<
     // `Writer::sys_off`); `cells` hands them after the written row's
     let sys = wants_sys.then(|| shared_sys(px, &site, d.relid, SYS_CELLS, false));
     let fed = crate::ops::modifytable::rowop_sub::fed(px, k, node);
-    let epq = super::rowop_epq::in_ir(px.gx, k);
-    mcx::pg_box_dyn!(px.mcx(), RowOpStep { op: d.op, relid: d.relid, natts: d.natts, site, loc: d.loc, conflict, old, old_n, sys, node, write_node, marks, fed, epq, nothing } => dyn RowOpMech + 'g)
+    let lazy = super::lazy::takes(px.gx, k);
+    let epq = !lazy && super::rowop_epq::in_ir(px.gx, k);
+    mcx::pg_box_dyn!(px.mcx(), RowOpStep { op: d.op, relid: d.relid, natts: d.natts, site, loc: d.loc, conflict, old, old_n, sys, node, write_node, marks, fed, epq, nothing, lazy } => dyn RowOpMech + 'g)
 }
 
 struct RowOpStep<'g> {
@@ -83,6 +84,8 @@ struct RowOpStep<'g> {
     epq: bool,
     /// An INSERT ... ON CONFLICT DO NOTHING whose skipped rows are its conflicts (EXPLAIN ANALYZE counts them).
     nothing: bool,
+    /// LAZY-RECHECK (lazy.rs): WRITE_RECHECK stops the statement with `UNSUPPORTED_RECHECK`, no site named.
+    lazy: bool,
 }
 
 impl RowOpMech for RowOpStep<'_> {
@@ -195,6 +198,7 @@ impl RowOpMech for RowOpStep<'_> {
         b.switch_to(l_rc);
         // G2(c): or the row's own relation's feed site, per row (`RowOpRow::rel`)
         let rs = match (r.rel, rsite) {
+            _ if self.lazy => b.iconst(Type::I64, unsupported(gravity_abi::status::UNSUPPORTED_RECHECK)),
             (Some((_, code)), Some(_)) => code,
             _ => rsite.map_or(uns, |s| b.iconst(Type::I64, recheck(s))),
         };

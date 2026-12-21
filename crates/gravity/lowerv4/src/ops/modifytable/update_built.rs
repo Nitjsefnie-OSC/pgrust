@@ -139,6 +139,13 @@ pub(crate) fn locate(px: &Px<'_, '_>, node: i32, w: &WriteDesc<'_>, built: Optio
     (LocFrom::JunkCtid { site }, Some((col, tf)))
 }
 
+/// LAZY-RECHECK (lazy.rs): the junk ctid alone, of a write that names no site to recheck (the row op never reads it).
+pub(crate) fn locate_junk(px: &Px<'_, '_>, node: i32, w: &WriteDesc<'_>) -> (LocFrom, Tid) {
+    let col = w.targets[0].junk_col;
+    let Some(tf) = typefacts::facts_of(px.gx.facts, TIDOID).filter(|_| col > 0) else { crate::refuse!(node, Reason::Bug { payload: "a lazily rechecked target without its ctid junk column" }) };
+    (LocFrom::JunkCtid { site: 0 }, Some((col, tf)))
+}
+
 /// The target's junk ctid `(datum, valid)` (a NULL ctid: the row op's unsupported), none over its own scan.
 pub(crate) fn junk_tid(t: &Tid, node: i32, b: &mut FunctionBuilder<'_>, env: &mut Env, at: &RowVals) -> Option<(Value, Value)> {
     let (col, tf) = t.as_ref()?;

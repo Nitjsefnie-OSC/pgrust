@@ -413,8 +413,10 @@ pub(crate) fn make_delete<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<
     };
     // D882: a target hashed on a join's build side is deleted at its junk ctid, as write.lock's end (write/delete_built.rs)
     // D1933B: or the inner of one nested loop (write/nest_write.rs `dml`), as write.lock's end admits it
-    let built = if w.targets.len() > 1 { None } else { crate::ops::modifytable::nest_write::dml(gx, k, w, node).or_else(|| crate::ops::modifytable::merge::admit::built_target(gx, k, w)) };
-    let (loc, tid) = crate::ops::modifytable::update_built::locate(px, node, w, built);
+    // LAZY-RECHECK (lazy.rs): the driving scan's locator or the junk ctid, no form asked
+    let lazy = super::lazy::takes(gx, k);
+    let built = if w.targets.len() > 1 || lazy { None } else { crate::ops::modifytable::nest_write::dml(gx, k, w, node).or_else(|| crate::ops::modifytable::merge::admit::built_target(gx, k, w)) };
+    let (loc, tid) = if lazy && !super::lazy::own(gx, k, w) { crate::ops::modifytable::update_built::locate_junk(px, node, w) } else { crate::ops::modifytable::update_built::locate(px, node, w, built) };
     let decl = RowOpDecl { op: WRITE_DELETE, relid, natts: natts as u16, plan, loc, conflict: false };
     let op = super::rowop_step::make_op(px, k, decl);
     ret.stored = super::ret_stored::of(px, k, w, node);

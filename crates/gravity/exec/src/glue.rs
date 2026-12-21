@@ -239,6 +239,8 @@ fn pg_error_of(e: Error) -> Box<PgError> {
             },
         },
         Error::BadReturn(x) => internal(&format!("gravity: bad kernel return {x}")), // alloc: Cold
+        // a retryable failure, as REPEATABLE READ's: the statement ran over a plan whose recheck is not served
+        Error::Unsupported(k) if k == gravity_abi::status::UNSUPPORTED_RECHECK => Box::new(PgError::error(unsupported_message(k)).with_sqlstate(types_error::ERRCODE_T_R_SERIALIZATION_FAILURE).with_hint("Retry the statement.".to_string())), // alloc: Cold
         Error::Unsupported(k) => internal(&unsupported_message(k)), // alloc: Cold
         Error::Recheck(s) => internal(&format!("gravity: unhandled recheck at site {s}")), // alloc: Cold
         Error::BuildWait(b) => internal(&format!("gravity: unhandled lazy build wait for pipeline {b}")), // alloc: Cold
@@ -323,6 +325,9 @@ pub fn unsupported_message(k: u8) -> String {
     }
     if k == gravity_abi::status::UNSUPPORTED_SPILL {
         return "gravity: unsupported execution (kind 7: a spill past its files' limits)".to_string(); // alloc: Cold
+    }
+    if k == gravity_abi::status::UNSUPPORTED_RECHECK {
+        return "gravity: could not recheck a concurrently updated row (kind 8: this plan shape's EvalPlanQual recheck is not served)".to_string(); // alloc: Cold
     }
     format!("gravity: unsupported execution (kind {k})") // alloc: Cold
 }

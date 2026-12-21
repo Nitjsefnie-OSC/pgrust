@@ -4,6 +4,7 @@ pub(crate) mod delete_built;
 pub(crate) mod early_as;
 pub(crate) mod face;
 pub(crate) mod insert;
+pub(crate) mod lazy;
 pub mod merge;
 pub(crate) mod nest_outer;
 pub(crate) mod nest_ref;

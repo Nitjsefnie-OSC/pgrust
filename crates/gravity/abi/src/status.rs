@@ -83,8 +83,11 @@ pub const UNSUPPORTED_DOMAIN: u8 = 6;
 /// D1493: a spill past its files' limits (the driver's split generations, a spool's runs); its own kind: it was 5, the out
 /// region's, and a sort that spilled too many runs printed the out region's text.
 pub const UNSUPPORTED_SPILL: u8 = 7;
+/// A write met a concurrently updated row in a plan shape whose EvalPlanQual recheck is not served (lowerv4
+/// ops/modifytable/lazy.rs): the statement fails here, where it would otherwise be refused before its first row.
+pub const UNSUPPORTED_RECHECK: u8 = 8;
 /// D1493: every kind by its name, one entry each: no two kinds share a number (`glue::unsupported_message` names each).
-pub const UNSUPPORTED_KINDS: [(u8, &str); 7] = [(UNSUPPORTED_SHAPE, "shape"), (UNSUPPORTED_SCRATCH, "scratch"), (UNSUPPORTED_NULL_KEY, "null_key"), (UNSUPPORTED_ON_WORKER, "on_worker"), (UNSUPPORTED_OUT_REGION, "out_region"), (UNSUPPORTED_DOMAIN, "domain"), (UNSUPPORTED_SPILL, "spill")];
+pub const UNSUPPORTED_KINDS: [(u8, &str); 8] = [(UNSUPPORTED_SHAPE, "shape"), (UNSUPPORTED_SCRATCH, "scratch"), (UNSUPPORTED_NULL_KEY, "null_key"), (UNSUPPORTED_ON_WORKER, "on_worker"), (UNSUPPORTED_OUT_REGION, "out_region"), (UNSUPPORTED_DOMAIN, "domain"), (UNSUPPORTED_SPILL, "spill"), (UNSUPPORTED_RECHECK, "recheck")];
 
 /// `write` / `lock` values; `WRITE_CONFLICT` = ON CONFLICT DO UPDATE's locked row, its cells in the conflict site (the write site's successor).
 pub const WRITE_SKIPPED: i64 = 0;

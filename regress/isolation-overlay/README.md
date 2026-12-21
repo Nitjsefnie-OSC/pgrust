@@ -19,3 +19,11 @@ upstream.
   to C PostgreSQL 18.6 running the spec with
   `max_parallel_workers_per_gather = 0` (its planner also disables
   parallel mode then).
+- `expected/modifytable-lazy-recheck.out` (LAZY-RECHECK, lowerv4
+  `ops/modifytable/lazy.rs`). A new spec, so nothing is replaced, but its
+  last permutation is not C PostgreSQL 18's output. An UPDATE or DELETE
+  whose plan shape has no served EvalPlanQual recheck runs with no
+  recheck. When it meets a row another transaction changed, where
+  PostgreSQL rechecks the row and writes it, the statement fails with
+  SQLSTATE 40001 and writes nothing. The other permutations are
+  byte-identical to PostgreSQL 18.7.

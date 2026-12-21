@@ -68,6 +68,8 @@ pub(crate) struct Memo {
     /// indexes maintained, the checks road's plan the host's), by its targets' address, with whether any target or the plan
     /// has an index. A refusal keeps nothing.
     pub(crate) targets_ok: Vec<(usize, bool)>,
+    /// LAZY-RECHECK (ops/modifytable/lazy.rs): this lowering is the retry of a refused write statement.
+    pub(crate) lazy: bool,
     /// D3681: each several-target UPDATE whose targets' SET columns update_cells.rs `set_cells` found the root's, in the
     /// root's order, for every target, by its targets' address.
     pub(crate) set_roots_ok: Vec<usize>,

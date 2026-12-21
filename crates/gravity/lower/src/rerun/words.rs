@@ -67,6 +67,11 @@ pub trait WordPlan<'p> {
         self.key(value)
     }
     fn nwords(&self) -> usize;
+    /// The plan as it was made, every word a lowering placed dropped: a refused lowering's words must not reach the
+    /// next lowering of the same graph (lowerv4 `lower_in`'s retry). `false`: this plan cannot go back.
+    fn reset(&mut self) -> bool {
+        false
+    }
     /// The first `n` words are the kernel words the pipelines' `WordsDesc`s declare (D3).
     fn reserve(&mut self, _n: usize) {}
     /// D3642: literal `node` reads `word`, placed for another copy of it (lowerv4 `Px::lit_word`).
@@ -186,6 +191,13 @@ impl<'p> Sequential<'p> {
 }
 
 impl<'p> WordPlan<'p> for Sequential<'p> {
+    fn reset(&mut self) -> bool {
+        self.words.clear();
+        self.nested.clear();
+        (self.overflow, self.ahead) = (false, false);
+        true
+    }
+
     fn need_elem_at(&mut self, need: &ParamNeed, typ: Oid, byval: bool, node: Node<'p>, index: u32) -> Place {
         let _ = (node, byval);
         self.need_elem(need, typ, index)
@@ -329,6 +341,12 @@ impl<'p> Located<'p> {
 }
 
 impl<'p> WordPlan<'p> for Located<'p> {
+    fn reset(&mut self) -> bool {
+        self.nodes.clear();
+        self.followers.clear();
+        self.seq.reset()
+    }
+
     fn need(&mut self, need: &ParamNeed, typ: Oid, byval: bool) -> Place {
         if matches!(need, ParamNeed::Const(_) | ParamNeed::Elem(_)) {
             return Place::Fold;

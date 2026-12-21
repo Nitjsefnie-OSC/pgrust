@@ -44,7 +44,7 @@ fn seed(entries: &[RiConstraintInfo]) {
         let m = b.get_or_insert_with(|| PgHashMap::new_in(mcx));
         m.clear();
         for e in entries {
-            m.insert(e.constraint_id, e.clone());
+            m.insert(e.constraint_id, Rc::new(e.clone()));
         }
     });
 }
@@ -55,6 +55,17 @@ fn cached() -> Vec<Oid> {
         .unwrap_or_default();
     v.sort_unstable();
     v
+}
+
+// A cache hit hands out the cached record itself, and a holder keeps it past the entry's invalidation.
+#[test]
+fn hit_shares_the_record_and_outlives_its_inval() {
+    seed(&[stub_info(1, 1, 0xAAAA, 0xAAAA)]);
+    let held = cached_constraint(1).expect("seeded");
+    assert!(Rc::ptr_eq(&held, &cached_constraint(1).expect("seeded")));
+    InvalidateConstraintCacheCallBack(Datum::null(), cache_syscache::CONSTROID, 0xAAAA);
+    assert!(cached_constraint(1).is_none());
+    assert_eq!(held.constraint_id, 1);
 }
 
 // A pg_constraint inval for one constraint drops exactly that entry.

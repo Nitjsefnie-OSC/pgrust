@@ -8,6 +8,7 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use core::cell::RefCell;
+use std::rc::Rc;
 use datum::Datum;
 use mcx::{Mcx, MemoryContext, PgHashMap, PgString, PgVec};
 use ri_triggers_seams::{check_memo, RiTriggerData};
@@ -120,7 +121,7 @@ fn cache_mcx() -> &'static MemoryContext {
 }
 
 thread_local! {
-    static RI_CONSTRAINT_CACHE: RefCell<Option<PgHashMap<'static, Oid, RiConstraintInfo>>> =
+    static RI_CONSTRAINT_CACHE: RefCell<Option<PgHashMap<'static, Oid, Rc<RiConstraintInfo>>>> =
         const { RefCell::new(None) };
     static RI_QUERY_CACHE: RefCell<Option<PgHashMap<'static, (Oid, i32), spi::SpiPlanPtr>>> =
         const { RefCell::new(None) };
@@ -160,10 +161,10 @@ fn ri_InitHashTables() -> PgResult<()> {
 //
 // C marks matched entries invalid in place rather than removing them, because a
 // caller may hold a pointer into the hash table while a cache flush arrives.
-// This port hands out clones of RiConstraintInfo, so no such pointer exists and
-// the entry itself can go. C's "list of valid entries" is therefore exactly this
-// map -- invalid entries are unlinked from that list -- so the 1000 bound reads
-// the map's length.
+// This port hands out the record behind an Rc, which keeps it alive for its
+// holder, so the entry itself can go. C's "list of valid entries" is therefore
+// exactly this map -- invalid entries are unlinked from that list -- so the 1000
+// bound reads the map's length.
 fn InvalidateConstraintCacheCallBack(_arg: Datum, _cacheid: i32, hashvalue: u32) {
     RI_CONSTRAINT_CACHE.with(|c| {
         let mut b = c.borrow_mut();
@@ -1213,7 +1214,7 @@ pub fn RI_Initial_Check<'mcx>(
         // Error propagation aborts the transaction; SPI and GUC stacks are
         // reset by the abort path (C's ereport shape).
         let h = spi::SPI_tuptable().expect("SELECT leaves a tuptable");
-        let mut fake_riinfo = riinfo.clone();
+        let mut fake_riinfo = (*riinfo).clone();
         for i in 0..fake_riinfo.nkeys {
             fake_riinfo.fk_attnums[i] = i as i16 + 1;
         }
@@ -1355,7 +1356,7 @@ pub fn RI_PartitionRemove_Check<'mcx>(
         // The result tuple's columns are 1..N; hack up riinfo so
         // ri_ReportViolation reads them (and its tupdesc) correctly.
         let h = spi::SPI_tuptable().expect("SELECT leaves a tuptable");
-        let mut fake_riinfo = riinfo.clone();
+        let mut fake_riinfo = (*riinfo).clone();
         for i in 0..fake_riinfo.nkeys {
             fake_riinfo.pk_attnums[i] = i as i16 + 1;
         }
@@ -1450,7 +1451,7 @@ fn ri_FetchConstraintInfo<'mcx>(
     trigger: &Trigger<'mcx>,
     trig_rel: &Relation<'mcx>,
     rel_is_pk: bool,
-) -> PgResult<RiConstraintInfo> {
+) -> PgResult<Rc<RiConstraintInfo>> {
     let constraint_oid = trigger.tgconstraint;
     if constraint_oid == InvalidOid {
         return Err(no_pg_constraint_entry(trigger.tgname.as_str(), trig_rel.name()));
@@ -1479,11 +1480,14 @@ fn ri_FetchConstraintInfo<'mcx>(
     Ok(riinfo)
 }
 
-fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
+// The cached record of a constraint; a hit copies nothing (one per foreign-key event).
+fn cached_constraint(constraint_oid: Oid) -> Option<Rc<RiConstraintInfo>> {
+    RI_CONSTRAINT_CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(&constraint_oid).cloned()))
+}
+
+fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<Rc<RiConstraintInfo>> {
     ri_InitHashTables()?;
-    if let Some(hit) = RI_CONSTRAINT_CACHE.with(|c| {
-        c.borrow().as_ref().and_then(|m| m.get(&constraint_oid).cloned())
-    }) {
+    if let Some(hit) = cached_constraint(constraint_oid) {
         return Ok(hit);
     }
 
@@ -1607,6 +1611,7 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
         info.period_intersect_oper = intersect;
     }
 
+    let info = Rc::new(info);
     RI_CONSTRAINT_CACHE.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx()));

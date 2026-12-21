@@ -134,6 +134,7 @@ struct Hold {
     region: PgVec<'static, core::mem::MaybeUninit<u8>>,
     argtypes: PgVec<'static, Box<[Oid]>>,
     cells: PgVec<'static, Word<*mut Cell>>,
+    fm: PgVec<'static, Word<*mut Cell>>,
     keep: Option<Box<dyn Any>>,
     /// B2: the types and encoding pairs the catalog-armed sites reach (`gravity_fn::pool_catalog`): exec resolves them
     /// on the leader per run.
@@ -193,12 +194,15 @@ struct Lane {
     big_slot: u64,
     big_cur: u64,
     big_end: u64,
+    /// The lane's `nfm` cells that hold a function-manager call (`fmgr_cells`): what an entry's window reset walks.
+    fm: Word<*mut Word<*mut Cell>>,
+    nfm: u64,
 }
 
 impl Lane {
     /// A lane no worker has entered: `h_enter` arms it at its first entry (`arm_lane`).
     fn idle() -> Lane {
-        Lane { cells: word(core::ptr::null_mut()), region: word(core::ptr::null_mut()), region_end: word(core::ptr::null_mut()), states: word(core::ptr::null_mut()), n: 0, hold: None, ctx: word(core::ptr::null_mut()), spills: NO_SPILLS, gen: 0, cat: gravity_deps::Opaque::NONE, track: NO_TRACK, big_slot: 0, big_cur: 0, big_end: 0 }
+        Lane { cells: word(core::ptr::null_mut()), region: word(core::ptr::null_mut()), region_end: word(core::ptr::null_mut()), states: word(core::ptr::null_mut()), n: 0, hold: None, ctx: word(core::ptr::null_mut()), spills: NO_SPILLS, gen: 0, cat: gravity_deps::Opaque::NONE, track: NO_TRACK, big_slot: 0, big_cur: 0, big_end: 0, fm: word(core::ptr::null_mut()), nfm: 0 }
     }
 }
 
@@ -229,6 +233,7 @@ const NO_SPILLS: Spills = Spills { epoch: 0, last: 0, chunks: Vec::new() };
 struct LaneHold {
     states: PgVec<'static, EmitState<'static>>,
     cells: PgVec<'static, Word<*mut Cell>>,
+    fm: PgVec<'static, Word<*mut Cell>>,
     region: PgVec<'static, core::mem::MaybeUninit<u8>>,
     calls: Vec<Box<gravity_fn::FmgrCall>>, // M8 (D1036): a nested lane's own function-manager calls (`arm_lane`)
     /// Last: the lists above drop first.
@@ -529,13 +534,14 @@ fn owner_of(states: Vec<EmitState<'_>>, programs: Progs, base: bool, argtypes: V
     st.extend_in(states.into_iter().map(|s| s.into_in(m))); // the cells move into the owner's root; each state's own buffer is where it is
     let mut cells = reserved_in(st.len(), m);
     cells.extend_in(st.iter_mut().map(|s| word(s.ptr())));
+    let fm = fmgr_cells(&mut st, m);
     let mut types = reserved_in(argtypes.len(), m);
     types.extend_in(argtypes);
     let catalog = catalog.clone_in(m);
     let region = raw::region_in(if base { BASE_BYTES } else { 0 }, m);
-    let mut hold = Hold { states: st, programs, region, argtypes: types, cells, keep, catalog };
+    let mut hold = Hold { states: st, programs, region, argtypes: types, cells, fm, keep, catalog };
     let (rb, re) = (hold.region.as_mut_ptr().cast::<u8>(), hold.region.as_mut_ptr_range().end.cast::<u8>());
-    let first = Lane { cells: word(hold.cells.as_ptr() as *mut Word<*mut Cell>), region: word(rb), region_end: word(re), states: word(hold.states.as_mut_ptr()), n: hold.states.len() as u64, hold: None, ctx: word(core::ptr::null_mut()), spills: NO_SPILLS, gen: 0, cat: gravity_deps::Opaque::NONE, track: NO_TRACK, big_slot: 0, big_cur: 0, big_end: 0 };
+    let first = Lane { cells: word(hold.cells.as_ptr() as *mut Word<*mut Cell>), region: word(rb), region_end: word(re), states: word(hold.states.as_mut_ptr()), n: hold.states.len() as u64, hold: None, ctx: word(core::ptr::null_mut()), spills: NO_SPILLS, gen: 0, cat: gravity_deps::Opaque::NONE, track: NO_TRACK, big_slot: 0, big_cur: 0, big_end: 0, fm: word(hold.fm.as_ptr() as *mut Word<*mut Cell>), nfm: hold.fm.len() as u64 };
     // the owner `hosted_root` gave the root: the running statement's, on this (the lowering's) thread
     let holder = core::cell::Cell::new(memledger::charge::statement_owner());
     let mut owner = Owner { cells: word(hold.cells.as_ptr() as *mut Word<*mut Cell>), region: word(rb), region_end: word(re), states: word(hold.states.as_mut_ptr()), n: hold.states.len() as u64, hold, lanes: Lanes::new(first, m), holder, root };
@@ -923,6 +929,15 @@ impl Ir {
     }
 }
 
+/// The cells of `states` that hold a function-manager call, in site order (a lane's `fm`), in `m`. A cell's buffer never
+/// moves once its lane is built, and a site's call is a function-manager one or not for the program's life.
+fn fmgr_cells<'m>(states: &mut [EmitState<'_>], m: Mcx<'m>) -> PgVec<'m, Word<*mut Cell>> {
+    let n: usize = states.iter().map(|s| s.heads().filter(|c| !c.fmgr.ptr().is_null()).count()).sum();
+    let mut fm = reserved_in(n, m);
+    fm.extend_in(states.iter_mut().flat_map(|s| s.heads_mut()).filter(|c| !c.fmgr.ptr().is_null()).map(|c| word(c as *mut Cell)));
+    fm
+}
+
 unsafe fn lane_cells<'a>(l: &Lane) -> impl Iterator<Item = &'a mut Cell> {
     core::slice::from_raw_parts_mut(l.states.ptr(), l.n as usize).iter_mut().flat_map(|s| s.heads_mut())
 }
@@ -941,10 +956,11 @@ unsafe fn arm_lane(o: &Owner, l: &mut Lane, nested: bool) {
     states.extend_in(o.hold.states.iter().map(|s| s.twin(&mut calls, !nested, m)));
     let mut cells = reserved_in(states.len(), m);
     cells.extend_in(states.iter_mut().map(|s| word(s.ptr())));
+    let fm = fmgr_cells(&mut states, m);
     let mut region = raw::region_in(BASE_BYTES, m);
     let (rb, re) = (region.as_mut_ptr().cast::<u8>(), region.as_mut_ptr_range().end.cast::<u8>());
-    let mut hold = Box::new(LaneHold { states, cells, region, calls, root }); // alloc: Program
-    *l = Lane { cells: word(hold.cells.as_ptr() as *mut Word<*mut Cell>), region: word(rb), region_end: word(re), states: word(hold.states.as_mut_ptr()), n: hold.states.len() as u64, hold: Some(hold), ctx: word(core::ptr::null_mut()), spills: NO_SPILLS, gen: 0, cat: gravity_deps::Opaque::NONE, track: NO_TRACK, big_slot: 0, big_cur: 0, big_end: 0 };
+    let mut hold = Box::new(LaneHold { states, cells, fm, region, calls, root }); // alloc: Program
+    *l = Lane { cells: word(hold.cells.as_ptr() as *mut Word<*mut Cell>), region: word(rb), region_end: word(re), states: word(hold.states.as_mut_ptr()), n: hold.states.len() as u64, ctx: word(core::ptr::null_mut()), spills: NO_SPILLS, gen: 0, cat: gravity_deps::Opaque::NONE, track: NO_TRACK, big_slot: 0, big_cur: 0, big_end: 0, fm: word(hold.fm.as_ptr() as *mut Word<*mut Cell>), nfm: hold.fm.len() as u64, hold: Some(hold) };
     spillable(re, l);
 }
 
@@ -1140,11 +1156,11 @@ gravity_abi::host! {
     }
 }
 
+/// Every function-manager cell's window reset, from the lane's list of them: an entry costs by its calls, not by its
+/// sites (a walk over every cell was 1.4 k instructions an entry of a function with a few hundred sites).
 unsafe fn reset_windows(l: &Lane) {
-    for c in lane_cells(l) {
-        if !c.fmgr.ptr().is_null() {
-            (*c.fmgr.ptr()).reset_window();
-        }
+    for i in 0..l.nfm as usize {
+        (*(*(*l.fm.ptr().add(i)).ptr()).fmgr.ptr()).reset_window();
     }
 }
 
@@ -1158,6 +1174,28 @@ gravity_abi::host! {
 #[cfg(test)]
 mod tests {
     use super::{Hosted, Spills, BASE_BYTES, NO_SPILLS, SPILL_MAX};
+
+    /// A lane lists the cells that hold a function-manager call, in site order, and its window reset (every entry of a
+    /// hosted function) goes through that list alone: a state without sites and the cells of other sites are not in it.
+    #[test]
+    fn a_lane_lists_its_function_manager_cells() {
+        use gravity_abi::PtrWord;
+        use gravity_expr::emit::{Cell, EmitState};
+        let cx = mcx::MemoryContext::new("hir test");
+        let mut calls: Vec<Box<gravity_fn::FmgrCall>> = (0..2).map(|_| Box::new(gravity_fn::FmgrCall::bind(177, 2, 0).unwrap())).collect(); // int4pl
+        let mut states = vec![EmitState::with_cells(3, 2, cx.mcx()), EmitState::with_cells(0, 0, cx.mcx()), EmitState::with_cells(2, 2, cx.mcx())];
+        for (s, call) in [(0, None), (0, Some(0)), (0, None), (2, None), (2, Some(1))] {
+            let fmgr = call.map_or(core::ptr::null_mut(), |i: usize| &mut *calls[i] as *mut gravity_fn::FmgrCall);
+            states[s].push(Cell::head(core::ptr::null(), core::ptr::null(), fmgr, 0));
+        }
+        let fm = super::fmgr_cells(&mut states, cx.mcx());
+        let listed: Vec<*mut Cell> = fm.iter().map(|&w| w.ptr()).collect();
+        assert_eq!(listed, [states[0].cell_mut(1) as *mut Cell, states[2].cell_mut(1) as *mut Cell], "the two call cells, in site order");
+        let lane = super::Lane { fm: gravity_abi::word(fm.as_ptr() as *mut gravity_abi::Word<*mut Cell>), nfm: fm.len() as u64, ..super::Lane::idle() };
+        // SAFETY: the listed cells and their calls are live
+        unsafe { super::reset_windows(&lane) };
+        assert_eq!(calls[0].call_site_words(&[2, 3], &[0, 0], false).unwrap().value.as_i64(), 5, "a reset call still calls");
+    }
 
     /// D3620: an owner holds lane 0 alone until an entry past it, so a program only the leader runs (each deep statement
     /// level of a SQL-function recursion) does not hold the workers' and nested lanes' table (`LANES` lanes, ~30 KB); the

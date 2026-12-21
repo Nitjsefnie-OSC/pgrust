@@ -13,6 +13,7 @@
 # Build args:
 #   RUST_VERSION    must match rust-toolchain.toml
 #   CARGO_PROFILE   release (default) | fast-profile (no LTO, faster to build) | dist (fat LTO)
+#                   | profiling (release with symbols and line tables)
 #   PGRUST_BUILD_ID short commit stamped into version(); .git is not in the build context
 #
 # Native builds only: the image is built on a runner of its own architecture.

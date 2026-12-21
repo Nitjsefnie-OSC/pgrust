@@ -1,6 +1,7 @@
 # Builds the pgrust image (docker/pgrust/Dockerfile) for linux/amd64 on every pushed branch and
-# tag v*. Every run keeps the release binaries as the artifact `pgrust-bin`; a tag also publishes
-# the image to ghcr.io/<owner>/pgrust as <tag> and latest.
+# tag v*. Every run keeps the binaries as the artifact `pgrust-bin`; a tag also publishes
+# the image to ghcr.io/<owner>/pgrust as <tag> and latest. A manual run builds another cargo
+# profile of a branch (`profiling`: release codegen with symbols, for perf attribution).
 #
 # Two jobs, so the job that runs the repository's build holds no write token: `build` compiles the
 # image and hands it over as an artifact; `publish` loads that artifact and pushes it, and runs
@@ -12,13 +13,21 @@ on:
   push:
     branches: ['**']
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      cargo_profile:
+        description: cargo profile to build
+        type: choice
+        options: [release, profiling, fast-profile, dist]
+        default: release
 
 # Without an explicit block the token inherits the repository default, which can be read/write.
 permissions:
   contents: read
 
 concurrency:
-  group: docker-image-${{ github.ref }}
+  # The profile is in the group so a manual build of another profile does not cancel the ref's own run.
+  group: docker-image-${{ github.ref }}-${{ inputs.cargo_profile || 'release' }}
   cancel-in-progress: true
 
 jobs:
@@ -50,6 +59,7 @@ jobs:
           file: docker/pgrust/Dockerfile
           build-args: |
             PGRUST_BUILD_ID=${{ env.BUILD_ID }}
+            CARGO_PROFILE=${{ inputs.cargo_profile || 'release' }}
           tags: pgrust:built
           outputs: type=docker,dest=${{ runner.temp }}/pgrust-image.tar
 

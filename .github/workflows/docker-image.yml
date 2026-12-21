@@ -67,8 +67,9 @@ jobs:
         run: |
           docker load -i "$RUNNER_TEMP/pgrust-image.tar"
           docker run -d --name smoke -e POSTGRES_PASSWORD=smoke pgrust:built
+          # ready over TCP: the entrypoint's first-init server answers on the socket alone before the real one starts
           for _ in $(seq 1 60); do
-            docker exec smoke psql -U postgres -d postgres -Atqc 'select 1' > /dev/null 2>&1 && break
+            docker exec -e PGPASSWORD=smoke smoke psql -h 127.0.0.1 -U postgres -d postgres -Atqc 'select 1' > /dev/null 2>&1 && break
             sleep 2
           done
           docker exec -e PGPASSWORD=smoke smoke psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc \

@@ -393,7 +393,7 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
 
     // C re-tests liveness under SnapshotSelf before checking (the row may
     // have been updated/deleted later in the same statement or transaction).
-    if !tuple_satisfies_self(tgdata.tg_relation, newtup)? {
+    if !tuple_satisfies_self(mcx, tgdata.tg_relation, newtup)? {
         return Ok(());
     }
 
@@ -2510,17 +2510,18 @@ fn conname_str(riinfo: &RiConstraintInfo) -> &str {
 }
 
 // table_tuple_satisfies_snapshot(SnapshotSelf) over a fresh TID fetch.
-fn tuple_satisfies_self(rel: &Relation<'_>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
-    let scratch = MemoryContext::new("ri-snapshot-self");
+// `mcx` only names an allocator for the heap path's empty snapshot: it allocates nothing there.
+fn tuple_satisfies_self(mcx: Mcx<'_>, rel: &Relation<'_>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
     // TRIGGERS: a pgrcolumnar row (a foreign key from a pgrc table) is fetched by its position through the table
     // AM: live under SnapshotSelf unless a tombstone SnapshotSelf sees (a later command's delete or update) hides it.
     if tableam_vocab::is_pgrcolumnar_am_oid(rel.rd_rel.relam) {
+        let scratch = MemoryContext::new("ri-snapshot-self");
         let mcx = scratch.mcx();
         let snap = Some(std::rc::Rc::new(types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF)));
         let mut slot = tableam::table_slot_create(mcx, rel)?;
         return tableam::table_tuple_fetch_row_version(mcx, rel, &tup.t_self, &snap, &mut slot);
     }
-    let snap = types_snapshot::SnapshotData::sentinel(scratch.mcx(), types_snapshot::SNAPSHOT_SELF);
+    let snap = types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF);
     let mut res = heapam::heap_fetch(rel, &snap, tup.t_self, false)?;
     let found = res.found;
     if let Some(pin) = res.pin.take() {

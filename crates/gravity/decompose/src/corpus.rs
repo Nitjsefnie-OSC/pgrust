@@ -330,7 +330,7 @@ impl FixtureFacts {
                         _ => Err(format!("fixture header: bad trigext {key}={v:?}")), // alloc: Cold
                     })
                 };
-                let t = TrigExt { before_row: bits("before")?, after_row: bits("after")?, instead_row: bits("instead")?, statement: bits("stmt")?, transition: bits("trans")?, internal: bits("internal")?, deferrable: bits("defer")?, known: true };
+                let t = TrigExt { before_row: bits("before")?, after_row: bits("after")?, instead_row: bits("instead")?, statement: bits("stmt")?, transition: bits("trans")?, internal: bits("internal")?, deferrable: bits("defer")?, user: bits("before")? | bits("after")? | bits("instead")? | bits("stmt")?, known: true }; // a fixture names no trigger's owner: every one a user's
                 self.trig_exts.push((num(w[1], "relid")?, t)); // alloc: Cold
             }
             Some("part") => {

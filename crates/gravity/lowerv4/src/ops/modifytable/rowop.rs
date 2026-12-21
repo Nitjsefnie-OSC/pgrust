@@ -345,6 +345,9 @@ pub(super) fn apart_order_lost(gx: &crate::graph::Gx<'_, '_>) -> bool {
 /// end at ExecPostprocessPlan). A writing CTE the statement may read (its RETURNING) may end first, and under a SELECT
 /// the CTEs' order is the drain's: kept only while at most one target relation fires statement or AFTER ROW triggers (or
 /// its facts are unknown), or when the two writes are a one-row chain of data-modifying CTEs (`one_row_chain`, D2812).
+/// A target whose statement and AFTER ROW triggers on the command are all internal (RI checks and actions, `TrigExt::user`
+/// clear) does not count: PostgreSQL documents the order of the sub-statements' writes as unpredictable, and the order
+/// two relations' constraint triggers run in decides only which of two violations is reported.
 fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
     // D2776: the plan's target, every result relation and a route's root (a partitioned root's statement triggers fire on
     // the root, which `plan.target_rel` alone missed: an own UPDATE of a partitioned root beside a CTE it read served its
@@ -353,7 +356,7 @@ fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let fires = |w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| {
         core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(w.route.as_ref().map(|r| r.root_relid)).any(|r| {
             let t = gx.facts.trig_ext(r);
-            !t.known || (t.statement | t.after_row) & write_bits(w) != 0
+            !t.known || (t.statement | t.after_row) & t.user & write_bits(w) != 0
         })
     };
     // a writing CTE with RETURNING may be read before the statement's ModifyTable ends (fail closed: read)

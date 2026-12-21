@@ -15,6 +15,9 @@ pub struct TrigExt {
     pub transition: u8,
     pub internal: u8,
     pub deferrable: u8,
+    /// The commands some trigger that is not internal fires on (a user's, of any kind and timing). A command outside it
+    /// fires only the constraint triggers the system made (RI checks and actions).
+    pub user: u8,
     pub known: bool,
 }
 
@@ -29,7 +32,7 @@ pub fn cmd_bits(cmd: Cmd) -> u8 {
 }
 
 impl TrigExt {
-    pub const UNKNOWN: TrigExt = TrigExt { before_row: 0, after_row: 0, instead_row: 0, statement: 0, transition: 0, internal: 0, deferrable: 0, known: false };
+    pub const UNKNOWN: TrigExt = TrigExt { before_row: 0, after_row: 0, instead_row: 0, statement: 0, transition: 0, internal: 0, deferrable: 0, user: 0, known: false };
     pub const NONE: TrigExt = TrigExt { known: true, ..TrigExt::UNKNOWN };
 
     /// The trigger property the command's write cannot serve, by name (rung 10 step 7: row, statement, transition-table and

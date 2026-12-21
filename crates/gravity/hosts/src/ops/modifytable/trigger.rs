@@ -42,6 +42,9 @@ pub fn trig_ext(d: &TriggerDesc<'_>) -> TrigExt {
         if t.tgoldtable.is_some() || t.tgnewtable.is_some() {
             e.transition |= c;
         }
+        if !t.tgisinternal {
+            e.user |= c;
+        }
     }
     e
 }

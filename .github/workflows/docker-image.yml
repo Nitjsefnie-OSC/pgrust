@@ -8,7 +8,6 @@
 # nothing from the repository.
 name: docker image
 
-# `main` mirrors upstream and carries no copy of this file, so it never runs.
 on:
   push:
     branches: ['**']

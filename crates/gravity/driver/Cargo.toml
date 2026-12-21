@@ -289,6 +289,10 @@ name = "d4353_protected_floor"
 path = "tests/d4353_protected_floor.rs"
 
 [[test]]
+name = "d4373_put_block_reused"
+path = "tests/d4373_put_block_reused.rs"
+
+[[test]]
 name = "d4373_worker_grown_charged"
 path = "tests/d4373_worker_grown_charged.rs"
 

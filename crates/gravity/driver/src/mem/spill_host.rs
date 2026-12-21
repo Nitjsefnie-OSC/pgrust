@@ -568,6 +568,15 @@ unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i6
     // the permutation's copy past W and G: none, the rows are permuted in place (a temp file of the run's bytes would
     // be a spill PostgreSQL's in-memory sort never makes)
     if p.is_null() && keep {
+        // a free mapped block too small for this ask, of its size class (at least half of it), is unmapped before the
+        // larger one is mapped: the blocks a sort holds free stay at one of each size it has in use at once
+        loop {
+            let n = inner_of(ctx);
+            let Some(i) = n.bigs.iter().position(|b| b.0 == 0 && b.2 < want && b.2 >= want / 2 && n.work_maps.contains(&b.1)) else { break };
+            let stale = n.bigs.swap_remove(i).1;
+            n.work_maps.retain(|&m| m != stale);
+            crate::hostimpl::arena::unmap_owners(ctx, stale as *mut u8);
+        }
         p = match crate::hostimpl::arena::map_owners(ctx, want) {
             Ok(m) if !m.is_null() => {
                 v4::SPILL_MAPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -589,17 +598,13 @@ unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i6
 }
 
 /// D3644 (b): a pool block back to the pool now; a mapped file held free to the statement's end (the report counts it).
+/// D4373: a sort's block mapped past W and G (`work_within`) too: the next run's index, scratch and put copy take it again
+/// (a sort of 15 runs mapped, faulted in and unlinked a file of the run's bytes for each run's put copy: 35% of the
+/// statement's kernel instructions in those page faults); `work_within` unmaps the ones a larger ask leaves too small.
 /// # Safety — `ctx` is a bound ctx; nothing reads the block at `p` after.
 unsafe fn work_give(ctx: *mut Ctx, p: usize) -> i64 {
     let n = inner_of(ctx);
     let Some(i) = n.bigs.iter().position(|b| b.1 == p) else { return OK };
-    // D4373: a sort's block mapped past W and G (`work_within`) is unmapped now: its file's pages go with it
-    if let Some(w) = n.work_maps.iter().position(|&m| m == p) {
-        n.work_maps.swap_remove(w);
-        n.bigs.swap_remove(i);
-        crate::hostimpl::arena::unmap_owners(ctx, p as *mut u8);
-        return OK;
-    }
     if n.owner_maps.iter().any(|m| m.as_mut_ptr() as usize == p) {
         n.bigs[i].0 = 0;
     } else {

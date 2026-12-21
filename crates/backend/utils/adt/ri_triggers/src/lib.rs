@@ -10,7 +10,7 @@
 use core::cell::RefCell;
 use datum::Datum;
 use mcx::{Mcx, MemoryContext, PgHashMap, PgString, PgVec};
-use ri_triggers_seams::RiTriggerData;
+use ri_triggers_seams::{check_memo, RiTriggerData};
 use types_core::{
     InvalidOid, Oid, RELATION_RELATION_ID, INDEX_MAX_KEYS, SECURITY_LOCAL_USERID_CHANGE,
     SECURITY_NOFORCE_RLS,
@@ -398,6 +398,13 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
     }
 
     let fk_rel = tgdata.tg_relation;
+    // This firing already found and locked the parent row of these key bytes: the lookup would find it again
+    // (ri_triggers_seams::check_memo).
+    let mut memo_buf = [0u8; check_memo::KEY_MAX];
+    let memo_key = check_memo_key(fk_rel, newtup, &riinfo, &mut memo_buf).map(|n| &memo_buf[..n]);
+    if memo_key.is_some_and(|k| check_memo::seen(riinfo.constraint_id, k)) {
+        return Ok(());
+    }
     let pk_rel = table::table_open(mcx, riinfo.pk_relid, RowShareLock)?;
 
     match ri_NullCheck(&fk_rel.rd_att, newtup, &riinfo, false) {
@@ -503,9 +510,63 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
         spi::SPI_OK_SELECT,
     )?;
 
+    // Remembered only where a second lookup can do nothing but find the same row: a plain parent table (a partitioned
+    // one is looked up under a fresh snapshot each time), no PERIOD, and built-in equality operators, which run no
+    // statement of their own.
+    if let Some(k) = memo_key {
+        if !riinfo.hasperiod
+            && pk_rel.rd_rel.relkind != RELKIND_PARTITIONED_TABLE
+            && riinfo.pf_eq_oprs[..riinfo.nkeys].iter().all(|&o| o < types_core::FirstNormalObjectId)
+        {
+            check_memo::note(riinfo.constraint_id, k);
+        }
+    }
+
     spi::SPI_finish()?;
     pk_rel.close(RowShareLock)?;
     Ok(())
+}
+
+/// The referencing row's key columns as stored, one after another, for `check_memo`: equal bytes are equal keys. None
+/// for a NULL key column (the MATCH rules decide those rows), a key past `KEY_MAX` bytes or a cstring column.
+fn check_memo_key(
+    fk_rel: &Relation<'_>,
+    tup: &HeapTupleData<'_>,
+    riinfo: &RiConstraintInfo,
+    buf: &mut [u8; check_memo::KEY_MAX],
+) -> Option<usize> {
+    let mut n = 0;
+    for &attnum in &riinfo.fk_attnums[..riinfo.nkeys] {
+        let mut isnull = false;
+        // SAFETY: a live user column of the referencing relation's descriptor.
+        let d = unsafe { types_tuple::heap_getattr(tup, attnum as i32, &fk_rel.rd_att, &mut isnull) };
+        if isnull {
+            return None;
+        }
+        let att = fk_rel.rd_att.attr(attnum as usize - 1);
+        let word = d.as_u64().to_le_bytes();
+        let image: &[u8] = if att.attbyval {
+            // at the type's width: a datum's upper bits are not part of its value (datum_image_eq)
+            word.get(..att.attlen as usize)?
+        } else {
+            let avail = datum_avail(tup, d, attnum, att.attlen)?;
+            let p = d.as_usize() as *const u8;
+            let len = match att.attlen {
+                l if l > 0 => l as usize,
+                // SAFETY: `avail` bytes are readable from `p` (datum_avail).
+                -1 => unsafe { types_tuple::varatt::varsize_bounded(p, avail)? },
+                _ => return None,
+            };
+            if len > avail {
+                return None;
+            }
+            // SAFETY: `len` <= `avail` bytes of the tuple image (or of the descriptor's missing value) from `p`.
+            unsafe { core::slice::from_raw_parts(p, len) }
+        };
+        buf.get_mut(n..n + image.len())?.copy_from_slice(image);
+        n += image.len();
+    }
+    Some(n)
 }
 
 // ri_restrict (ri_triggers.c): shared by NO ACTION and RESTRICT del/upd.

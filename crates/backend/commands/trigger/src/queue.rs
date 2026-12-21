@@ -908,6 +908,8 @@ fn invoke_events_body(
     // trigger.c:4738 per_tuple_context: an AllocSet whose reset is C's
     // wholesale MemoryContextReset (ExecCallTriggerFunc pfrees within it).
     let mut scratch = ::mcx::MemoryContext::new_wholesale("AfterTriggerTupleContext");
+    // the parent keys this firing's RI_FKey_check events verify, forgotten when it ends, however it ends
+    let _verified_keys = ri_triggers_seams::check_memo::scope();
     let mut i = 0;
     loop {
         // Borrow per event: firing re-enters the queue (RI SPI queries,
@@ -1314,6 +1316,8 @@ fn AfterTriggerExecute<'mcx>(
         let result =
             crate::exec::call_trigger_func(mcx, &mut tdata, finfo, None, false).map(|_| ());
         restore_role(restore);
+        // a statement trigger may have changed any table: no parent key stays verified
+        ri_triggers_seams::check_memo::clear();
         // trigger.c:4599-4600
         if let Some(s) = instr.as_deref_mut() {
             s.stop(relid, tgindx);
@@ -1438,6 +1442,10 @@ fn AfterTriggerExecute<'mcx>(
         ri_triggers_seams::ri_fkey_trigger::call(mcx, trigger.tgfoid, &data)
     };
     restore_role(restore);
+    // any trigger but an RI_FKey_check (a user's, a cascade, a SET NULL) may have changed a parent table
+    if ri_trigger_kind(trigger.tgfoid) != RI_TRIGGER_FK {
+        ri_triggers_seams::check_memo::clear();
+    }
     // trigger.c:4599-4600
     if let Some(s) = instr.as_deref_mut() {
         s.stop(relid, tgindx);

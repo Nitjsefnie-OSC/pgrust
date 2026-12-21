@@ -12,11 +12,11 @@ p0 node=2 serial site=1 reason=Write end=sink
   inner node=3 eligible rows=9 end=sink
   nodes n3@0
   source range rel=30650 rti=1 am=heap
-    lanes Attr(1):byval8:w8:val Attr(2):byref8:fx64:win/page Attr(3):byval8:w8:val Attr(4):byref8:fx64:win/page Offset:byval2:w2:val RowId:byval8:w8:val
+    lanes Attr(2):byref8:fx64:win/page Offset:byval2:w2:val RowId:byval8:w8:val
   filter op93(v1.2, c19:#64)
-  project (1=v1.-1, 2=v1.2, 3j=v1.1, 4j=v1.3, 5j=v1.4)
-  project (1=fn30649(outer.1), 2j=inner.1, 3j=outer.2, 4j=inner.3, 5j=inner.4, 6j=inner.5)
+  project (1=v1.-1, 2=v1.2)
+  project (1=fn30649(outer.1), 2j=inner.1, 3j=outer.2)
   write UPDATE rel=30650 rti=1 natts=4 indexes=() set=(2) marks=1 (rti2:ROW_MARK_REFERENCE)
   outs 1=fx64:win/page 2=fx6:row
-  outs 1=fx64:call30649 2=fx6:life/breaker 3=fx6:row 4=w4:val 5=w4:val 6=fx64:life/breaker
+  outs 1=fx64:call30649 2=fx6:life/breaker 3=fx6:row
 mapped: ModifyTable SeqScan IndexScan NestLoop PlanRowMark

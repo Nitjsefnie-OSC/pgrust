@@ -290,6 +290,20 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
         let decl = RowOpDecl { op: WRITE_UPDATE, relid, natts: cells.len() as u16, plan, loc, conflict: false };
         return (super::rowop_step::make_op(px, k, decl), cells, tid, union);
     }
+    // OVERLAY (decompose ops/modifytable/mod.rs): no old row carried, so the site holds the SET cells alone and the host
+    // forms the new row over the version it fetches at the row's position, the target its own one leaf (hosts
+    // write_route.rs `MultiTargetHost`: ExecGetUpdateNewTuple over table_tuple_fetch_row_version)
+    if overlay(gx, k, w, relid) {
+        let cells = set_cells(gx, k, w, w.rti);
+        let leaves = crate::ops::modifytable::strategies::route::leaves(gx, w);
+        let plan = w.plan.copy_in(px.arena).with_route(px.arena, relid, &leaves);
+        let (loc, tid) = match lazy {
+            Some(false) => super::update_built::locate_junk(px, node, w),
+            _ => locate(px, node, w, built),
+        };
+        let decl = RowOpDecl { op: WRITE_UPDATE, relid, natts: cells.len() as u16, plan, loc, conflict: false };
+        return (super::rowop_step::make_op(px, k, decl), cells, tid, None);
+    }
     let cells = cells_of(gx, k, w, relid);
     let natts = cells.len() as u16;
     // one leaf of a partitioned root pruned to it (D665's gap, as delete.rs), or an inheritance tree's one result relation
@@ -311,6 +325,14 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
     };
     let decl = RowOpDecl { op: WRITE_UPDATE, relid, natts, plan, loc, conflict: false };
     (super::rowop_step::make_op(px, k, decl), cells, tid, None)
+}
+
+/// OVERLAY: UPDATE `w` of pipeline `k` carries no old row where its one target (no view, no route, no RETURNING) has
+/// a column the SET list does not assign: decompose left the carry out (its `overlay`), so the host fetches the row.
+fn overlay(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, relid: u32) -> bool {
+    let natts = gx.facts.rel(relid).map_or(0, |r| r.natts.max(0));
+    let unset = (1..=natts).any(|a| gx.facts.att(relid, a).is_some() && !w.set.is_some_and(|s| s.iter().any(|x| x as i16 == a)));
+    w.old_cols.is_empty() && unset && w.targets.len() == 1 && w.route.is_none() && w.returning.is_none() && !w.members.has(Member::TargetView) && !matches!(gx.pipelines()[k].source, Source::Const)
 }
 
 impl EndMech for UpdateEnd<'_> {

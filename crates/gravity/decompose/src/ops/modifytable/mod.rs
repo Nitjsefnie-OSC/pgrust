@@ -616,7 +616,22 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
     let (set, returning) = (targets[0].set, targets[0].returning);
     let (old_new, returning_action) = returning_of(mt, returning, &mut c)?;
     let merge_in = if cmd == Cmd::Merge { Some(merge::merge_desc(b, mt, &targets, route, returning_action, &mut c, k, id)?) } else { None };
-    if cmd == Cmd::Update {
+    // OVERLAY: the statement's own UPDATE of one plain heap table whose scan does not drive the rows carries no old
+    // row; the write site holds the SET cells alone and the host forms the new row over the version it fetches at the
+    // row's position (lowerv4 ops/modifytable/update.rs `overlay`), as PostgreSQL's ExecUpdate does. Carried, a target
+    // hashed on a join's build side put every column of every row in the build
+    let top = b.stmt.planTree.and_then(|n| n.as_modify_table()).is_some_and(|m| core::ptr::eq(m as *const ModifyTable<'_> as *const u8, mt as *const ModifyTable<'_> as *const u8));
+    let overlay = cmd == Cmd::Update
+        && top
+        && targets.len() == 1
+        && targets[0].kind == TargetKind::Heap
+        && targets[0].junk_col > 0
+        && route.is_none()
+        && mt.returningLists.is_nil()
+        && mt.withCheckOptionLists.is_nil()
+        && mt.plan.initPlan.is_nil()
+        && !carry::drives(b, plan.lefttree, rti);
+    if cmd == Cmd::Update && !overlay {
         update_carry(b, &targets, set);
     }
     // D3681: twin result relations' scans read as one relation set, each row written to its own leaf (`set_write`)

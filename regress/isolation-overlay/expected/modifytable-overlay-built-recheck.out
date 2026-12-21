@@ -1,0 +1,61 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s3p s1c s2c
+step s3p: EXPLAIN (COSTS OFF) UPDATE ov_t SET x = ov_t.x + ov_s.v FROM ov_s WHERE ov_s.id = ov_t.id;
+QUERY PLAN                            
+--------------------------------------
+Update on ov_t                        
+  ->  Hash Join                       
+        Hash Cond: (ov_s.id = ov_t.id)
+        ->  Seq Scan on ov_s          
+        ->  Hash                      
+              ->  Seq Scan on ov_t    
+(6 rows)
+
+step s1c: COMMIT;
+step s2c: COMMIT;
+
+starting permutation: s2u s2c s1c s3sel s3row
+step s2u: UPDATE ov_t SET x = ov_t.x + ov_s.v FROM ov_s WHERE ov_s.id = ov_t.id;
+step s2c: COMMIT;
+step s1c: COMMIT;
+step s3sel: SELECT count(*), sum(x), sum(z), count(DISTINCT y) FROM ov_t;
+count|  sum|  sum|count
+-----+-----+-----+-----
+  200|21500|26934|  200
+(1 row)
+
+step s3row: SELECT id, x, y, z FROM ov_t WHERE id IN (9, 10, 20, 30, 40) ORDER BY id;
+id| x|y  | z
+--+--+---+--
+ 9|16|y9 |  
+10|17|y10|20
+20|27|y20|40
+30|37|y30|  
+40|47|y40|80
+(5 rows)
+
+
+starting permutation: s1x s1y s1d s2u s1c s2c s3sel s3row
+step s1x: UPDATE ov_t SET x = x + 1000 WHERE id = 10;
+step s1y: UPDATE ov_t SET y = 'moved', z = -1 WHERE id = 20;
+step s1d: DELETE FROM ov_t WHERE id = 30;
+step s2u: UPDATE ov_t SET x = ov_t.x + ov_s.v FROM ov_s WHERE ov_s.id = ov_t.id; <waiting ...>
+step s1c: COMMIT;
+step s2u: <... completed>
+step s2c: COMMIT;
+step s3sel: SELECT count(*), sum(x), sum(z), count(DISTINCT y) FROM ov_t;
+count|  sum|  sum|count
+-----+-----+-----+-----
+  199|22463|26893|  199
+(1 row)
+
+step s3row: SELECT id, x, y, z FROM ov_t WHERE id IN (9, 10, 20, 30, 40) ORDER BY id;
+id|   x|y    | z
+--+----+-----+--
+ 9|  16|y9   |  
+10|1017|y10  |20
+20|  27|moved|-1
+40|  47|y40  |80
+(4 rows)
+

@@ -61,6 +61,22 @@ fn resnos_of<'a>(c: &'a Carry, node: Option<Node<'_>>) -> Option<&'a ArenaVec<i1
     c.by_node.iter().find(|(n, _)| *n == id).map(|(_, r)| r)
 }
 
+/// OVERLAY (lowerv4 ops/modifytable/update.rs `overlay`): whether the write's child `child` drives its rows from a scan
+/// of `rti` or a child under it: the node reached by the outer side of each nested loop and hash join (the side whose
+/// rows the join hands on as they come) and through each Result over a child. A target that drives has its old row at
+/// hand, so its cells are carried; any other target's old row would ride through a hash build, a sort or a spool.
+pub(crate) fn drives(b: &Builder<'_, '_>, child: Option<Node<'_>>, rti: u32) -> bool {
+    let mut at = child;
+    while let Some(n) = at {
+        if let Some(r) = scanrelid(n) {
+            return crate::ops::shared::carry::under_target(b, rti, r);
+        }
+        let through = n.as_nest_loop().is_some() || n.as_hash_join().is_some() || n.as_result().is_some();
+        at = if through { n.as_plan().and_then(|p| p.lefttree) } else { None };
+    }
+    false
+}
+
 fn scanrelid(node: Node<'_>) -> Option<u32> {
     if let Some(s) = node.as_seq_scan() {
         return Some(s.scan.scanrelid);

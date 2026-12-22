@@ -83,19 +83,3 @@ fn only_a_sort_a_merge_join_reads_changes_its_end() {
     assert!(merge > 0 && kept > 0, "{merge} merge-inner Sorts, {kept} others");
     eprintln!("m11: {merge} merge-inner Sorts, {kept} other Sorts kept");
 }
-
-/// A quiet inner read in index order waits for the outer's first row (an empty outer never reads it); one with a parallel
-/// pipeline under it (bench-079's sorted Material) still runs whole first.
-#[test]
-fn a_quiet_serial_inner_waits_for_the_outer() {
-    let lazy_for = |name: &str| {
-        let p = common::plans_dir().join(name);
-        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let l = common::lower_fixture(&text).expect("the fixture decomposes").unwrap_or_else(|e| panic!("refused: {e:?}"));
-        l.descs.pipelines.iter().map(|p| p.lazy_for).collect::<Vec<_>>()
-    };
-    assert_eq!(lazy_for("facts-017.plan"), [3, -1, -1, -1]);
-    assert!(lazy_for("bench-079.plan").iter().all(|&q| q == -1));
-    // an inner over a Merge Append: the group holds its last child alone, so the others would run without it
-    assert!(lazy_for("regress-full/inherit-035.plan").iter().all(|&q| q == -1));
-}

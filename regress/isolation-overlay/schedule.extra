@@ -467,3 +467,4 @@ test: modifytable-overlay-built-recheck
 test: modifytable-lazy-recheck
 test: entry-fill-no-plan-order
 test: entry-explain-cte-triggers
+test: scan-runtime-key

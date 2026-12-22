@@ -1,0 +1,153 @@
+Parsed test spec with 1 sessions
+
+starting permutation: bitmap join or and left sub lateral param array closed raise
+step bitmap: SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
+step join: SELECT count(*), min(x) FROM (SELECT x FROM rk_o o JOIN rk_i i ON i.id = o.id WHERE o.v LIKE '%m7' AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) LIMIT 100000) s;
+count|  min
+-----+-----
+   49|17556
+(1 row)
+
+step or: SELECT count(*), min(x) FROM (SELECT x FROM rk_o o JOIN rk_i i ON i.id = o.id WHERE o.v LIKE '%m7' AND (i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) OR i.x = 6) LIMIT 100000) s;
+count|min
+-----+---
+   50|  6
+(1 row)
+
+step and: SELECT count(*), min(x) FROM (SELECT x FROM rk_o o JOIN rk_i i ON i.id = o.id WHERE o.v LIKE '%m7' AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) AND i.x < 19000 LIMIT 100000) s;
+count|  min
+-----+-----
+   29|17556
+(1 row)
+
+step left: SELECT count(*), count(x) FROM (SELECT x FROM rk_o o LEFT JOIN rk_i i ON i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) LIMIT 100000) s;
+count|count
+-----+-----
+ 2481| 2481
+(1 row)
+
+step sub: SELECT o.id, (SELECT x FROM rk_i i WHERE i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) ORDER BY h LIMIT 1) FROM rk_o o WHERE o.v LIKE '%m7';
+id|    x
+--+-----
+ 7|17556
+(1 row)
+
+step lateral: SELECT o.id, l.n FROM rk_o o CROSS JOIN LATERAL (SELECT count(*) n FROM rk_i i WHERE i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz)) l WHERE o.v LIKE '%m7';
+id| n
+--+--
+ 7|49
+(1 row)
+
+step param: EXECUTE k ('2028-01-01 01:00+00'); EXECUTE k ('2028-04-01 01:00+00'); EXECUTE k (NULL);
+count
+-----
+   49
+(1 row)
+
+count
+-----
+    6
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step array: EXECUTE a (6); EXECUTE a (NULL);
+count
+-----
+    2
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step closed: EXECUTE z ('none', 0);
+count
+-----
+    0
+(1 row)
+
+step raise: EXECUTE z ('%m7', 0);
+ERROR:  division by zero
+
+starting permutation: index join left sub lateral param array closed raise ordered rows explain
+step index: SET enable_indexscan = on; SET enable_indexonlyscan = on; SET enable_bitmapscan = off;
+step join: SELECT count(*), min(x) FROM (SELECT x FROM rk_o o JOIN rk_i i ON i.id = o.id WHERE o.v LIKE '%m7' AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) LIMIT 100000) s;
+count|  min
+-----+-----
+   49|17556
+(1 row)
+
+step left: SELECT count(*), count(x) FROM (SELECT x FROM rk_o o LEFT JOIN rk_i i ON i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) LIMIT 100000) s;
+count|count
+-----+-----
+ 2481| 2481
+(1 row)
+
+step sub: SELECT o.id, (SELECT x FROM rk_i i WHERE i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) ORDER BY h LIMIT 1) FROM rk_o o WHERE o.v LIKE '%m7';
+id|    x
+--+-----
+ 7|17556
+(1 row)
+
+step lateral: SELECT o.id, l.n FROM rk_o o CROSS JOIN LATERAL (SELECT count(*) n FROM rk_i i WHERE i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz)) l WHERE o.v LIKE '%m7';
+id| n
+--+--
+ 7|49
+(1 row)
+
+step param: EXECUTE k ('2028-01-01 01:00+00'); EXECUTE k ('2028-04-01 01:00+00'); EXECUTE k (NULL);
+count
+-----
+   49
+(1 row)
+
+count
+-----
+    6
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step array: EXECUTE a (6); EXECUTE a (NULL);
+count
+-----
+    2
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step closed: EXECUTE z ('none', 0);
+count
+-----
+    0
+(1 row)
+
+step raise: EXECUTE z ('%m7', 0);
+ERROR:  division by zero
+step ordered: DECLARE c CURSOR WITH HOLD FOR SELECT h, x FROM rk_w WHERE h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) ORDER BY h; FETCH 1 FROM c; MOVE ALL FROM c; CLOSE c;
+h                     |    x
+----------------------+-----
+2028-01-01 00:00:00+00|17520
+(1 row)
+
+s1: NOTICE:  182481 59540083166
+step rows: DO $$ DECLARE r record; n int := 0; s bigint := 0; BEGIN FOR r IN SELECT h, x FROM rk_w WHERE h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) ORDER BY h LOOP n := n + 1; s := s + r.x * (n % 7); END LOOP; RAISE NOTICE '% %', n, s; END $$;
+step explain: EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT h, x FROM rk_w WHERE h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) ORDER BY h;
+QUERY PLAN                                                                                       
+-------------------------------------------------------------------------------------------------
+Index Scan using rk_w_h on rk_w (actual rows=182481.00 loops=1)                                  
+  Index Cond: (h >= date_trunc('hour'::text, '2028-01-01 00:00:00+00'::timestamp with time zone))
+  Index Searches: 1                                                                              
+(3 rows)
+

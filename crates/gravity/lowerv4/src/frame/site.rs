@@ -423,6 +423,10 @@ pub(crate) fn index_site(px: &Px<'_, '_>, d: &SiteDesc, relid: u32, slots: &[u16
     ka.extend_from_slice(attnos);
     s.key_attnos = ka;
     let SiteKind::IndexSource { natts, worker, leaves, ranges, .. } = s.kind else { crate::refuse!(node, Reason::Bug { payload: "an index site of another kind" }) };
+    // the pool's leaf and range walks are cut once per run from the statement's words: a key the host computes at the open
+    // keeps the leader's serial walk (params_key.rs `host_keys_serial`), whose recipe has no claim cells
+    let cut = !slots.contains(&HOST_KEY);
+    let (leaves, ranges) = (leaves && cut, ranges && cut);
     // a ranges site's claim rides in `RANGE_KEYS` cells past the key words (`Reader::claim_at`)
     let claim = if ranges { gravity_program::RANGE_KEYS } else { 0 };
     s.kind = SiteKind::IndexSource { nkeys: (slots.len() + claim) as u16, natts, worker, leaves, ranges };
@@ -474,6 +478,13 @@ mod d607 {
 
     /// The driving attribute of an index scan reading no column over `F`, or the refusal.
     fn drive(byval: bool) -> Result<Vec<LaneId>, crate::Refusal> {
+        with_px(byval, |px, a| {
+            let d = SiteDesc::index_source(a, REL, REL + 1, &[2], &[0], &[]);
+            crate::catch(7, || super::index_site(px, &d, REL, &[0], &[2], 7).0.lanes().iter().map(|l| l.id).collect())
+        })
+    }
+
+    fn with_px<R>(byval: bool, f: impl FnOnce(&Px<'_, '_>, gravity_program::ArenaRef) -> R) -> R {
         let rig = mcx::MemoryContext::new("GravityPlanRig");
         let arena = Arena::new(1 << 16);
         let a = arena.handle();
@@ -482,9 +493,7 @@ mod d607 {
         let facts = F { byval };
         let gx = Gx { graph: &g, facts: &facts, catalog: &gravity_expr::PgCatalog, over: None, mcx: rig.mcx() };
         let mut plan = Sequential::new(a);
-        let px = Px::new(a, &gx, &mut plan);
-        let d = SiteDesc::index_source(a, REL, REL + 1, &[2], &[0], &[]);
-        crate::catch(7, || super::index_site(&px, &d, REL, &[0], &[2], 7).0.lanes().iter().map(|l| l.id).collect())
+        f(&Px::new(a, &gx, &mut plan), a)
     }
 
     /// D607: a relation with no by-value column drives by its first live column (the dropped one skipped), where it
@@ -493,5 +502,23 @@ mod d607 {
     fn a_no_column_index_scan_without_a_by_value_column_drives_by_its_first_live_column() {
         assert_eq!(drive(false).map_err(|r| format!("{r:?}")), Ok(vec![LaneId::Attr(2)]));
         assert_eq!(drive(true).map_err(|r| format!("{r:?}")), Ok(vec![LaneId::Attr(4)]));
+    }
+
+    /// A walk the pool reads in key ranges, one of whose keys the host computes at the open, is the leader's serial walk:
+    /// the site has the recipe's key cell alone (with the ranges form's two claim cells beside it, the computed-key recipe
+    /// did not match its site and the backend aborted). A key bound to a word keeps the form.
+    #[test]
+    fn a_ranges_walk_with_a_host_key_is_the_leaders_serial_walk() {
+        let (word, host) = with_px(true, |px, a| {
+            let mut d = SiteDesc::index_source(a, REL, REL + 1, &[4], &[0], &[4]);
+            d.kind = gravity_program::SiteKind::IndexSource { nkeys: 1, natts: 1, worker: false, leaves: false, ranges: true };
+            let site = |slot: u16| {
+                let s = super::index_site(px, &d, REL, &[slot], &[4], 7).0;
+                (s.ranges(), s.nkeys(), s.key_words(), s.param_slots.to_vec())
+            };
+            (site(0), site(super::HOST_KEY))
+        });
+        assert_eq!(word, (true, 1 + gravity_program::RANGE_KEYS, 1, vec![0]));
+        assert_eq!(host, (false, 1, 1, vec![-1]));
     }
 }

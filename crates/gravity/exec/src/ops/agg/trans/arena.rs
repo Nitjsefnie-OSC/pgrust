@@ -60,7 +60,9 @@ impl Protocol for Arena {
         // holding hosted states (an owner layout with `AggState` slots) homes each group's states (V4R-375): D3062-b, a
         // wide arena's home keeps a state per worker, gathered at the final (`new_keyed`); else it is serial, its folds
         // width 1, so a group's one state advances in input order
-        let keyed = cx.program.pipelines.iter().any(|q| q.owner.is_some_and(|d| d.layout.slot_kinds().contains(&SlotKind::AggState)));
+        // a streamed group's states are its own step's (`streams`): another Agg's keyed record is no home of theirs
+        let streamed = streams(cx.program, p.pipeline as usize, p.arg);
+        let keyed = !streamed && cx.program.pipelines.iter().any(holds);
         let width = cx.widths.iter().copied().max().unwrap_or(1);
         let mut arena = if keyed { AggArena::new_keyed(&aggrefs, &kept, width)? } else { AggArena::new(&aggrefs, &kept, width)? };
         let wide = arena.wide();
@@ -70,7 +72,7 @@ impl Protocol for Arena {
         if p.arg & AGG_ORDERED_FED != 0 {
             arena.ordered_fed(); // aggtrans T6k: the group fed in its Sort's order (lowerv4 fold/hosted.rs `ordered_fed`)
         }
-        if p.arg & AGG_STREAMED != 0 && !keyed {
+        if streamed {
             arena.streamed(); // one open group at a time (lowerv4 group/stream.rs): its context resets at the next group
         }
         if !keyed && agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN && a.groupingSets.is_nil()) {
@@ -161,6 +163,20 @@ impl Merge for Held {
         // `Sync` (raw.rs): the leader's merge alone reaches the arena here.
         super::raw::merge_hosted(leader, partial, &mut |aggno, into, from| super::raw::combine_unshared(&self.arena, aggno, into, from), &self.homed)
     }
+}
+
+/// Whether pipeline `q` folds into a keyed record that holds hosted states (an owner layout with `AggState` slots).
+fn holds(q: &gravity_program::Pipeline) -> bool {
+    q.owner.is_some_and(|d| d.layout.slot_kinds().contains(&SlotKind::AggState))
+}
+
+/// Whether the arena declared on pipeline `k` with Proto argument `arg` is a streamed sorted group's: lowerv4 marked it
+/// (`AGG_STREAMED`) and `k`, the group's own step, folds into no keyed hosted record. The one open group's states are in
+/// the step's frame record (lowerv4 group/stream.rs), so a keyed hosted record elsewhere in the program is another
+/// Agg's, with an arena of its own: a CTE's streamed percentile group beside the main plan's keyed array_agg group kept
+/// every group's sort open to the end of its input while the test was the program's.
+fn streams(program: &Program, k: usize, arg: u64) -> bool {
+    arg & AGG_STREAMED != 0 && !program.pipelines.get(k).is_some_and(holds)
 }
 
 /// The pipelines ending in the plain breaker whose aggregate declared agg.arena on `k` (`k`'s own end, else the plain end
@@ -367,6 +383,10 @@ mod tests {
             Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[1, 2]),
         ]);
         assert_eq!(hosted_reach(&p, 1, &[], true, false, None).as_slice(), [false, true, false, true], "keyed: the hosted fold and its emit");
+        // the emit as a streamed group's step: streamed beside another Agg's keyed hosted record (1), which is not
+        assert!(super::streams(&p, 3, super::AGG_STREAMED | 24), "a streamed group's arena beside a keyed hosted fold");
+        assert!(!super::streams(&p, 1, super::AGG_STREAMED | 5), "an arena whose own pipeline folds into a keyed hosted record");
+        assert!(!super::streams(&p, 3, 24), "an arena lowerv4 did not mark");
         assert_eq!(hosted_reach(&p, 1, &[], true, true, None).as_slice(), [false, false, false, true], "D3062-b wide: the emit alone");
         assert_eq!(hosted_reach(&p, 3, &[], false, false, None).as_slice(), [false, false, false, true], "a serial arena declared on the emit alone");
         let chain = program(vec![ // alloc: Cold

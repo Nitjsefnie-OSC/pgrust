@@ -57,6 +57,8 @@ mod t_facts_m8;
 mod t_facts_m8b;
 #[path = "facts_rows.rs"]
 mod t_facts_rows;
+#[path = "facts_stream_insert_cte.rs"]
+mod t_facts_stream_insert_cte;
 #[path = "facts_typefacts.rs"]
 mod t_facts_typefacts;
 #[path = "facts_uniq_passenger.rs"]

@@ -157,6 +157,8 @@ mod t_sort_m3_owner;
 mod t_sort_m3_walk;
 #[path = "../../lowerv4/tests/srf_m5_class_keyed.rs"]
 mod t_srf_m5_class_keyed;
+#[path = "../../lowerv4/tests/spool_unread_column.rs"]
+mod t_spool_unread_column;
 #[path = "../../lowerv4/tests/srf_m5_l0_srf_args.rs"]
 mod t_srf_m5_l0_srf_args;
 #[path = "../../lowerv4/tests/srf_m5_l0_srf_cells.rs"]

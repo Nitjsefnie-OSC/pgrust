@@ -65,7 +65,7 @@ pub(crate) fn wrap<'p>(b: &mut Builder<'p, '_>, nl: &'p NestLoop<'p>, inner_plan
     if Builder::rows(p).saturating_mul(8 * nc + nc.div_ceil(8) * 8 + p.plan_width.max(0) as u64) > SPOOL_CEILING {
         return Ok(None);
     }
-    let fill = unread_null(b, p, tl, varno);
+    let fill = unread_null(b, inner_plan, p, tl, varno);
     let (Some(fill), Some(cols)) = (fill, identity(b, tl)) else { return Ok(None) };
     spool(b, inner_plan, inner, Some(fill), cols).map(|()| Some(licence))
 }
@@ -113,7 +113,7 @@ pub(crate) fn wrap_tree<'p>(b: &mut Builder<'p, '_>, nl: &'p NestLoop<'p>, inner
     // breaker's projection carries every entry it lists
     let fill = match &inner.source {
         Source::Range { scanrelid, .. } => {
-            let Some(fill) = unread_null(b, p, tl, *scanrelid as i32) else { return Ok(None) };
+            let Some(fill) = unread_null(b, inner_plan, p, tl, *scanrelid as i32) else { return Ok(None) };
             Some(fill)
         }
         _ => None,
@@ -370,15 +370,21 @@ pub(crate) fn material_close<'p>(b: &mut Builder<'p, '_>, m: &'p Material<'p>, i
 
 /// The fill's projection over the scan's target list `tl`: a bare column entry the nest never reads (a physical target
 /// list's, `read` false: facts::demand `entries_read`; the scan carries no lane for it) spooled as a NULL of its type,
-/// so the record keeps every position and each read column its own (as the DISTINCT's unread junk in ops/agg). `None`:
-/// no node allocator, a column of unknown type.
-fn unread_null<'p>(b: &mut Builder<'p, '_>, p: &'p Plan<'p>, tl: &'p NodeList<'p>, varno: i32) -> Option<&'p NodeList<'p>> {
-    let Some(read) = crate::facts::demand::entries_read(b, p) else { return Some(tl) };
+/// so the record keeps every position and each read column its own (as the DISTINCT's unread junk in ops/agg). A Seq Scan
+/// carries the planner's `cb_scan_cols` alone (ops/scan `map_seq_scan`), which leaves an unread column out under a
+/// Subquery Scan too, where `entries_read` knows no parent. `None`: no node allocator, a column of unknown type.
+fn unread_null<'p>(b: &mut Builder<'p, '_>, scan: Node<'p>, p: &'p Plan<'p>, tl: &'p NodeList<'p>, varno: i32) -> Option<&'p NodeList<'p>> {
+    let read = crate::facts::demand::entries_read(b, p);
+    let carried = scan.as_seq_scan().and_then(|s| s.cb_scan_cols.as_ref());
+    if read.is_none() && carried.is_none() {
+        return Some(tl);
+    }
+    let unread = |i: usize, attno: i16| read.as_ref().and_then(|r| r.get(i)).is_some_and(|&r| !r) || carried.is_some_and(|c| !c.is_member(attno as i32));
     let alloc = b.alloc?;
     let mut out = NodeList::with_capacity(alloc, tl.len()).ok()?;
     for (i, n) in tl.iter().enumerate() {
         let te = n.as_target_entry()?;
-        let entry = match te.expr.as_var().filter(|v| v.varno == varno && v.varlevelsup == 0 && v.varattno > 0 && !read.get(i).is_none_or(|&r| r)) {
+        let entry = match te.expr.as_var().filter(|v| v.varno == varno && v.varlevelsup == 0 && v.varattno > 0 && unread(i, v.varattno)) {
             Some(v) => {
                 let (len, byval) = b.facts.type_row(v.vartype).map(|t| (t.typlen as i32, t.byval))?;
                 let null = Node::mk_const(alloc, v.vartype, v.vartypmod, v.varcollid, len, datum::Datum::from_i64(0), true, byval).ok()?;

@@ -73,6 +73,7 @@ pub fn standard_join_search<'mcx>(
             // gathers nothing today; the call keeps C's shape.
             if !crate::relnode::relids_equal(&run.root.rel(rel).relids, &run.root.all_query_rels) {
                 crate::allpaths::generate_useful_gather_paths(run, rel, false)?;
+                crate::allpaths::sort_early_for_row_goal(run, rel)?;
             }
             crate::pathnode::set_cheapest(run, rel)?;
         }

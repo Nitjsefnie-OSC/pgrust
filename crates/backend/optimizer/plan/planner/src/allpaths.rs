@@ -501,6 +501,7 @@ fn set_rel_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResul
         && !crate::relnode::relids_equal(&run.root.rel(rel).relids, &run.root.all_query_rels)
     {
         generate_useful_gather_paths(run, rel, false)?;
+        sort_early_for_row_goal(run, rel)?;
     }
 
     set_cheapest(run, rel)?;
@@ -1830,6 +1831,28 @@ pub(crate) fn generate_useful_gather_paths(
                 override_rows.then_some(rows),
             );
             add_path(run, rel, gm);
+        }
+    }
+    Ok(())
+}
+
+/// gravity: PostgreSQL sorts a relation in the query's order before it joins it only under a Gather Merge
+/// (`generate_useful_gather_paths`), and this planner builds none. Under a row goal that order lets a LIMIT stop the joins
+/// above after a few rows, so the relation's cheapest path is offered sorted here.
+pub(crate) fn sort_early_for_row_goal(run: &mut PlannerRun<'_>, rel: RelId) -> PgResult<()> {
+    if run.root.tuple_fraction <= 0.0 {
+        return Ok(());
+    }
+    let cheapest = {
+        let total = |id: &types_pathnodes::PathId| run.root.path(*id).base().total_cost;
+        let paths = run.root.rel(rel).pathlist.iter().copied();
+        paths.filter(|&id| run.root.path(id).base().param_info.is_none()).min_by(|a, b| total(a).total_cmp(&total(b)))
+    };
+    let Some(cheapest) = cheapest else { return Ok(()) };
+    for keys in get_useful_pathkeys_for_relation(run, rel, false)? {
+        if !types_pathnodes::pathkeys_contained_in(&keys, &run.root.path(cheapest).base().pathkeys) {
+            let sorted = crate::pathnode::create_sort_path(run, rel, cheapest, keys, -1.0);
+            add_path(run, rel, sorted);
         }
     }
     Ok(())

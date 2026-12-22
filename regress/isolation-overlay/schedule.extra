@@ -471,3 +471,4 @@ test: scan-runtime-key
 test: entry-explain-inner-counts
 test: hashjoin-chain-spill
 test: mergejoin-row-goal
+test: sort-early-row-goal

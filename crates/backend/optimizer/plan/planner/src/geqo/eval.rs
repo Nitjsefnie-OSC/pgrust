@@ -112,6 +112,7 @@ fn merge_clump<'mcx>(
                     &run.root.all_query_rels,
                 ) {
                     crate::allpaths::generate_useful_gather_paths(run, joinrel, false)?;
+                    crate::allpaths::sort_early_for_row_goal(run, joinrel)?;
                 }
                 crate::pathnode::set_cheapest(run, joinrel)?;
 

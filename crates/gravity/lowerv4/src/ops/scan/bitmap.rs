@@ -120,6 +120,18 @@ fn computed_cells(px: &mut Px<'_, '_>, node: i32, k: &mut Words<'_, '_>) {
     }
 }
 
+/// Whether a leaf key of `plan` is the host's at every open of the walk whose makers run (lifetime/bound.rs `per_open`): a
+/// key bound at bind on a nest's or SubPlan's inner walk.
+fn opens_keys(px: &Px<'_, '_>, plan: &BitmapPlan<'_>) -> bool {
+    !crate::effects::bitmap_all(plan, &|_, keys, _| {
+        keys.iter().all(|k| match k.form {
+            KeyForm::Null | KeyForm::NotNull => true,
+            KeyForm::Row => k.value.as_row_compare_expr().is_none_or(|rc| rc.rargs.iter().all(|v| !bound::per_open(px, v))),
+            _ => !bound::per_open(px, k.value),
+        })
+    })
+}
+
 fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let gx = px.gx;
     let p = &gx.pipelines()[k];
@@ -128,7 +140,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     if !crate::ops::scan::index::index_fetch(gx, *am, *relid) {
         shape(node, "a bitmap heap scan over a relation that is not a heap table");
     }
-    if *morsel {
+    // the morsel form builds its bitmap once, before any open: a key the host evaluates at every open keeps the serial
+    // source and its per-seek bitmap, as one over an executor parameter does (decompose closure.rs `morsel_form`)
+    if *morsel && !opens_keys(px, plan) {
         return make_morsel(px, k);
     }
     let mut kw = Words::new_in(px.mcx());
@@ -187,8 +201,8 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
 /// The morsel form (decompose closure.rs `morsel_form`). The site stays the decomposer's heap range
 /// site (the claim's `[lo, hi)` is a range of the leader's frozen bitmap entries, hosts bitmap_morsel.rs) and the window
 /// loop is the heap source's (heap.rs `make_over`); the bitmap keys' words are allocated here as the serial form's are
-/// and recorded as the site's `param_slots` (a host key -1), which exec's bitmap claims read to build the bitmap and
-/// D899's `late_owner` reads to bind a runtime key as this pipeline starts. The walk keeps no recheck of its own: the
+/// and recorded as the site's `param_slots`, which exec's bitmap claims read to build the bitmap and D899's `late_owner`
+/// reads to bind a runtime key as this pipeline starts (no key is read per open: `opens_keys`). The walk keeps no recheck of its own: the
 /// decomposer's `bitmapqualorig` filter tests the rows of a page that asks (step/filter.rs `guard`).
 fn make_morsel<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let gx = px.gx;
@@ -202,13 +216,13 @@ fn make_morsel<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
             crate::ops::scan::bitmap_tree::tree(px, node, tree, &mut kw);
         }
     }
-    if !kw.ids.is_empty() || kw.slots.iter().any(|&w| w != crate::frame::site::HOST_KEY && w & EXEC_KEY != 0) {
+    if !kw.ids.is_empty() || kw.slots.iter().any(|&w| w & EXEC_KEY != 0) {
         crate::refuse!(node, Reason::Bug { payload: "a morsel-form bitmap key read per open" });
     }
     let mut s = site.copy_in(px.arena);
     s.param_slots = gravity_program::ArenaVec::new_in(px.arena);
     for &w in kw.slots.iter() {
-        s.param_slots.push(if w == crate::frame::site::HOST_KEY { -1 } else { w as i16 }); // alloc: Program
+        s.param_slots.push(w as i16); // alloc: Program
     }
     crate::ops::scan::heap::make_over(px, k, s, *relid, node)
 }

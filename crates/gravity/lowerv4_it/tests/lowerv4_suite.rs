@@ -139,6 +139,8 @@ mod t_roads_prefetch_fp_general;
 mod t_scan_d509_prune;
 #[path = "../../lowerv4/tests/scan_d665_pruned_root.rs"]
 mod t_scan_d665_pruned_root;
+#[path = "../../lowerv4/tests/scan_inner_bitmap_runtime_key.rs"]
+mod t_scan_inner_bitmap_runtime_key;
 #[path = "../../lowerv4/tests/scan_m2_distinct_count_alone.rs"]
 mod t_scan_m2_distinct_count_alone;
 #[path = "../../lowerv4/tests/scan_m2_index.rs"]

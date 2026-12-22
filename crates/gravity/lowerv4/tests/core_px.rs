@@ -266,7 +266,7 @@ fn a_cancel_lands_between_two_pipelines() {
 struct AtReset<'p>(Sequential<'p>, bool, usize);
 
 impl<'p> WordPlan<'p> for AtReset<'p> {
-    fn need(&mut self, need: &gravity_expr::ParamNeed, typ: Oid, byval: bool) -> Place {
+    fn need(&mut self, need: &gravity_expr::emit::ParamNeed, typ: Oid, byval: bool) -> Place {
         self.0.need(need, typ, byval)
     }
     fn key(&mut self, value: Node<'p>) -> Place {
@@ -277,6 +277,9 @@ impl<'p> WordPlan<'p> for AtReset<'p> {
     }
     fn nest(&mut self, id: i32) {
         self.0.nest(id);
+    }
+    fn reserve(&mut self, n: usize) {
+        self.0.reserve(n);
     }
     fn reset(&mut self) -> bool {
         self.2 += 1;

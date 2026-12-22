@@ -74,6 +74,9 @@ impl HostRecipe for ParamBitmapRecipe {
         let inner = BitmapSource::new(r.clone(), Some(self.recheck.clone())).paged_by(desc);
         box_source(ParamBitmap::new(inner, &self.vals, &self.words, &self.keys, r.words.len()), a)
     }
+    fn bitmap_leaf(&self) -> Option<&SiteRecipe> {
+        Some(&self.leaf)
+    }
     fn clone_box(&self) -> Box<dyn HostRecipe> {
         Box::new(self.clone()) // alloc: Program
     }

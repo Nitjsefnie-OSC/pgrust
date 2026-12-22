@@ -214,7 +214,8 @@ impl HostRegistry {
             Some(Recipe::Bitmap(r, _)) => Some(r),
             Some(Recipe::Rung(r)) => match r.bitmap_morsel().map(|m| &m.bitmap) {
                 Some(crate::ops::scan::bitmap_morsel::MorselBitmap::Leaf(l)) => Some(l),
-                _ => None,
+                Some(_) => None,
+                None => r.bitmap_leaf(),
             },
             _ => None,
         }

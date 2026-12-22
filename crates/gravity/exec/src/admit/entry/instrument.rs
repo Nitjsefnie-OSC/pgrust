@@ -1,7 +1,8 @@
 //! Gravity's EXPLAIN ANALYZE (docs/gravity/entry.md §4): the getters the printer reads for a served statement. The
-//! statement runs its plain program on the plain road (entry `start_ours`), so a node's rows print only where the run
-//! counts them exactly (the root: the statement's rows) and `(actual: not counted)` elsewhere until each node's boundary
-//! is counted; the run's record prints as the `Gravity` block. Every PostgreSQL detail getter answers nothing for a
+//! statement runs its plain program on the plain road (entry `start_ours`), so a node prints the rows and loops this run
+//! counted at its boundary, and `(actual: not counted)` where the program has no boundary for it. They are PostgreSQL's
+//! wherever both engines read the node alike; where they do not (a merge join reads both inputs whole, a hash join reads no
+//! outer row over an empty build), they are the run's. The run's record prints as the `Gravity` block. Every PostgreSQL detail getter answers nothing for a
 //! served node (no guessed count, no time); the initial pruning getters keep PostgreSQL's answers (computed for this
 //! execution's parameters). An Index Only Scan's Heap Fetches is the served walk's own count (`heap_fetches`).
 
@@ -65,22 +66,21 @@ fn root_id(pstmt: &PlannedStmt<'_>) -> Option<i32> {
     pstmt.planTree.and_then(|n| n.as_plan()).map(|p| p.plan_node_id)
 }
 
-/// A served EXPLAIN ANALYZE's node: its rows where the run counts them exactly (the root), not counted elsewhere. `None`
+/// A served EXPLAIN ANALYZE's node: its rows and loops where the run counts them, not counted elsewhere. `None`
 /// for a desc that is no EXPLAIN ANALYZE or never served.
 fn gravity_node(qd: &QueryDesc, plan_node_id: i32) -> Option<GravityNodeRows> {
     stack_depth_core::check_stack_depth_or_panic();
     let s = qd.serve.as_ref().filter(|s| s.report.is_some())?;
     if root_id(qd.plannedstmt()) != Some(plan_node_id) {
-        match init_ran(qd, plan_node_id) {
-            InitRan::Never => return Some(GravityNodeRows::Counted { rows: 0.0, loops: 0.0 }),
-            InitRan::Unknown => return Some(GravityNodeRows::NotCounted),
-            InitRan::Ran | InitRan::NoInit => {}
+        if init_unread(qd, plan_node_id) {
+            return Some(GravityNodeRows::Counted { rows: 0.0, loops: 0.0 });
         }
         if let Some(leaf) = bitmap_leaf_rows(qd, plan_node_id).or_else(|| bitmap_tree_rows(qd, plan_node_id)) {
             return Some(leaf);
         }
-        let rows_of = |id: i32| cell_counts(&s.a.program.instr, &s.instr, id).map(|c| c.0);
-        let counted = cell_counts(&s.a.program.instr, &s.instr, plan_node_id).filter(|_| !hash_side_unknown(qd.plannedstmt(), plan_node_id, &rows_of));
+        let cells = &s.a.program.instr;
+        let counted = cell_counts(cells, &s.instr, plan_node_id).filter(|_| !gravity_decompose::explain::is_bitmap_input(qd.plannedstmt(), plan_node_id));
+        let counted = counted.or_else(|| loops_of(cells, &s.instr, plan_node_id).filter(|_| gravity_decompose::explain::is_silent_write(qd.plannedstmt(), plan_node_id)).map(|n| (0, n)));
         // an Index Only Scan prints its Heap Fetches with its counts: without them (no index-only site of its own) it is
         // not counted
         let counted = counted.filter(|_| !gravity_decompose::explain::is_index_only(qd.plannedstmt(), plan_node_id) || ios_fetches(qd, plan_node_id).is_some());
@@ -104,52 +104,24 @@ fn merge_split(qd: &QueryDesc, id: i32) -> u64 {
     s.a.program.instr.iter().zip(s.instr.iter()).filter(|(c, _)| **c == (mt, 30)).map(|(_, &v)| v).sum()
 }
 
-/// Whether PostgreSQL ran the InitPlan whose plan holds a node (`init_ran`).
-enum InitRan {
-    /// The node is in no InitPlan's plan.
-    NoInit,
-    /// A node reading the InitPlan's parameters evaluated one: PostgreSQL ran it there, once, as the run did.
-    Ran,
-    /// None did (each never ran, or returned no row where only its output columns or its qual read one, its qual seeing no
-    /// row): PostgreSQL never ran it, whatever the run did (a quiet InitPlan runs at its reader pipeline's start).
-    Never,
-    /// Not known from the readers' counts: its nodes are not counted.
-    Unknown,
-}
-
-/// Node `id`'s InitPlan, run or not as PostgreSQL 18.6 runs it: at the first evaluation of one of its parameters
-/// (ExecEvalParamExec), never before. Its readers (decompose explain `init_readers`) decide by their own counts: a reader
-/// that started reads it at its start (a one-time filter, runtime index keys, a Limit's count, exec-time pruning); one that
-/// returned a row read it in its qual or its output columns; one that never ran, or returned no row and reads it only in
-/// its output columns (or in its qual and read no row at all: its Filter removed none), read nothing. Exact or absent:
-/// any reader the counts cannot decide leaves the InitPlan's nodes not counted. `Never` prints only for an InitPlan the
-/// lowering proved quiet (lowerv4 `Ctr::InitQuiet`: it calls nothing VOLATILE and cannot raise, so a run of it shows
-/// nothing but its counts) or one the run itself never ran (its root counted no loop); any other is not counted.
-fn init_ran(qd: &QueryDesc, id: i32) -> InitRan {
+/// Node `id` is in the plan of an InitPlan PostgreSQL 18.6 never ran, whatever the run did (a quiet InitPlan runs at its
+/// reader pipeline's start): PostgreSQL runs one at the first evaluation of one of its parameters (ExecEvalParamExec), never
+/// before. Its readers (decompose explain `init_readers`) decide by their own counts: a reader that started reads it at its
+/// start (a one-time filter, runtime index keys, a Limit's count, exec-time pruning); one that returned a row read it in its
+/// qual or its output columns; one that never ran, or returned no row and reads it only in its output columns (or in its
+/// qual and read no row at all: its Filter removed none), read nothing. False where the counts of any reader cannot decide,
+/// and for an InitPlan that ran but that the lowering did not prove quiet (lowerv4 `Ctr::InitQuiet`: it calls nothing
+/// VOLATILE and cannot raise, so a run of it shows nothing but its counts).
+fn init_unread(qd: &QueryDesc, id: i32) -> bool {
     let cx = mcx::MemoryContext::new_bump("GravityExplainScan"); // EXPLAIN-only scratch: the decompose walk's lists, gone with the call
-    let Some((plan_id, root, readers)) = gravity_decompose::explain::init_readers(cx.mcx(), qd.plannedstmt(), id) else { return InitRan::NoInit };
-    let Some(s) = qd.serve.as_ref() else { return InitRan::Unknown };
+    let Some((plan_id, root, readers)) = gravity_decompose::explain::init_readers(cx.mcx(), qd.plannedstmt(), id) else { return false };
+    let Some(s) = qd.serve.as_ref() else { return false };
     let quiet = s.a.program.instr.iter().any(|x| x.0 == plan_id && x.1 == INIT_QUIET) || cell_counts(&s.a.program.instr, &s.instr, root).is_some_and(|c| c.1 == 0);
-    let mut never = quiet;
-    for (n, r) in readers {
-        let (rows, loops) = match gravity_node(qd, n) {
-            Some(GravityNodeRows::Counted { rows, loops }) => (rows, loops),
-            _ => return InitRan::Unknown,
-        };
-        if loops <= 0.0 {
-            continue;
-        }
-        if r.start || (rows > 0.0 && (r.qual || r.out)) {
-            return InitRan::Ran;
-        }
-        let seen = || scan_filtered(qd, n).map(|f| f + rows);
-        let quiet = !r.other && (!r.qual || seen() == Some(0.0));
-        if r.qual_first && seen().is_some_and(|x| x > 0.0) && !r.other {
-            return InitRan::Ran;
-        }
-        never &= quiet;
-    }
-    if never { InitRan::Never } else { InitRan::Unknown }
+    quiet && readers.into_iter().all(|(n, r)| {
+        let Some(GravityNodeRows::Counted { rows, loops }) = gravity_node(qd, n) else { return false };
+        let unseen = || scan_filtered(qd, n).is_some_and(|f| f + rows == 0.0);
+        loops <= 0.0 || !(r.start || r.other || (rows > 0.0 && (r.qual || r.out))) && (!r.qual || unseen())
+    })
 }
 
 /// lowerv4 `Ctr::InitQuiet`: the marker cell (keyed by the InitPlan's plan id) of an InitPlan the lowering proved quiet.
@@ -214,7 +186,7 @@ fn append_loops(qd: &QueryDesc, id: i32) -> Option<u64> {
     }
 }
 
-/// A served Bitmap Index Scan under its Bitmap Heap Scan (decompose `explain::sole_bitmap_leaf`) as PostgreSQL's
+/// A served Bitmap Index Scan under its Bitmap Heap Scan (decompose `explain::bitmap_leaf`) as PostgreSQL's
 /// MultiExecBitmapIndexScan counts it: the tuples its index's amgetbitmap reported over the execution (the site's
 /// `BitmapCounts::NTIDS`) over the heap scan's loops (one bitmap per start); `None` where the pair or its site is not
 /// one, or the heap scan is not counted.
@@ -255,27 +227,18 @@ fn bitmap_tree_rows(qd: &QueryDesc, id: i32) -> Option<GravityNodeRows> {
 
 /// Node `id`'s bitmap pair's heap scan node and its site's counters over this execution (hosts `BitmapCounts`: tuples,
 /// exact / lossy pages, rows the recheck removed, rows the walk's qual dropped), where `id` is one of the pair and one
-/// site builds that index's bitmap for that heap; `None` otherwise.
+/// site builds the Bitmap Index Scan's bitmap (its recipe holds that plan node); `None` otherwise.
 fn bitmap_counts(qd: &QueryDesc, id: i32) -> Option<(i32, gravity_hosts::instr::Counts)> {
     let s = qd.serve.as_ref().filter(|s| s.done)?;
-    let (heap_node, heap, index, sole) = gravity_decompose::explain::bitmap_leaf(qd.plannedstmt(), id)?;
-    let ours = |i: usize| s.a.registry.bitmap_recipe(i).is_some_and(|r| r.heap == heap && r.index == index);
-    let mut sites = if sole {
-        scratch((0..s.site_bitmap.len()).filter(|&i| ours(i)))
-    } else {
-        // a pair over a heap and index another pair of the plan scans too (partition_prune #420: a write's arm and the same
-        // leaf under its source's Materialize): the site the heap scan's own program pipelines drive (its `Ctr::Pipe` cells);
-        // none under a Materialize over a relation the statement writes (`written_under_material`: PostgreSQL's lazy fill
-        // meets the write's rows, the run's whole fill does not)
-        if gravity_decompose::explain::written_under_material(qd.plannedstmt(), heap_node) {
-            return None;
-        }
-        let p = &s.a.program.pipelines;
-        scratch(node_pipes(&s.a.program.instr, heap_node).filter_map(|q| usize::try_from(p.get(q as usize)?.driving_site).ok()).filter(|&i| ours(i)))
-    };
-    sites.with_vec(|v| v.dedup());
-    match *sites.as_slice() {
-        [i] => Some((heap_node, *s.site_bitmap.get(i)?.as_ref()?)),
+    let (heap_node, leaf, sole) = gravity_decompose::explain::bitmap_leaf(qd.plannedstmt(), id)?;
+    // a pair over a heap and index another pair of the plan scans too, under a Materialize over a relation the statement
+    // writes (partition_prune #420): PostgreSQL's lazy fill meets the write's rows, the run's whole fill does not
+    if !sole && gravity_decompose::explain::written_under_material(qd.plannedstmt(), heap_node) {
+        return None;
+    }
+    let mut sites = (0..s.site_bitmap.len()).filter(|&i| s.a.registry.bitmap_recipe(i).is_some_and(|r| r.plan_node() == Some(leaf)));
+    match (sites.next(), sites.next()) {
+        (Some(i), None) => Some((heap_node, *s.site_bitmap[i].as_ref()?)),
         _ => None,
     }
 }
@@ -297,26 +260,9 @@ fn cell_counts(cells: &[(i32, u8)], values: &[u64], plan_node_id: i32) -> Option
     Some((rows?, loops?))
 }
 
-/// Node `id` is on a side of a hash join whose rows PostgreSQL may read otherwise than the run: PG's ExecHashJoin may
-/// fetch the first outer row before it builds (a cost test), builds nothing after an empty outer, and reads no more of
-/// the outer after an empty build (`!HJ_FILL_OUTER`), where the run builds first and reads no outer over an empty build.
-/// So an outer side counts only over a build the run found non-empty or a join that keeps unmatched outer rows, and an
-/// inner side only under an outer known non-empty (the join's or its outer child's rows) or a join that keeps unmatched
-/// inner rows; elsewhere the side's nodes are not counted. So are the nodes decompose `explain::uncountable` names (a
-/// bitmap index node, any node under a merge join). `rows_of`: a node's counted rows.
-fn hash_side_unknown(pstmt: &PlannedStmt<'_>, id: i32, rows_of: &dyn Fn(i32) -> Option<u64>) -> bool {
-    let positive = |n: Option<i32>| n.and_then(rows_of).is_some_and(|r| r > 0);
-    if gravity_decompose::explain::uncountable(pstmt, id) {
-        return true;
-    }
-    let cx = mcx::MemoryContext::new_bump("GravityExplainScan"); // EXPLAIN-only scratch: the decompose walk's lists, gone with the call
-    let sides = gravity_decompose::explain::hash_sides(cx.mcx(), pstmt, id);
-    let r = sides.iter().any(|h| match h.inner {
-        _ if h.keeps => false,
-        false => !positive(h.build),
-        true => !positive(Some(h.join)) && !positive(h.outer),
-    });
-    r
+/// A node's starts (its `Loops` cells), `None` where the program counts none.
+fn loops_of(cells: &[(i32, u8)], values: &[u64], plan_node_id: i32) -> Option<u64> {
+    cells.iter().zip(values).filter(|(c, _)| **c == (plan_node_id, 1)).map(|(_, &v)| v).reduce(u64::wrapping_add)
 }
 
 /// A node's own rows (its `Rows` cells), `None` where it has none or the run cut them short.

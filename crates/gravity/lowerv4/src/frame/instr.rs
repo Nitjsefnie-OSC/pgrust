@@ -82,7 +82,7 @@ pub enum Ctr {
     /// The InitPlan whose plan id the cell's `node` holds is quiet (decompose F5: it calls nothing VOLATILE and cannot
     /// raise), so a run of it ahead of PostgreSQL's first read of its parameter shows nothing but its own counts: EXPLAIN
     /// ANALYZE may print it never executed where no node reading its parameters evaluated one (exec instrument.rs
-    /// `init_ran`). A cell nothing adds to.
+    /// `init_unread`). A cell nothing adds to.
     InitQuiet = 40,
     /// nest.selfspool (D3814): the node is a synthetic Materialize's fill and emit (decompose self_spool.rs `wrap`, no plan
     /// node of its own), which PostgreSQL rescans per outer row: only its reader counts it (a loop per re-open, the rows it

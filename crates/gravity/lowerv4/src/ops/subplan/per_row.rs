@@ -78,7 +78,8 @@ enum Link {
 enum Body<'g> {
     /// A Result without a child: its one-time qual and quals in order, and the entries the fold reads; D1262: the rerun set
     /// of its InitPlans, re-armed at every call before the Result reads a parameter.
-    Once { tests: PgVec<'g, ExId>, cols: PgVec<'g, ExId>, rerun: Option<crate::rerun::sets::Rerun> },
+    /// `nodes`: its plan nodes, each one loop a call and one row past the tests (EXPLAIN ANALYZE).
+    Once { tests: PgVec<'g, ExId>, cols: PgVec<'g, ExId>, rerun: Option<crate::rerun::sets::Rerun>, nodes: PgVec<'g, i32> },
     Scan(Inner<'g>),
 }
 
@@ -512,9 +513,6 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         SubLink::MultiExpr => Link::MultiExpr,
         SubLink::Cte => bug(node, "a CTE link on a per-row SubPlan"),
     };
-    if crate::frame::instr::on() {
-        shape(node, "an instrumented SubPlan (EXPLAIN ANALYZE's loop counters)");
-    }
     // B2c: evaluated where its reader reaches it, per reference, as PG's interpreter does: under a conditional expression,
     // and a VOLATILE one read in several places; V4R-499: over a join qual's pair, a VALUES row's source row
     let lend = if reader { Lend::Reader } else { site::mode(p, j, d, fed, node) };
@@ -645,7 +643,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         let quals = ip.ops.iter().filter_map(|op| if let Op::Filter(q) | Op::Gate(q) = op { Some(*q) } else { None });
         let tests: PgVec<'g, ExId> = quals.flat_map(|q| q.as_list().map_or_else(|| mcx::pg_vec![in mcx; q], |l| l.iter().collect_in(mcx))).map(|q| ex.0.compile_at(px, (k, j), q, None, node)).collect_in(mcx);
         let cols: PgVec<'g, ExId> = cols.iter().map(|&e| ex.0.compile_at(px, (k, j), e, None, node)).collect_in(mcx);
-        Body::Once { tests, cols, rerun: set_at.map(|i| crate::rerun::sets::Rerun::declare(px, k, i)) }
+        Body::Once { tests, cols, rerun: set_at.map(|i| crate::rerun::sets::Rerun::declare(px, k, i)), nodes: ip.node_ops.iter().map(|n| n.node_id).collect_in(mcx) }
     } else {
         Body::Scan(nest_inner::make(px, k, j))
     };
@@ -1008,7 +1006,8 @@ impl Eval for Sub<'_> {
             sr::acc_call(b, env, (self.acc, self.node), AccOp::Begin, &[]);
         }
         match &self.body {
-            Body::Once { tests, cols, rerun } => {
+            Body::Once { tests, cols, rerun, nodes } => {
+                nodes.iter().for_each(|&n| crate::frame::instr::count_one(b, env.ctx, n, crate::frame::instr::Ctr::Loops));
                 rerun.iter().for_each(|r| r.run(b, env));
                 let l_done = b.create_block(&[]);
                 for &q in tests.iter() {
@@ -1017,6 +1016,7 @@ impl Eval for Sub<'_> {
                     b.cond_br(pass, (l_on, &[]), (l_done, &[]));
                     b.switch_to(l_on);
                 }
+                nodes.iter().for_each(|&n| crate::frame::instr::count_one(b, env.ctx, n, crate::frame::instr::Ctr::Rows));
                 let mut vals: PgVec<'_, (Value, Value)> = mcx::reserved_in(cols.len(), env.mcx);
                 for &c in cols.iter() {
                     let (v, valid) = self.ex.0.emit(b, env, self.node, row, c);

@@ -161,7 +161,7 @@ pub fn resolve<'g>(px: &mut Px<'g, '_>) -> Vec<Mechs<'g>> {
     arms_span(px, &runs, &out);
     // EXPLAIN ANALYZE: each quiet InitPlan (the effects home's `init_unseen`: it neither acts nor may raise; a CTE's plan is
     // its CTE Scans' to run) is marked, so EXPLAIN may print it never executed where PostgreSQL never read its parameters
-    // (exec instrument.rs `init_ran`)
+    // (exec instrument.rs `init_unread`)
     for i in gx.graph.init_plans.iter().filter(|i| !matches!(i.link, gravity_decompose::ops::shared::subplan::SubLink::Cte) && i.param >= 0) {
         if crate::effects::visible::pgrc::init_unseen(gx, i.param) {
             instr::init_quiet(i.plan_id);
@@ -192,11 +192,8 @@ fn plan_bounds(gx: &Gx<'_, '_>, k: usize) {
     let writes: PgVec<'_, i32> = p.ops.iter().enumerate().filter(|(_, op)| matches!(op, gravity_decompose::Op::Write(_))).filter_map(|(j, _)| owner(j)).collect_in(gx.mcx);
     let hash = matches!(gx.end_kind(k), crate::graph::EndKind::Breaker(gravity_abi::breaker::BreakerKind::HashBuild));
     // D3815: a nest's catalog / keyed build (decompose join.rs `map_catalog`) is no Hash node of PostgreSQL's: its entry is
-    // the nest's, whose rows are the probe's; and its inner's nodes ran once here where PostgreSQL rescans them per outer row
+    // the nest's, whose rows are the probe's
     let catalog = hash && catalog_build(gx, k);
-    if catalog {
-        instr::uncounted(entries.iter().filter(|e| !e.2).map(|e| e.0));
-    }
     let lead = p.ops.iter().take_while(|op| matches!(op, gravity_decompose::Op::Filter(_))).count();
     instr::plan_pipeline(k, &entries, p.ops.len(), hash && !catalog, lead, &|n| writes.contains(&n));
 }

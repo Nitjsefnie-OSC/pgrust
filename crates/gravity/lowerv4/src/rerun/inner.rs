@@ -425,20 +425,17 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     if held.is_some() && source.once() || (held.is_some() || steps.iter().any(|s| s.flushes())) && (copy.is_some() || memo.is_some()) {
         shape(node, INNER_BEYOND_FORMS);
     }
-    // (`merge` holds for any breaker source the owner's set runs, a streamed union's last feed too)
-    let below = instr_plan(gx, k, ik, rerun.is_none() && !refill && !win && (union.is_some() || !merge), union.as_ref(), m.or(gates.last().map(|g| g.2)));
+    let below = instr_plan(gx, k, ik, union.as_ref(), m.or(gates.last().map(|g| g.2)));
     Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, memo, limit, probe, copy, held, below, ahead }
 }
 
-/// EXPLAIN ANALYZE (frame/instr.rs `plan_inner`): an inner whose rows its own steps hand on (`simple`: a scan or siteless
-/// source, a Material's spool (nest.spool), or a union streamed arm by arm (`union`, nest/inner_arms.rs), no rerun set,
-/// window or merge reader) counts its nodes at its boundaries, its loops at each re-open; a streamed union's arms each
-/// count theirs as they open (`instr::arm_key`: an arm with a one-time gate is not counted); any other inner's nodes are
-/// not counted. A spool's reader counts the Materialize as PostgreSQL's ExecMaterial does: one loop per re-open
+/// EXPLAIN ANALYZE (frame/instr.rs `plan_inner`): an inner counts its nodes at its boundaries, its loops at each re-open (the
+/// members of its rerun set count theirs in their own functions); a union streamed arm by arm (`union`, nest/inner_arms.rs)
+/// counts each arm's as it opens (`instr::arm_key`: an arm with a one-time gate is not counted). A spool's reader counts the Materialize as PostgreSQL's ExecMaterial does: one loop per re-open
 /// (ExecReScanMaterial per outer row), the rows it hands on (its child's rows are its fill pipeline's own). Returns
 /// the nodes below op `split` (a Memoize's, or the lowest one-time gate's), whose loops count only where the source
 /// opens.
-fn instr_plan<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, ik: usize, simple: bool, union: Option<&(usize, u8, Vec<usize>)>, split: Option<usize>) -> PgVec<'g, i32> {
+fn instr_plan<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, ik: usize, union: Option<&(usize, u8, Vec<usize>)>, split: Option<usize>) -> PgVec<'g, i32> {
     use crate::frame::instr;
     let mcx = gx.mcx;
     if !instr::on() {
@@ -453,11 +450,6 @@ fn instr_plan<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, ik: usize, simple: bo
         None => &[],
     };
     let spool = matches!(ip.source, Source::Breaker { .. }) && gx.source_kind(ik) == KindId::NestSpool;
-    if !simple || (matches!(ip.source, Source::Breaker { .. }) && union.is_none() && !spool) {
-        instr::uncounted(entries.iter().map(|e| e.0));
-        arms.iter().for_each(|&kf| instr::uncounted(gx.pipelines()[kf].node_ops.iter().map(|n| n.node_id)));
-        return PgVec::new_in(mcx);
-    }
     // D3814: nest.selfspool's synthetic Materialize (no plan node: its fill runs the inner node's own ops under its id, where
     // a plan Material's fill runs its child's): PostgreSQL rescans that node per outer row, so its loops are this reader's
     if let (true, Source::Breaker { slot }, Some(&(t, _, _))) = (spool, &ip.source, entries.first()) {

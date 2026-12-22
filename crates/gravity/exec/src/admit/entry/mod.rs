@@ -1135,8 +1135,8 @@ fn start_ours(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
         let publish = run::Publishing::mark(ident.is_some() && !qd.plannedstmt().invalItems.is_nil());
         let (mut home, mut amcx) = (0, None);
         let (t_admit, mut memo) = (analyze.then(gravity_driver::entry::record::now_ns), false);
-        // an EXPLAIN ANALYZE admits the instrumented program; one its lowering refuses (an instrumented nest, a per-row
-        // SubPlan, a Memoize) runs the plain program, its nodes below the root not counted
+        // an EXPLAIN ANALYZE admits the instrumented program; one its lowering refuses runs the plain
+        // program, its nodes below the root not counted
         let mut admit = |inst: bool| {
             let _mark = Instrumenting::mark(inst);
             crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, depth| -> PgResult<Result<(Box<crate::Admitted>, Option<gravity_program::PlanKey>), String>> {

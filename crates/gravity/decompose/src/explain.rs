@@ -1,22 +1,6 @@
 //! The plan facts Gravity's EXPLAIN ANALYZE reads at print time (exec admit/entry instrument.rs, docs/gravity/entry.md §4).
-use types_nodes::jointype::JoinType;
 use types_nodes::plannodes::{Append, BitmapAnd, BitmapHeapScan, BitmapIndexScan, BitmapOr, IndexOnlyScan, MergeAppend, PlannedStmt, SubqueryScan};
 use types_nodes::{Node, NodeTag};
-
-/// One hash join above a node: the side the node is on and the nodes whose counts tell how PostgreSQL read that side.
-pub struct HashSide {
-    /// The node is under the join's inner (build) side; else under its outer side.
-    pub inner: bool,
-    /// The join keeps that side's unmatched rows (an outer side: LEFT, ANTI, FULL; an inner side: RIGHT, RIGHT ANTI,
-    /// FULL), so PostgreSQL reads the side whole whatever the other side holds.
-    pub keeps: bool,
-    /// The join's node id.
-    pub join: i32,
-    /// Its outer child's node id.
-    pub outer: Option<i32>,
-    /// Its inner child's (the Hash node's) id.
-    pub build: Option<i32>,
-}
 
 /// Node `id` in the statement's plan tree or its subplans: the plan nodes above it (each with the side taken, its inner
 /// or not) and the node.
@@ -27,34 +11,17 @@ fn located<'m, 'a>(m: mcx::Mcx<'m>, stmt: &PlannedStmt<'a>, id: i32) -> Option<(
     found.map(|n| (path, n))
 }
 
-/// Node `id`'s rows are not a count the run can print as PostgreSQL's: a bitmap index scan, BitmapAnd or BitmapOr
-/// (PostgreSQL counts the TIDs it puts in the bitmap, or none, not rows), or a node under a merge join (PostgreSQL's
-/// merge join reads each input only until the other ends, and never starts its inner after an empty outer, where the
-/// run sorts and reads both whole).
-pub fn uncountable(stmt: &PlannedStmt<'_>, id: i32) -> bool {
+/// Node `id` hands no rows on: a Bitmap Index Scan, BitmapAnd or BitmapOr (PostgreSQL counts the TIDs it puts in the bitmap,
+/// or none: exec instrument.rs `bitmap_leaf_rows`, `bitmap_tree_rows`).
+pub fn is_bitmap_input(stmt: &PlannedStmt<'_>, id: i32) -> bool {
     let cx = mcx::MemoryContext::new_bump("GravityExplainScan"); // the walk's path: gone with the call
-    let Some((path, n)) = located(cx.mcx(), stmt, id) else { return false };
-    matches!(n.node_tag(), NodeTag::T_BitmapIndexScan | NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr)
-        || path.iter().any(|(a, _)| a.node_tag() == NodeTag::T_MergeJoin)
+    located(cx.mcx(), stmt, id).is_some_and(|(_, n)| matches!(n.node_tag(), NodeTag::T_BitmapIndexScan | NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr))
 }
 
-/// The hash joins above node `id` in the statement's plan tree or its subplans, the nearest last (empty when `id` is
-/// under none or is not found).
-pub fn hash_sides<'m>(m: mcx::Mcx<'m>, stmt: &PlannedStmt<'_>, id: i32) -> mcx::PgVec<'m, HashSide> {
-    let Some((path, _)) = located(m, stmt, id) else { return mcx::PgVec::new_in(m) };
-    let id_of = |n: Option<Node<'_>>| n.and_then(|n| n.as_plan()).map(|p| p.plan_node_id);
-    mcx::CollectIn::collect_in(
-        path.iter().filter_map(|&(h, inner)| {
-            let (p, j) = (h.as_plan()?, h.as_hash_join()?);
-            let jt = j.join.jointype;
-            let keeps = match inner {
-                false => matches!(jt, JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_FULL),
-                true => matches!(jt, JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_ANTI | JoinType::JOIN_FULL),
-            };
-            Some(HashSide { inner, keeps, join: p.plan_node_id, outer: id_of(p.lefttree), build: id_of(p.righttree) })
-        }),
-        m,
-    )
+/// Node `id` is a ModifyTable without RETURNING (it returns no row, whatever it wrote).
+pub fn is_silent_write(stmt: &PlannedStmt<'_>, id: i32) -> bool {
+    let cx = mcx::MemoryContext::new_bump("GravityExplainScan"); // the walk's path: gone with the call
+    located(cx.mcx(), stmt, id).and_then(|(_, n)| n.as_modify_table()).is_some_and(|m| m.returningLists.is_nil())
 }
 
 /// Node `id`'s heap and index when it is an Index Only Scan and the only one over them in the statement's plan tree and
@@ -69,18 +36,10 @@ pub fn sole_index_only(stmt: &PlannedStmt<'_>, id: i32) -> Option<(u32, u32)> {
     (scans.iter().filter(|s| s.2 == index && rel(s.1) == Some(heap)).count() == 1).then_some((heap, index))
 }
 
-/// Node `id`'s Bitmap Heap Scan and its heap and index (heap scan node, heap relid, index), when `id` is a Bitmap Heap
-/// Scan whose bitmap is one Bitmap Index Scan, or that Bitmap Index Scan, and the pair is the only one over that heap and
-/// index in the statement's plan tree and its subplans (a site that builds that index's bitmap for its heap's rows is
-/// then this pair's); `None` otherwise (a BitmapAnd / BitmapOr input).
-pub fn sole_bitmap_leaf(stmt: &PlannedStmt<'_>, id: i32) -> Option<(i32, u32, u32)> {
-    bitmap_leaf(stmt, id).filter(|b| b.3).map(|b| (b.0, b.1, b.2))
-}
-
-/// Node `id`'s Bitmap Heap Scan and its heap and index as `sole_bitmap_leaf` reads them, with whether the pair is the only
-/// one over that heap and index (`.3`): where it is not (a write's arm over a leaf its source scans again, partition_prune
-/// #420), only the site the heap scan's own pipeline drives is the pair's (exec instrument.rs `bitmap_counts`).
-pub fn bitmap_leaf(stmt: &PlannedStmt<'_>, id: i32) -> Option<(i32, u32, u32, bool)> {
+/// The Bitmap Heap Scan and its one Bitmap Index Scan (their node ids) when `id` is either, with whether no other such pair
+/// of the statement's plan tree and its subplans scans that heap by that index (`.2`); `None` otherwise (a BitmapAnd /
+/// BitmapOr input).
+pub fn bitmap_leaf(stmt: &PlannedStmt<'_>, id: i32) -> Option<(i32, i32, bool)> {
     fn walk(n: Node<'_>, out: &mut mcx::PgVec<'_, (i32, i32, u32, u32)>) {
         crate::walk::stack_check(); // D3748
         let Some(p) = n.as_plan() else { return };
@@ -95,9 +54,9 @@ pub fn bitmap_leaf(stmt: &PlannedStmt<'_>, id: i32) -> Option<(i32, u32, u32, bo
     let mut pairs = mcx::PgVec::new_in(cx.mcx());
     stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).for_each(|r| walk(r, &mut pairs));
     let rel = |rti: u32| (rti as usize).checked_sub(1).filter(|&i| i < stmt.rtable.len()).and_then(|i| stmt.rtable.nth(i).as_range_tbl_entry()).map(|r| r.relid);
-    let &(heap_node, _, rti, index) = pairs.iter().find(|s| s.0 == id || s.1 == id)?;
+    let &(heap_node, leaf, rti, index) = pairs.iter().find(|s| s.0 == id || s.1 == id)?;
     let heap = rel(rti)?;
-    Some((heap_node, heap, index, pairs.iter().filter(|s| s.3 == index && rel(s.2) == Some(heap)).count() == 1))
+    Some((heap_node, leaf, pairs.iter().filter(|s| s.3 == index && rel(s.2) == Some(heap)).count() == 1))
 }
 
 /// Where a BitmapAnd, a BitmapOr or a Bitmap Index Scan under one sits (`bitmap_tree`).

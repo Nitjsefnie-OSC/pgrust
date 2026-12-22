@@ -48,7 +48,7 @@ pub fn run(qd: &mut QueryDesc, count: u64, dest: &mut DestReceiver<'_>) -> PgRes
         let probe = serve.report.is_some().then_some(crate::admit::entry::instrument::buffer_probe as fn() -> gravity_driver::entry::record::Bufs);
         let b0 = probe.map(|_| ::instrument::pg_buffer_usage());
         let token = (serve.report.is_some() || b.reporting()).then(|| b.entry.record_open_probed(&serve.a.program, probe));
-        let ran = crate::runner::hand(depth, nested.as_ref(), || drive(mcx, &mut b.entry, &mut b.plan_scratch, &mut serve.a, None, snap, &kparams[..nk], &knulls[..nk], cid, cmd, dest, None, None));
+        let ran = crate::runner::hand(depth, nested.as_ref(), || drive(mcx, &mut b.entry, &mut b.plan_scratch, &mut serve.a, None, snap, &kparams[..nk], &knulls[..nk], cid, cmd, dest, None, None, false));
         let runs = token.map(|t| b.entry.record_close(t));
         if let Some(b0) = b0 {
             ::instrument::buffer_usage_accum_diff(&mut serve.bufusage, &::instrument::pg_buffer_usage(), &b0);

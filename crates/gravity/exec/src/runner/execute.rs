@@ -705,7 +705,7 @@ fn simple_at(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, mut kept_snap
         let reads0 = b.reporting().then(gravity_driver::mem::spill::read_counts);
         let uncapped0 = b.reporting().then(gravity_driver::mem::grow::uncapped_at);
         let named0 = b.reporting().then(gravity_driver::mem::grow::named_at);
-        let res = drive(mcx, &mut b.entry, &mut b.plan_scratch, a, None, &snap, &kparams[..nk], &knulls[..nk], cid, cmd, dest, Some(&mut *wire), None);
+        let res = drive(mcx, &mut b.entry, &mut b.plan_scratch, a, None, &snap, &kparams[..nk], &knulls[..nk], cid, cmd, dest, Some(&mut *wire), None, true);
         let runs = token.map(|t| b.entry.record_close(t));
         // C10: one line when the run's spilling breakers grew or pinned past their grant on the uncapped road (an erroring
         // run's too): `unnamed` ones took a road no lowering named (a bug key), `named` ones a SPILL-DEBT row's, by row

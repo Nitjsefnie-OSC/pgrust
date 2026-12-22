@@ -33,14 +33,18 @@ pub struct Ran {
     pub node: u8,
 }
 
+/// `own_query`: the caller opened no AFTER trigger query for the statement. The entry's ExecutorStart did, and its
+/// ExecutorFinish ends it: a second one here would fire the events a level below the statement's trigger counts.
 #[allow(clippy::too_many_arguments)]
-pub fn drive(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, scratch: &mut PlanScratch, a: &mut Admitted, key: Option<PlanKey>, snapshot: &Rc<SnapshotData<'static>>, params: &[u64], nulls: &[u8], cid: u32, cmd: Cmd, dest: &mut DestReceiver<'_>, wire: Option<&mut gravity_wire::WireNode>, formats: Option<&[i16]>) -> PgResult<Ran> {
+pub fn drive(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, scratch: &mut PlanScratch, a: &mut Admitted, key: Option<PlanKey>, snapshot: &Rc<SnapshotData<'static>>, params: &[u64], nulls: &[u8], cid: u32, cmd: Cmd, dest: &mut DestReceiver<'_>, wire: Option<&mut gravity_wire::WireNode>, formats: Option<&[i16]>, own_query: bool) -> PgResult<Ran> {
     let remote = matches!(dest.mydest(), CommandDest::Remote | CommandDest::RemoteExecute | CommandDest::RemoteSimple);
     let _sent = gravity_driver::ahead_trace::statement(false); // construct C2 R3: one run, no row of it sent yet
     snapmgr::PushActiveSnapshot(snapshot)?;
     gravity_driver::take_unsupported(); // D1443: this run's failing pipeline only
     gravity_driver::take_ahead(None); // `DECISIONS.md` 4 (D) b: this run's run-ahead error only
-    crate::ops::modifytable::after_query::begin(cmd);
+    if own_query {
+        crate::ops::modifytable::after_query::begin(cmd);
+    }
     // a composed statement's InitPlans fill their exec words first (a copy of the image: the caller's is the binding's);
     // pglfast C3: a statement without InitPlans writes none, so it runs on the caller's words (no copy per statement)
     let n = params.len();
@@ -106,7 +110,9 @@ pub fn drive(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, scratch: &mut
         if let Some(c) = cut.as_mut() {
             ran.rows = c.drain().map_err(glue::pg_error)?;
         }
-        crate::ops::modifytable::after_query::end(cmd)?;
+        if own_query {
+            crate::ops::modifytable::after_query::end(cmd)?;
+        }
         Ok(ran)
     });
     // D4474: the wire node keeps at most FRAME_KEEP of its framing buffer past the run (printtup's shutdown frees its row buffer)

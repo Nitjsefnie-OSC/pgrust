@@ -134,14 +134,15 @@ pub const INC_STATS: [Ctr; 10] = [
 ];
 
 /// EXPLAIN ANALYZE: Memoize `node`'s cache counter cells over the memo object in handle word `word` (`Ctr::Hits` ..
-/// `Ctr::MemoOf`, six cells in a row); nothing when the lowering is not instrumented or they are there.
+/// `Ctr::MemoOf`, six cells in a row); nothing when the lowering is not instrumented or they are there. A Memoize a spill's
+/// pair pass makes again has a second memo object, so a second six.
 pub fn memo_cells(node: i32, word: u16) {
     if !on() {
         return;
     }
     CELLS.with(|c| {
         let mut c = c.borrow_mut();
-        if c.iter().any(|x| x.node == node && x.ctr == Ctr::Hits) {
+        if c.iter().any(|x| x.node == word as i32 && x.ctr == Ctr::MemoOf) {
             return;
         }
         for ctr in [Ctr::Hits, Ctr::Misses, Ctr::Evictions, Ctr::Overflows, Ctr::MemPeak] {

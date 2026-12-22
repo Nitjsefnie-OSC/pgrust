@@ -855,11 +855,13 @@ pub(crate) fn query_desc_memoize_instrument(h: QueryDescHandle, id: i32) -> Opti
 }
 
 /// A served Memoize's cache counters: its five cells (lowerv4 `Ctr::Hits` .. `Ctr::MemPeak`, 9 to 13), which the run's
-/// end writes from its memo object (exec `State::fill_cells`); `None` without them.
+/// end writes from its memo object (exec `State::fill_cells`), added over its objects (a spill's pair pass has its own; the
+/// peak is the larger); `None` without them.
 fn memoize_instrument(qd: &QueryDesc, id: i32) -> Option<MemoizeInstrumentation> {
     let s = qd.serve.as_ref().filter(|s| s.report.is_some() && s.done)?;
-    let at = s.a.program.instr.iter().position(|&(n, c)| n == id && c == 9)?;
-    let v = s.instr.get(at..at + 5)?;
+    let of = |at: usize| s.instr.get(at..at + 5).map(|v| [v[0], v[1], v[2], v[3], v[4]]);
+    let sum = |a: [u64; 5], b: [u64; 5]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4].max(b[4])];
+    let v = s.a.program.instr.iter().enumerate().filter(|(_, &(n, c))| n == id && c == 9).filter_map(|(at, _)| of(at)).reduce(sum)?;
     Some(MemoizeInstrumentation { cache_hits: v[0], cache_misses: v[1], cache_evictions: v[2], cache_overflows: v[3], mem_peak: v[4] })
 }
 

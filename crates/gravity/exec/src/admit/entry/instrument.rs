@@ -212,10 +212,7 @@ fn bitmap_tree_rows(qd: &QueryDesc, id: i32) -> Option<GravityNodeRows> {
     if gravity_decompose::explain::written_under_material(qd.plannedstmt(), t.heap) {
         return None;
     }
-    let of = |leaf: i32| {
-        let mut at = s.bitmap_leaves.iter().filter(|l| l.0 == leaf);
-        at.next().filter(|_| at.next().is_none()).map(|l| l.1)
-    };
+    let of = |leaf: i32| s.bitmap_leaves.iter().filter(|l| l.0 == leaf).map(|l| l.1).reduce(both);
     let GravityNodeRows::Counted { loops, .. } = gravity_node(qd, t.heap)? else { return None };
     if of(t.root)?[BitmapCounts::BUILDS] as f64 != loops {
         return None;
@@ -225,8 +222,13 @@ fn bitmap_tree_rows(qd: &QueryDesc, id: i32) -> Option<GravityNodeRows> {
     Some(GravityNodeRows::Counted { rows: rows as f64, loops: first[BitmapCounts::BUILDS] as f64 })
 }
 
-/// Node `id`'s bitmap pair's heap scan node and its site's counters over this execution (hosts `BitmapCounts`: tuples,
-/// exact / lossy pages, rows the recheck removed, rows the walk's qual dropped), where `id` is one of the pair and one
+/// The counters of two sites of one plan node (a scan a spill's pair pass makes again), added.
+fn both(a: gravity_hosts::instr::Counts, b: gravity_hosts::instr::Counts) -> gravity_hosts::instr::Counts {
+    core::array::from_fn(|i| a[i] + b[i])
+}
+
+/// Node `id`'s bitmap pair's heap scan node and its sites' counters over this execution (hosts `BitmapCounts`: tuples,
+/// exact / lossy pages, rows the recheck removed, rows the walk's qual dropped), where `id` is one of the pair and a
 /// site builds the Bitmap Index Scan's bitmap (its recipe holds that plan node); `None` otherwise.
 fn bitmap_counts(qd: &QueryDesc, id: i32) -> Option<(i32, gravity_hosts::instr::Counts)> {
     let s = qd.serve.as_ref().filter(|s| s.done)?;
@@ -236,11 +238,8 @@ fn bitmap_counts(qd: &QueryDesc, id: i32) -> Option<(i32, gravity_hosts::instr::
     if !sole && gravity_decompose::explain::written_under_material(qd.plannedstmt(), heap_node) {
         return None;
     }
-    let mut sites = (0..s.site_bitmap.len()).filter(|&i| s.a.registry.bitmap_recipe(i).is_some_and(|r| r.plan_node() == Some(leaf)));
-    match (sites.next(), sites.next()) {
-        (Some(i), None) => Some((heap_node, *s.site_bitmap[i].as_ref()?)),
-        _ => None,
-    }
+    let sites = (0..s.site_bitmap.len()).filter(|&i| s.a.registry.bitmap_recipe(i).is_some_and(|r| r.plan_node() == Some(leaf)));
+    Some((heap_node, sites.map(|i| s.site_bitmap[i]).reduce(|a, b| Some(both(a?, b?)))??))
 }
 
 /// A node's rows and loops from the instrumented program's counter cells (`Program.instr`: plan node, lowerv4
@@ -447,11 +446,11 @@ fn heap_fetches(qd: &QueryDesc, id: i32) -> Option<u64> {
 /// other site has none, and then its node is not counted: `gravity_node`).
 fn ios_fetches(qd: &QueryDesc, id: i32) -> Option<u64> {
     let s = qd.serve.as_ref()?;
-    // the one index-only site exec admit paired with the node's own source (its recipe keyed by that plan node), so two
+    // the index-only sites exec admit paired with the node's own source (their recipe keyed by that plan node), so two
     // Index Only Scans over one index (an owner and a union arm in its nest inner) each read their own walk's count
-    let mut own = (0..s.site_fetches.len()).filter(|&i| s.a.registry.recipe(i).is_some_and(|r| r.only && r.plan_node() == Some(id)));
-    if let (Some(i), None) = (own.next(), own.next()) {
-        return s.site_fetches[i];
+    let own = (0..s.site_fetches.len()).filter(|&i| s.a.registry.recipe(i).is_some_and(|r| r.only && r.plan_node() == Some(id)));
+    if let Some(n) = own.map(|i| s.site_fetches[i]).reduce(|a, b| Some(a? + b?)) {
+        return n;
     }
     let (heap, index) = gravity_decompose::explain::sole_index_only(qd.plannedstmt(), id)?;
     let mut sites = (0..s.site_fetches.len()).filter(|&i| s.a.registry.recipe(i).is_some_and(|r| r.only && r.heap == heap && r.index == index));

@@ -40,8 +40,9 @@ pub(crate) struct JoinExt<'g> {
     pub(crate) shapes: PgVec<'g, Rc<Shape>>,
     /// Per build pipeline, its spilling probes' kept row layout (spill/pair.rs).
     pub(crate) pairs: PgVec<'g, (usize, Rc<crate::ops::hashjoin::spill::pair::Rows<'g>>)>,
-    /// D2717: `(q, P')` while spill/pair.rs makes probe pipeline `q`'s ops again under the pair pass `P'`'s identity.
-    pub(crate) pairing: Option<(usize, usize)>,
+    /// D2717: `(q, P', j)` while spill/pair.rs makes probe pipeline `q`'s ops from its spilling probe `j` on again under the
+    /// pair pass `P'`'s identity.
+    pub(crate) pairing: Option<(usize, usize, usize)>,
     /// D3512 / D3513: the `Arms` protocols a spill pair grew, by index into `Px::protos`, once per growth (spill/pair.rs
     /// `grows`): each counted one pass `P'` into the run's span, so its last graph pipeline is that many before its end.
     pub(crate) grown: PgVec<'g, usize>,

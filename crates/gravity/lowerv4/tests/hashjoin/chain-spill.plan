@@ -1,0 +1,24 @@
+-- name: hashjoin-chain-spill (this engine's debug_print_plan)
+-- sql: SELECT r.n, r.ln, f.v, d.v, p.cost, r.pad FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did WHERE r.canon ORDER BY r.n DESC, r.fid, r.ln LIMIT 10;
+-- rel 22494 cs_p am=heap kind=r natts=3
+-- rel 22501 cs_r am=heap kind=r natts=6
+-- rel 22510 cs_f am=heap kind=r natts=2
+-- rel 22518 cs_d am=heap kind=r natts=2
+-- att 22494 1 fid typid=23 typmod=-1 len=4 byval=t notnull=t
+-- att 22494 2 ln typid=23 typmod=-1 len=4 byval=t notnull=t
+-- att 22494 3 cost typid=701 typmod=-1 len=8 byval=t notnull=f
+-- att 22501 1 fid typid=23 typmod=-1 len=4 byval=t notnull=t
+-- att 22501 2 ln typid=23 typmod=-1 len=4 byval=t notnull=t
+-- att 22501 3 did typid=23 typmod=-1 len=4 byval=t notnull=f
+-- att 22501 4 n typid=23 typmod=-1 len=4 byval=t notnull=f
+-- att 22501 5 canon typid=16 typmod=-1 len=1 byval=t notnull=f
+-- att 22501 6 pad typid=25 typmod=-1 len=-1 byval=f notnull=f
+-- att 22510 1 fid typid=23 typmod=-1 len=4 byval=t notnull=t
+-- att 22510 2 v typid=25 typmod=-1 len=-1 byval=f notnull=f
+-- att 22518 1 id typid=23 typmod=-1 len=4 byval=t notnull=t
+-- att 22518 2 v typid=25 typmod=-1 len=-1 byval=f notnull=f
+-- idx 22499 rel=22494 keys=1,2 opts=0,0 unique=t am=btree partial=f deferrable=f excl=f primary=t nkeyatts=2
+-- idx 22508 rel=22501 keys=1,2 opts=0,0 unique=t am=btree partial=f deferrable=f excl=f primary=t nkeyatts=2
+-- idx 22516 rel=22510 keys=1 opts=0 unique=t am=btree partial=f deferrable=f excl=f primary=t nkeyatts=1
+-- idx 22524 rel=22518 keys=1 opts=0 unique=t am=btree partial=f deferrable=f excl=f primary=t nkeyatts=1
+{PLANNEDSTMT :commandType 1 :queryId 0 :planId 0 :hasReturning false

@@ -420,7 +420,7 @@ fn probe_arms<'g>(gx: &Gx<'g, '_>, b: usize, q: usize) -> Option<PgVec<'g, usize
 /// (`lazy_group` would refuse a group already declared). The pass runs after `q`, so `b` has run before any kept row.
 pub(crate) fn lazy_or_copy<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, j: usize, consumed: usize, slot: u8) -> Option<PgVec<'g, usize>> {
     let pairing = px.ext::<crate::ops::hashjoin::build_side::JoinExt>(crate::face::kinds::Face::Join).and_then(|e| e.pairing);
-    if pairing == Some((q, px.ident(q))) && px.lazy.contains(&(b, q)) {
+    if pairing.is_some_and(|(p, v, _)| (p, v) == (q, px.ident(q))) && px.lazy.contains(&(b, q)) {
         return Some(PgVec::new_in(px.mcx()));
     }
     lazy(px, b, q, j, consumed, slot)

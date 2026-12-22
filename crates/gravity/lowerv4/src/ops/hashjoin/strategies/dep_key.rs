@@ -19,7 +19,7 @@ use crate::ops::hashjoin::strategies::payload_fp::{end_pos, lane, records_of, wa
 
 /// A group key that is a build's one join key: build pipeline `b`, probed at op `j` of the producer, its region's index
 /// among the producer's consumed slots (`None` in the spill pair pass of that probe, which never skips: `q` skips no
-/// row then either, the build's header `SPILL`; a pass of a later probe reads the build's header at the same index,
+/// row then either, the build's header `SPILL`; a pass of another probe reads the build's header at the same index,
 /// spill/pair.rs), and the planner's `inner_unique`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UniqueKey {
@@ -46,10 +46,8 @@ pub(crate) fn unique_key(px: &mut Px<'_, '_>, q: usize, col: i16) -> Option<Uniq
     if sh.swapped || crate::ops::hashjoin::build::arms_run(px, b, *slot) {
         return None;
     }
-    // the pass pairs the pipeline's last probe (spill/build.rs `alone`: only filters and projections follow it)
-    let last = gx.pipelines()[q].ops.iter().rposition(|op| matches!(op, Op::Join(JoinDesc::Probe { .. })));
-    let pairing = px.ext::<crate::ops::hashjoin::build_side::JoinExt>(crate::face::kinds::Face::Join).is_some_and(|e| e.pairing.is_some());
-    Some(UniqueKey { b, j, consumed: if pairing && last == Some(j) { None } else { px.consumed(q, *slot) }, unique: *unique })
+    let paired = px.ext::<crate::ops::hashjoin::build_side::JoinExt>(crate::face::kinds::Face::Join).and_then(|e| e.pairing).map(|p| p.2);
+    Some(UniqueKey { b, j, consumed: if paired == Some(j) { None } else { px.consumed(q, *slot) }, unique: *unique })
 }
 
 /// D3324 R3 (road key.carry): column `col` of the row entering pipeline `q`'s end as a payload column of an INNER probe's

@@ -153,7 +153,7 @@ pub(crate) fn pair<'g>(px: &mut Px<'g, '_>, q: usize, j: usize, build: usize, sl
     if let Some(s) = ends {
         px.ext_mut::<JoinExt>(crate::face::kinds::Face::Join).pair_runs.push_in((q, v, s));
     }
-    let outer = px.ext_mut::<JoinExt>(crate::face::kinds::Face::Join).pairing.replace((q, v));
+    let outer = px.ext_mut::<JoinExt>(crate::face::kinds::Face::Join).pairing.replace((q, v, j));
     let mcx = px.mcx();
     let (steps, end, tabs) = px.making(q, v, |px| {
         // V4R-499: from the SubPlan steps right before the probe (a join qual's lend)

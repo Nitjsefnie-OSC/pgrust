@@ -112,9 +112,9 @@ impl SpillMech for Build {
     }
 
     /// B3: the build may spill when all of these hold. Its probe is op `j` of `q`, an INNER, LEFT, SEMI or ANTI
-    /// probe that is not lazy, deferred, catalog or swapped. Only filters and projections follow the probe, into a sink or
-    /// (B4b-1) a plain fold / full sort end (`end_takes_pair`). No rerun set
-    /// holds either pipeline or the slot. The program has no write or lock.
+    /// probe that is not lazy, deferred, catalog or swapped. Only filters, projections and joins the pair makes again
+    /// (`replays`) follow the probe, into a sink or (B4b-1) a plain fold / full sort end (`end_takes_pair`); of a pipeline's
+    /// probes the one over the largest build spills (`alone`). No rerun set holds either pipeline or the slot. The program has no write or lock.
     fn build_bits(&self, px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Option<u8> {
         eligible(px, k, q, j).then_some(BITS)
     }
@@ -198,8 +198,60 @@ pub(crate) fn arm_run(gx: &crate::graph::Gx<'_, '_>, q: usize) -> Option<(usize,
     (arms.windows(2).all(|w| w[1] == w[0] + 1) && arms.iter().enumerate().all(|(x, &p)| marker(p) == Some((x as u16, n as u16)))).then_some((arms[0], n))
 }
 
-/// The B3 rule (`build_bits`) for probe `j` of `q` alone, with the reason it does not hold (C10).
+/// The B3 rule (`build_bits`) for probe `j` of `q` alone, with the reason it does not hold (C10): it fits (`fits`), and no
+/// other probe of `q` that fits has a build of a larger size class, or of the same one further on (one estimated small never
+/// needs its spill).
+/// shortcut: one build of a pipeline spills, two that both pass their grant need `P'` to keep rows for the later one.
 fn alone(px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Result<(), NoSpill> {
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::Op;
+    fits(px, k, q, j)?;
+    let gx = px.gx;
+    let class = |b: usize| {
+        let d = &gx.pipelines()[b].desc;
+        gravity_lower::inputs::key::decide(b, true, d.build_rows, size_class, [gravity_abi::breaker::HASHBUILD_ENTRY as u64 + d.row_width as u64, 0, 0, 0])
+    };
+    let other = |(i, op): (usize, &Op<'_>)| match op {
+        Op::Join(JoinDesc::Probe { slot, .. }) if i != j => gx.life_of(q, *slot).map(|l| (i, l.0 as usize)).filter(|&(i, b)| b < gx.pipelines().len() && fits(px, b, q, i).is_ok()),
+        _ => None,
+    };
+    match gx.pipelines()[q].ops.iter().enumerate().filter_map(other).any(|(i, b)| (class(b), i) > (class(k), j)) {
+        true => Err(NoSpill::ChainTail),
+        false => Ok(()),
+    }
+}
+
+/// The size class of a build of `rows` rows of `a[0]` bytes: 0 under 1 MiB, then one more per factor of 16, so a drifting
+/// estimate seldom decides otherwise.
+fn size_class(rows: u64, a: &[u64; 4]) -> u64 {
+    (rows.saturating_mul(a[0]) >> 20).checked_ilog2().map_or(0, |l| 1 + l as u64 / 4)
+}
+
+/// Whether op `i` of `q`, after a spilling probe, is a join the pair pipeline makes again over the kept rows: a nest over a
+/// scan (its Memoize too), or an INNER, LEFT, SEMI or ANTI probe whose build ran before `q`. A build or a spool that waits
+/// for the first row (D824, D2157) is not: `q` may keep every row, and that row then never comes.
+fn replays(gx: &crate::graph::Gx<'_, '_>, q: usize, i: usize) -> bool {
+    use crate::ops::hashjoin::build_class::{endless, fed, nonbuiltin_build, side, Side};
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::Op;
+    use types_nodes::jointype::JoinType;
+    match &gx.pipelines()[q].ops[i] {
+        Op::Join(JoinDesc::Nest { inner, .. }) => {
+            matches!(inner.source, gravity_decompose::Source::Range { .. }) && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Join(JoinDesc::Memo { .. })))
+        }
+        Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, outer_first, catalog, .. }) => {
+            let Some(b) = gx.life_of(q, *slot).map(|l| l.0 as usize).filter(|&b| b < gx.pipelines().len()) else { return false };
+            let eager = || {
+                side(gx, b) == Side::Safe && crate::effects::visible::hashjoin::keyed_side(gx, b) == Side::Safe && !nonbuiltin_build(gx, q, i) && !endless(gx, b, q) && !(*catalog && fed(gx, b))
+            };
+            !*outer_first || eager()
+        }
+        _ => false,
+    }
+}
+
+/// `alone` for probe `j` of `q` whatever `q`'s other probes are.
+fn fits(px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Result<(), NoSpill> {
     use gravity_decompose::join::JoinDesc;
     use gravity_decompose::Op;
     use types_nodes::jointype::JoinType;
@@ -238,7 +290,9 @@ fn alone(px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Result<(), NoSpill> {
     // (`run_holds_rows`: it orders a drained group's records) and a presorted run are other kinds' steps. A row top's step
     // is the same pass-through, its end's terms `pair_end`'s.
     let sort = |i: usize| i + 1 == p.ops.len() && gx.step_need(q, i) == gx.end_maker(q) && matches!(gx.end_maker(q), KindId::RunsSort | KindId::RunsTopkRows) && crate::frame::iface::run_holds_rows(gx, q);
-    if !(j + 1..p.ops.len()).all(|i| matches!(gx.step_need(q, i), KindId::StepFilter | KindId::StepProject) || sort(i)) {
+    // a later join is made again for one probe's rows into one end: under no union's arm, before no drain
+    let joins = matches!(jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI) && gx.end_maker(q) != KindId::JoinDrain && !under_arm(gx, q, j);
+    if !(j + 1..p.ops.len()).all(|i| matches!(gx.step_need(q, i), KindId::StepFilter | KindId::StepProject) || sort(i) || joins && replays(gx, q, i)) {
         return Err(NoSpill::ChainTail);
     }
     if crate::lifetime::hashjoin::resident_in_rerun(gx, k, q, br.slot) {

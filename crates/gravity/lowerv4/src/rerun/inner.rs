@@ -327,6 +327,11 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     });
     let site = draft.map(|d| crate::pipes::place_site(px, ik, d));
     if site.is_some() { px.set_pipeline_site(ik, site) } // D1933: a write over this nest names its target's site (write/nest_write.rs)
+    // a scan made again for another program pipeline (a spill pair pass) and its original are two sites of one plan node:
+    // each names it, or exec admit's walk order pairs one with another scan over that relation and index
+    if let Some(s) = site.filter(|_| k < gx.pipelines().len() && ident != k || px.site_pins.iter().any(|p| p.1 == ik)) {
+        px.site_pins.push((s, ik)); // alloc: Program
+    }
     if let Some(d) = outer {
         px.set_site(k, d);
     }

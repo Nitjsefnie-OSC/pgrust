@@ -83,7 +83,8 @@ pub enum NoSpill {
     ProbeSlotApart,
     /// The probe pipeline consumes more slots than the pair copies, or has no driving site.
     ConsumesMore,
-    /// An op other than a filter, a projection or the full sort's own step follows the probe (a chained probe among them).
+    /// An op other than a filter, a projection, the full sort's own step or a join the pair makes again follows the probe, or
+    /// another probe of its pipeline spills.
     ChainTail,
     /// A rerun set holds the build, the probe pipeline or the slot.
     ResidentInRerun,
@@ -217,7 +218,7 @@ impl NoSpill {
             JoinTypeOutside => "No query reaches this: every join type PostgreSQL runs as a hash join is one Gravity spills.",
             ProbeSlotApart => "No query reaches this: Gravity always tests a hash build against the probe of that same build.",
             ConsumesMore => "A hash join whose outer side reads a finished intermediate result (the output of an aggregate, DISTINCT, sort, Materialize or CTE) or a UNION ALL with a constant, VALUES, set-returning or aggregated branch keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
-            ChainTail => "A hash join whose rows go on in the same pipeline into another join or into a step other than a filter or projection (for example every join but the last in a chain of hash joins) keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
+            ChainTail => "A hash join whose rows go on in the same pipeline into another join keeps its whole hash table in memory when another hash join of that pipeline is estimated larger, or when a later step is not a filter, a projection, a hash join or a nested loop over a scan, where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             ResidentInRerun => "A hash join inside something that runs many times (a correlated subquery, the inner side of a LATERAL join or nested loop, or a recursive CTE term) keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             ProgramWrites => "A hash join in a statement that writes or locks rows (INSERT, UPDATE, DELETE, MERGE, or SELECT FOR UPDATE or FOR SHARE) keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             RemadeSet => "A hash join with a correlated subquery over an aggregate, a sort or another hash join in its join condition keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",

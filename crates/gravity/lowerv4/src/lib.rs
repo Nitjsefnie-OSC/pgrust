@@ -118,10 +118,10 @@ pub(crate) fn lower_in<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<
                     }
                     Ok(l)
                 }
+                // stopped, not refused: the caller serves the interrupt and lowers again
+                Err(again) if matches!(again.reason, Reason::Interrupted) => Err(named(again)),
                 Err(again) => {
-                    if !matches!(again.reason, Reason::Interrupted) {
-                        eprintln!("gravity lowerv4: refused again with no recheck node={} {}", again.node, again.reason);
-                    }
+                    eprintln!("gravity lowerv4: refused again with no recheck node={} {}", again.node, again.reason);
                     Err(named(r))
                 }
             }

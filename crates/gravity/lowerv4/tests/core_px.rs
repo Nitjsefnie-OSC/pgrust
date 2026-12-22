@@ -12,7 +12,7 @@ use gravity_decompose::{NoFacts, PipelineGraph, PipelineNode, Source};
 use gravity_expr::Expr;
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
 use gravity_ir::{Block, IntBinOp, Type, Value};
-use gravity_lower::{assemble, compile, Backend, Sequential};
+use gravity_lower::{assemble, compile, Backend, Place, Sequential, WordPlan};
 use gravity_lowerv4::face::{end::EndMech, kinds::Face, source::SourceMech, step::StepMech};
 use gravity_lowerv4::frame::frame::{Mechs, Next, Win};
 use gravity_lowerv4::frame::px::{ExId, ExtG, Px, WordKey};
@@ -238,14 +238,18 @@ thread_local! {
     static OPENS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// The backend's seam (the server's is tcop's init_seams): the facade's `pending` reads the interrupt globals through it.
+fn interrupts() {
+    static BACKEND: std::sync::Once = std::sync::Once::new();
+    BACKEND.call_once(|| postgres_seams::interrupts_pending::set(|| init_small::globals::InterruptPending() && init_small::globals::InterruptsCanBeProcessed()));
+}
+
 /// D231: an interrupt raised while pipeline 100 lowers refuses `Interrupted` at pipeline 101's check; nothing past pipeline
 /// 100 is emitted.
 #[test]
 fn a_cancel_lands_between_two_pipelines() {
     let rig = mcx::MemoryContext::new("GravityPlanRig");
-    // the backend's seam (the server's is tcop's init_seams): the facade's `pending` reads the interrupt globals through it
-    static BACKEND: std::sync::Once = std::sync::Once::new();
-    BACKEND.call_once(|| postgres_seams::interrupts_pending::set(|| init_small::globals::InterruptPending() && init_small::globals::InterruptsCanBeProcessed()));
+    interrupts();
     let desc = Pipeline::eligible(0, End::Sink, 0);
     let mut ms: Vec<Mechs> = (0..200)
         .map(|k| Mechs { k, source: mcx::pg_box_dyn!(rig.mcx(), OneRow(None, false, Some(k)) => dyn SourceMech), steps: mcx::PgVec::new_in(rig.mcx()), end: mcx::pg_box_dyn!(rig.mcx(), CountEnd(None) => dyn EndMech), site: None, desc, words: None, state_word: None })
@@ -256,4 +260,51 @@ fn a_cancel_lands_between_two_pipelines() {
     init_small::globals::SetInterruptPending(false);
     assert_eq!(r.map_err(|r| (r.reason, r.node)), Err((Reason::Interrupted, 101)));
     assert_eq!(OPENS.with(Cell::get), 101, "pipelines 0..=100 emitted, none after");
+}
+
+/// `Sequential`, an interrupt raised at its reset if `.1`: between a refused write's first lowering and its second.
+struct AtReset<'p>(Sequential<'p>, bool, usize);
+
+impl<'p> WordPlan<'p> for AtReset<'p> {
+    fn need(&mut self, need: &gravity_expr::ParamNeed, typ: Oid, byval: bool) -> Place {
+        self.0.need(need, typ, byval)
+    }
+    fn key(&mut self, value: Node<'p>) -> Place {
+        self.0.key(value)
+    }
+    fn nwords(&self) -> usize {
+        self.0.nwords()
+    }
+    fn nest(&mut self, id: i32) {
+        self.0.nest(id);
+    }
+    fn reset(&mut self) -> bool {
+        self.2 += 1;
+        init_small::globals::SetInterruptPending(self.1);
+        self.0.reset()
+    }
+}
+
+/// LAZY-RECHECK: an interrupt that stops the second lowering of a refused write stops the statement's lowering (the caller
+/// serves it and lowers again); it is no second refusal, which would end a statement the engine serves in its first one.
+#[test]
+fn an_interrupted_second_lowering_is_no_refusal() {
+    let path = common::manifest_dir().join("tests/unscanned/delete-counted.plan");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let rig = MemoryContext::new("GravityPlanRig");
+    RigCatalog::install_seams();
+    interrupts();
+    let lower = |interrupt: bool| {
+        let (ctx, arena) = (MemoryContext::new("interrupted fixture"), Arena::new(1 << 20));
+        let fx = gravity_decompose::corpus::load(ctx.mcx(), &text).unwrap_or_else(|e| panic!("fixture: {e}"));
+        let graph = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).unwrap_or_else(|e| panic!("decompose: {e:?}"));
+        let mut plan = AtReset(Sequential::new(arena.handle()), interrupt, 0);
+        gravity_expr::nodes::func::acl_defer_begin();
+        let l = gravity_lowerv4::lower_graph(arena.handle(), rig.mcx(), &graph, &fx.facts, RigCatalog::get(), &mut plan, gravity_lower::LowerOpts::default());
+        gravity_expr::nodes::func::acl_defer_end();
+        init_small::globals::SetInterruptPending(false);
+        (l.map(|_| ()).map_err(|r| r.what.to_string()), plan.2)
+    };
+    assert_eq!(lower(false), (Ok(()), 1), "served by its second lowering");
+    assert_eq!(lower(true), (Err(gravity_lower::INTERRUPTED.to_string()), 1));
 }

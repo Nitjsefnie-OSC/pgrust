@@ -196,9 +196,11 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn
         _ => PgVec::new_in(mcx),
     };
     let acts_after = pull.is_none() && !nested && fillers.iter().any(|&x| crate::effects::visible::merge::inner_may_act_after(gx, x, &ran));
+    // an inner that shows nothing still costs its whole read: it waits for the outer's first row where it can (spool_inner.rs)
+    let unread = if pull.is_none() && !nested && !acts_after { crate::ops::mergejoin::spool_inner::unread(px, (k, j), inner, *slot, jt) } else { None };
     // a sealed inner whose fillers act nowhere after what PG ran first runs whole before the outer's first row: it departs
     // from nothing (the no-effects licence, as nest_inner.rs `ahead` reads a quiet inner)
-    if pull.is_none() && !nested && !acts_after {
+    if pull.is_none() && !nested && !acts_after && unread.is_none() {
         if let Some(l) = gravity_decompose::effects::unobservable(gravity_decompose::effects::Effects::NONE) {
             px.hold(inner, &l);
             // Construct C2 (b): what fills and feeds the inner runs before it under the same licence, each one asked as the
@@ -317,7 +319,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn
         };
         group.into_iter().for_each(|x| px.lazy.push((x, k))); // alloc: Program
         Some((consumed, lz))
-    }).flatten();
+    }).flatten().or(unread);
     let ex: &'static ExprFace = crate::frame::iface::expr_face(&node);
     let cmps = crate::ops::mergejoin::strategies::markable::compares(px, node, clauses, families, collations);
     let mut cs = mcx::reserved_in(cmps.len(), mcx);

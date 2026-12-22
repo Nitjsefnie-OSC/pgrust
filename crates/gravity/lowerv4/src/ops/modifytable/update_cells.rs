@@ -8,7 +8,6 @@
 //! site's `(datum, valid)` pairs.
 use gravity_decompose::catalog::typefacts::{self, TypeFacts};
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
-use gravity_decompose::Source;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, Value};
 use gravity_program::WritePlan;
@@ -27,13 +26,19 @@ pub(crate) enum Src {
     Null,
 }
 
+/// Pipeline `k`'s rows never come (the planner's dummy relation). A function scan's `Source::Const` hands on rows: read as
+/// dummy, its write would store NULL for every column left out.
+pub(crate) fn never_comes(gx: &Gx<'_, '_>, k: usize) -> bool {
+    crate::ops::shared::dummy::dummy(gx, k, gx.pipelines()[k].ops.len())
+}
+
 /// Each target attribute's cell, attno order. The SET entries are the projection's resnos 1..n in `set` order; the old
 /// cells are `old_cols`. A write whose child is a Result under a constant-false filter carries none (its row never comes):
 /// its cells read nothing.
 pub(crate) fn cells_of<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>, relid: u32) -> PgVec<'g, Src> {
     let node = gx.pipelines()[k].node_id;
     let natts = gx.facts.rel(relid).map_or(0, |r| r.natts.max(0));
-    let dummy = matches!(gx.pipelines()[k].source, Source::Const) && w.old_cols.is_empty();
+    let dummy = never_comes(gx, k) && w.old_cols.is_empty();
     let mut out = mcx::reserved_in(natts as usize, gx.mcx);
     for a in 1..=natts {
         let Some(att) = gx.facts.att(relid, a) else {
@@ -79,7 +84,7 @@ pub(crate) fn set_cells<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>, rti: u
         crate::memo::write(key, |m| m.set_roots_ok.push(at)); // alloc: Program
     }
     let Some(t) = w.targets.iter().find(|t| t.rti == rti) else { crate::refuse!(node, Reason::Bug { payload: "an UPDATE arm whose target is not among the write's result relations" }) };
-    if matches!(gx.pipelines()[k].source, Source::Const) {
+    if never_comes(gx, k) {
         return first.iter().map(|_| Src::Null).collect_in(gx.mcx);
     }
     let mut out = mcx::reserved_in(first.len(), gx.mcx);

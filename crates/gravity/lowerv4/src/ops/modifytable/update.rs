@@ -86,7 +86,7 @@ use crate::ops::modifytable::face::RetMech;
 use crate::ops::modifytable::strategies::checks_ir::Checks;
 use crate::ops::modifytable::strategies::route::Route;
 use crate::ops::modifytable::update_built::{junk_tid, locate, union_of, union_rel, Tid, Union};
-use crate::ops::modifytable::update_cells::{cells_of, new_tuple, ret_width, set_cells, Src};
+use crate::ops::modifytable::update_cells::{cells_of, never_comes, new_tuple, ret_width, set_cells, Src};
 
 crate::strategies! {
     /// IndexUnchanged per index on non-HOT updates.
@@ -332,7 +332,7 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
 fn overlay(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, relid: u32) -> bool {
     let natts = gx.facts.rel(relid).map_or(0, |r| r.natts.max(0));
     let unset = (1..=natts).any(|a| gx.facts.att(relid, a).is_some() && !w.set.is_some_and(|s| s.iter().any(|x| x as i16 == a)));
-    w.old_cols.is_empty() && unset && w.targets.len() == 1 && w.route.is_none() && w.returning.is_none() && !w.members.has(Member::TargetView) && !matches!(gx.pipelines()[k].source, Source::Const)
+    w.old_cols.is_empty() && unset && w.targets.len() == 1 && w.route.is_none() && w.returning.is_none() && !w.members.has(Member::TargetView) && !never_comes(gx, k)
 }
 
 impl EndMech for UpdateEnd<'_> {

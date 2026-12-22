@@ -115,6 +115,8 @@ mod t_modifytable_m4_l0;
 mod t_modifytable_m4_route;
 #[path = "../../lowerv4/tests/modifytable_m4_trig.rs"]
 mod t_modifytable_m4_trig;
+#[path = "../../lowerv4/tests/modifytable_unscanned_source.rs"]
+mod t_modifytable_unscanned_source;
 #[path = "../../lowerv4/tests/nestloop_d3014o_widen.rs"]
 mod t_nestloop_d3014o_widen;
 #[path = "../../lowerv4/tests/nestloop_m8_embedded_inner_index.rs"]

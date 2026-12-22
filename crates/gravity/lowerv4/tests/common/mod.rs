@@ -796,7 +796,7 @@ fn cell(c: &gravity_program::OutCol, v: u64, null: bool) -> Result<Option<String
 /// env!()'s path baked in at compile time: a test binary reused from another checkout would read that checkout's files.
 /// These tests run as package gravity_lowerv4_it (its dir is the sibling crates/gravity/lowerv4_it): the last component is
 /// swapped back to lowerv4, whose fixtures and sources they read.
-fn manifest_dir() -> &'static std::path::Path {
+pub fn manifest_dir() -> &'static std::path::Path {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| std::env::var_os("CARGO_MANIFEST_DIR").map(|d| std::path::Path::new(&d).with_file_name("lowerv4")).expect("CARGO_MANIFEST_DIR unset: run under cargo test (D793-b)"))
 }

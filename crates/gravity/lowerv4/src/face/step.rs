@@ -406,7 +406,7 @@ pub trait StepMech {
     fn closes(&self, _b: &mut FunctionBuilder<'_>, _env: &Env) -> Option<Value> {
         None
     }
-    /// EXPLAIN ANALYZE only (made in the instrumented program, never read by the plain one): after the prologue, the `Bool`
+    /// EXPLAIN ANALYZE only (made in the instrumented program, never read by the plain one): past the open words' reset, the `Bool`
     /// that holds when the step's first window will pass no row although `closes` does not close the call (a LIMIT already
     /// met by an earlier call that shares its count: a union's later arm): PostgreSQL never calls the nodes below it, so
     /// they count no loop (`instr::count_open`). `None`: no such state.

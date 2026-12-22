@@ -341,13 +341,6 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
             closers.push_in((j, c));
         }
     }
-    if instr::on() {
-        for (j, s) in m.steps.iter().enumerate() {
-            if let Some(c) = s.met_at_open(&mut b, &env) {
-                closers.push_in((j, c));
-            }
-        }
-    }
     let l_open = b.create_block(&[]);
     let (l_loop, l_win) = if once {
         let l_win = b.create_block(&[]);
@@ -360,6 +353,14 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
     super::jit::tag(&mut b, "fn", format_args!("open"), "");
     stop::mark_open(&mut b, &env);
     words.write_all(&mut b, node, env.ctx, env.state, env.words);
+    // read past the words' reset: a rerun's open would see the count its last run left
+    if instr::on() {
+        for (j, s) in m.steps.iter().enumerate() {
+            if let Some(c) = s.met_at_open(&mut b, &env) {
+                closers.push_in((j, c));
+            }
+        }
+    }
     instr::count_open(&mut b, env.ctx, node, &closers[..], env.mcx);
     super::jit::tag(&mut b, "fn", format_args!("end.open"), env.jit_end);
     m.end.open(&mut b, &mut env);

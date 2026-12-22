@@ -47,16 +47,16 @@ fn scratch_all<T>(it: impl IntoIterator<Item = Option<T>>) -> Option<memledger::
 
 use crate::admit::entry::{route, QueryDesc};
 
-/// The root node's rows: `write` names a ModifyTable root (`Some(returning)`), `cte_write` a SELECT
-/// whose program writes a data-modifying CTE (its completion count is the write's). A SELECT root returns the statement's
-/// rows, a ModifyTable its RETURNING rows (one per row written), none without RETURNING; `None` = not counted (the run
-/// is not done, or its count is not the root's).
-pub fn root_rows(write: Option<bool>, cte_write: bool, select: bool, done: bool, rows: u64) -> Option<u64> {
+/// The root node's rows: `write` names a ModifyTable root (`Some(returning)`), `select` a SELECT, one over data-modifying
+/// CTEs among them (the driver counts its own rows then, node/image.rs `counts_pushed`). A SELECT root returns the
+/// statement's rows, a ModifyTable its RETURNING rows (one per row written), none without RETURNING; `None` = not counted
+/// (the run is not done, or its count is not the root's).
+pub fn root_rows(write: Option<bool>, select: bool, done: bool, rows: u64) -> Option<u64> {
     match write {
         _ if !done => None,
         Some(false) => Some(0),
         Some(true) => Some(rows),
-        None if select && !cte_write => Some(rows),
+        None if select => Some(rows),
         None => None,
     }
 }
@@ -91,7 +91,7 @@ fn gravity_node(qd: &QueryDesc, plan_node_id: i32) -> Option<GravityNodeRows> {
         return Some(counted.map_or(GravityNodeRows::NotCounted, |(rows, loops)| GravityNodeRows::Counted { rows: rows as f64, loops: loops as f64 }));
     }
     let write = qd.plannedstmt().planTree.and_then(|n| n.as_modify_table()).map(|m| !m.returningLists.is_nil());
-    let rows = root_rows(write, s.a.program.write.cte, s.cmd == gravity_program::Cmd::Select, s.done, s.rows);
+    let rows = root_rows(write, s.cmd == gravity_program::Cmd::Select || s.a.program.write.cte, s.done, s.rows);
     Some(rows.map_or(GravityNodeRows::NotCounted, |r| GravityNodeRows::Counted { rows: r as f64, loops: 1.0 }))
 }
 

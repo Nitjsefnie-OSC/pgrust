@@ -1,0 +1,81 @@
+Parsed test spec with 1 sessions
+
+starting permutation: cte two main reads
+step cte: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ WITH u AS (UPDATE et_chi SET pid = 11 - pid RETURNING id) SELECT id FROM u WHERE id < 4;
+
+QUERY PLAN                                                  
+------------------------------------------------------------
+CTE Scan on u (actual rows=3.00 loops=1)                    
+  Filter: (id < 4)                                          
+  Rows Removed by Filter: 7                                 
+  Storage: Memory  Maximum Storage: 17kB                    
+  CTE u                                                     
+    ->  Update on et_chi (actual rows=10.00 loops=1)        
+          ->  Seq Scan on et_chi (actual rows=10.00 loops=1)
+Trigger for constraint et_chi_pid_fkey: calls=10            
+Trigger et_b: calls=10                                      
+Trigger et_s: calls=1                                       
+(10 rows)
+
+step two: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ WITH u AS (UPDATE et_chi SET pid = 11 - pid RETURNING id), w AS (INSERT INTO et_log SELECT id, pid FROM et_chi RETURNING id)
+ SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM w);
+
+QUERY PLAN                                                           
+---------------------------------------------------------------------
+Result (actual rows=1.00 loops=1)                                    
+  CTE u                                                              
+    ->  Update on et_chi (actual rows=10.00 loops=1)                 
+          ->  Seq Scan on et_chi (actual rows=10.00 loops=1)         
+  CTE w                                                              
+    ->  Insert on et_log (actual rows=10.00 loops=1)                 
+          ->  Seq Scan on et_chi et_chi_1 (actual rows=10.00 loops=1)
+  InitPlan 3                                                         
+    ->  Aggregate (actual rows=1.00 loops=1)                         
+          ->  CTE Scan on u (actual rows=10.00 loops=1)              
+                Storage: Memory  Maximum Storage: 17kB               
+  InitPlan 4                                                         
+    ->  Aggregate (actual rows=1.00 loops=1)                         
+          ->  CTE Scan on w (actual rows=10.00 loops=1)              
+                Storage: Memory  Maximum Storage: 17kB               
+Trigger for constraint et_chi_pid_fkey on et_chi: calls=10           
+Trigger et_b on et_chi: calls=10                                     
+Trigger et_s on et_chi: calls=1                                      
+Trigger for constraint et_log_pid_fkey on et_log: calls=10           
+(19 rows)
+
+step main: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ WITH u AS (UPDATE et_chi SET pid = 11 - pid RETURNING id, pid) INSERT INTO et_log SELECT id + 100, pid FROM u;
+
+QUERY PLAN                                                  
+------------------------------------------------------------
+Insert on et_log (actual rows=0.00 loops=1)                 
+  CTE u                                                     
+    ->  Update on et_chi (actual rows=10.00 loops=1)        
+          ->  Seq Scan on et_chi (actual rows=10.00 loops=1)
+  ->  CTE Scan on u (actual rows=10.00 loops=1)             
+        Storage: Memory  Maximum Storage: 17kB              
+Trigger for constraint et_chi_pid_fkey on et_chi: calls=10  
+Trigger et_b on et_chi: calls=10                            
+Trigger et_s on et_chi: calls=1                             
+Trigger for constraint et_log_pid_fkey on et_log: calls=10  
+(10 rows)
+
+step reads: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ WITH r AS MATERIALIZED (SELECT * FROM et_chi) INSERT INTO et_log SELECT id + 200, pid FROM r;
+
+QUERY PLAN                                            
+------------------------------------------------------
+Insert on et_log (actual rows=0.00 loops=1)           
+  CTE r                                               
+    ->  Seq Scan on et_chi (actual rows=10.00 loops=1)
+  ->  CTE Scan on r (actual rows=10.00 loops=1)       
+        Storage: Memory  Maximum Storage: 17kB        
+Trigger for constraint et_log_pid_fkey: calls=10      
+(6 rows)
+

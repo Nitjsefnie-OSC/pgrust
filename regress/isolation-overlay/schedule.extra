@@ -468,3 +468,5 @@ test: modifytable-lazy-recheck
 test: entry-fill-no-plan-order
 test: entry-explain-cte-triggers
 test: scan-runtime-key
+test: entry-explain-inner-counts
+test: hashjoin-chain-spill

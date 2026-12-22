@@ -218,7 +218,7 @@ fn runs_nested(px: &Px<'_, '_>) -> bool {
 
 /// D2561: the top pipeline graph pipeline `k` drains, when `k` drains a top over a group's records (form G): its source is
 /// a Sort breaker whose own source is a group's breaker (topn/lower.rs `make_drain`'s shape, whichever of its makers takes it).
-fn top_drain(gx: &Gx<'_, '_>, k: usize) -> Option<usize> {
+pub(crate) fn top_drain(gx: &Gx<'_, '_>, k: usize) -> Option<usize> {
     let gravity_decompose::Source::Breaker { slot } = gx.pipelines()[k].source else { return None };
     let t = gx.life_of(k, slot)?.0 as usize;
     (gx.pipelines()[t].desc.breaker().is_some_and(|b| b.kind == gravity_abi::breaker::BreakerKind::Sort) && gx.drained_group(t).is_some()).then_some(t)

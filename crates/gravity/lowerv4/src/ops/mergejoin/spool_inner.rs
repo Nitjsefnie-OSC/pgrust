@@ -5,15 +5,18 @@
 //! filtered, projected or a nest loop's outer (a LIMIT, gate or probe may leave it unpulled: D1236), so the parent's (ii)
 //! group reads the spool whole at INITIALIZE_INNER, where a Sort inner acts. Parent INNER / LEFT / SEMI / ANTI over a quiet
 //! outer; never over a CTE's store, which fills only at its readers' pulls (D2178). (EXPLAIN ANALYZE of any Merge Join
-//! is the row executor's: exec v4/m12.rs HEAP.) A helper file (ROWS = NONE). Owner M11-MERGE. Budget 40 lines.
+//! is the row executor's: exec v4/m12.rs HEAP.) `unread`: a spooled inner that shows nothing waits for the outer's first
+//! row too, so an empty outer never reads it. A helper file (ROWS = NONE). Owner M11-MERGE. Budget 80 lines.
 use gravity_abi::breaker::BreakerKind;
 use gravity_decompose::join::JoinDesc;
-use gravity_decompose::Op;
+use gravity_decompose::{Op, Source};
 use mcx::{CollectIn, PgVec};
 use types_nodes::jointype::JoinType;
 
 use crate::effects::visible::merge::may_act_but;
+use crate::face::kinds::KindId;
 use crate::frame::px::Px;
+use crate::ops::shared::lazy::{LazyImpl, LazyMech};
 
 /// Merge `(k, j)` of type `jt` over pipeline `inner` in slot `slot`, not Sort-ended: its (ii) group may read it whole.
 pub(crate) fn first_pull(px: &Px<'_, '_>, (k, j): (usize, usize), inner: usize, slot: u8, jt: JoinType) -> bool {
@@ -29,4 +32,39 @@ pub(crate) fn first_pull(px: &Px<'_, '_>, (k, j): (usize, usize), inner: usize, 
         && !crate::effects::visible::merge::inner_may_act(gx, inner, usize::MAX, own.first().copied())
         && gx.run_arms(inner).is_empty() // D2026: one pipeline fills the spool
         && !gx.cte_write(inner) // D2178: a CTE's store fills only at its readers' pulls (m8_cte_pull), never in a build wait
+}
+
+/// Merge `(k, j)` over a quiet spooled inner: its fill deferred to the outer's first matchable row (`Px::lazy`), its
+/// consumed index and wait, as PG's ExecMergeJoin fetches no inner row under an empty outer. An optimisation alone, so
+/// `None` (the inner runs whole first) wherever deferring meets a form another part of the program refuses or runs
+/// slower: a Sort-ended inner or a parallel pipeline in the group (a deferred one runs serial), a rerun set, a statement
+/// that writes or locks, a hash drain in the group, a top drain (D2561), a pipeline between that may raise.
+pub(crate) fn unread(px: &mut Px<'_, '_>, (k, j): (usize, usize), inner: usize, slot: u8, jt: JoinType) -> Option<(usize, &'static dyn LazyMech)> {
+    use types_nodes::nodes_enums::CmdType;
+    let gx = px.gx;
+    let ps = gx.pipelines();
+    let select = gx.graph.stmt.is_some_and(|s| s.commandType == CmdType::CMD_SELECT && s.rowMarks.iter().next().is_none() && !s.hasModifyingCTE);
+    let form = matches!(crate::frame::iface::end_breaker(gx, inner), Some(BreakerKind::Materialize))
+        && matches!(jt, JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI)
+        && gx.run_arms(inner).is_empty()
+        && !gx.cte_write(inner)
+        && !crate::effects::visible::merge::may_act_but(gx, k, j, Some(slot))
+        && (0..ps.len()).all(|x| crate::frame::program::top_drain(gx, x).is_none());
+    if !select || !form {
+        return None;
+    }
+    let consumed = px.consumed(k, slot)?;
+    let src = if let Source::Breaker { slot } = ps[k].source { Some(slot) } else { None };
+    let first: PgVec<'_, u8> = ps[k].desc.consumes.iter().take_while(|&&s| s != slot).copied().chain(src).collect_in(px.mcx());
+    let lz: &'static dyn LazyMech = crate::frame::iface::kind_impl::<LazyImpl>(&ps[k].node_id, KindId::JoinInner).0;
+    let group = lz.group(px, inner, k, consumed, slot, &first)?;
+    let rerun = |x: usize| gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(x as u16)));
+    let drains = |x: usize| ps[x].ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Drain { .. } | JoinDesc::Probe { marks: true, .. })));
+    let raises = px.lazy_raises.borrow().iter().any(|&(b, q, _)| (b, q) == (inner, k));
+    if raises || rerun(k) || group.iter().any(|&x| rerun(x) || drains(x) || ps[x].desc.is_eligible()) {
+        return None;
+    }
+    group.into_iter().for_each(|x| px.lazy.push((x, k))); // alloc: Program
+    fires::fire("merge.inner.unread"); // shapecheck fire signal
+    Some((consumed, lz))
 }

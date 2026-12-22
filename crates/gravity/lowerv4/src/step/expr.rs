@@ -300,6 +300,8 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
     for n in c.prog.nodes.iter_mut() {
         match n {
             ExprNode::Var(v) if dummy && v.src == VarSource::Scan && v.attno < 0 => v.attno = CTID_AT,
+            // or a `record` whole row (a row mark's, of a relation the dummy replaced, so that no scan describes it)
+            ExprNode::Var(v) if dummy && v.src == VarSource::Scan && v.attno == 0 && v.typ == crate::step::expr_row::RECORDOID => v.attno = CTID_AT,
             ExprNode::Var(v) if (v.src, v.attno) == (VarSource::Scan, SELF_ITEM_POINTER) => v.attno = CTID_AT,
             // D774: a tableoid no constant answered reads its lane (write.returning lays a routed row's leaf there)
             ExprNode::Var(v) if ret_list && (v.src, v.attno) == (VarSource::Scan, TABLEOID_ATTNO) => v.attno = crate::face::end::TABLEOID_AT,

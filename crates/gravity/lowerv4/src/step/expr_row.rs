@@ -59,7 +59,7 @@ pub(crate) const ROWS: Table = Table { kinds: &[(KindId::ExprWholerow, &ExprExtI
 struct Whole;
 static WHOLE: Whole = Whole;
 
-const RECORDOID: u32 = 2249;
+pub(crate) const RECORDOID: u32 = 2249;
 const BOOLOID: u32 = 16;
 
 /// The refusals by name (the census places them).

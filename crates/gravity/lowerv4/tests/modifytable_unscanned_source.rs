@@ -29,3 +29,10 @@ fn lower(id: &str) -> Result<(u32, Option<(u32, usize)>), String> {
 fn an_update_driven_by_a_function_scan_fetches_its_old_row() {
     assert_eq!(lower("update-srf"), Ok((25405, Some((25405, 1)))));
 }
+
+/// `DELETE .. WHERE a >= NULL AND NOT EXISTS (SELECT 1 FROM cte ..)`: the dummy relation's target list still names the
+/// CTE's whole row, which no scan describes.
+#[test]
+fn a_dummy_relation_keeps_a_row_marks_whole_row() {
+    assert_eq!(lower("delete-dummy"), Ok((25405, None)));
+}

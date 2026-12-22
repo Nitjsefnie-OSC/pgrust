@@ -220,6 +220,14 @@ impl HostRegistry {
         }
     }
 
+    /// Entry `i`'s BitmapAnd / BitmapOr tree, read for its leaves' counters only (as `bitmap_recipe`).
+    pub fn bitmap_tree(&self, i: usize) -> Option<&crate::ops::scan::bitmap_window::TreeRecipe> {
+        match self.recipes.get(i) {
+            Some(Recipe::Rung(r)) => r.bitmap_tree(),
+            _ => None,
+        }
+    }
+
     /// D3014O: entry `i`'s worker probe (an index recipe's worker form), whose image the runner captures per execution.
     pub fn worker_probe(&self, i: usize) -> Option<&crate::ops::scan::index_probe::WorkerProbe> {
         match self.recipes.get(i) {

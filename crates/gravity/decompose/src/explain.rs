@@ -100,6 +100,36 @@ pub fn bitmap_leaf(stmt: &PlannedStmt<'_>, id: i32) -> Option<(i32, u32, u32, bo
     Some((heap_node, heap, index, pairs.iter().filter(|s| s.3 == index && rel(s.2) == Some(heap)).count() == 1))
 }
 
+/// Where a BitmapAnd, a BitmapOr or a Bitmap Index Scan under one sits (`bitmap_tree`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapTreeNode {
+    /// The tree's Bitmap Heap Scan.
+    pub heap: i32,
+    /// The first Bitmap Index Scan of the whole tree, which every build of it runs.
+    pub root: i32,
+    /// The node's own first Bitmap Index Scan (itself for a leaf).
+    pub first: i32,
+}
+
+/// Node `id` in its Bitmap Heap Scan's BitmapAnd / BitmapOr tree; `None` for a node in none (a heap scan's sole Bitmap
+/// Index Scan is `bitmap_leaf`'s).
+pub fn bitmap_tree(stmt: &PlannedStmt<'_>, id: i32) -> Option<BitmapTreeNode> {
+    fn first(n: Node<'_>) -> Option<i32> {
+        crate::walk::stack_check(); // D3748
+        match n.node_tag() {
+            NodeTag::T_BitmapIndexScan => n.as_plan().map(|p| p.plan_node_id),
+            NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr => children(n).next().and_then(|(c, _)| first(c)),
+            _ => None,
+        }
+    }
+    let cx = mcx::MemoryContext::new_bump("GravityExplainScan"); // the walk's path: gone with the call
+    let (path, n) = located(cx.mcx(), stmt, id)?;
+    let own = first(n)?;
+    let heap = path.iter().rev().find_map(|(a, _)| a.as_variant::<BitmapHeapScan>())?;
+    let root = heap.scan.plan.lefttree.filter(|r| r.node_tag() != NodeTag::T_BitmapIndexScan)?;
+    Some(BitmapTreeNode { heap: heap.scan.plan.plan_node_id, root: first(root)?, first: own })
+}
+
 /// Bitmap Heap Scan `id` reads, under a Materialize, a relation the statement writes (one of its result relations):
 /// PostgreSQL fills a Materialize as its reader pulls, between the write's rows, where the run fills it whole at the
 /// first outer row, so the entries its index met and the pages it read (a row the write moved in since) are not the

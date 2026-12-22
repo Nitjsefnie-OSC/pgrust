@@ -13,6 +13,10 @@ pub trait HostRecipe {
     fn bitmap_morsel(&self) -> Option<&crate::ops::scan::bitmap_morsel::BitmapMorselRecipe> {
         None
     }
+    /// The BitmapAnd / BitmapOr tree whose bitmap the source scans, read for its leaves' counters (EXPLAIN ANALYZE).
+    fn bitmap_tree(&self) -> Option<&crate::ops::scan::bitmap_window::TreeRecipe> {
+        None
+    }
 }
 
 impl Clone for Box<dyn HostRecipe> {

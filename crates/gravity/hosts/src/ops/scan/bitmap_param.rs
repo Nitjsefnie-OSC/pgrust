@@ -104,6 +104,9 @@ impl HostRecipe for ParamTreeRecipe {
         let inner = BitmapSource::new(self.tree.leaves[0].clone(), Some(self.recheck.clone())).with_tree(Tree::new(self.tree.clone())).paged_by(desc);
         box_source(ParamBitmap::new(inner, &self.vals, &self.words, &self.keys, n), a)
     }
+    fn bitmap_tree(&self) -> Option<&TreeRecipe> {
+        Some(&self.tree)
+    }
     fn clone_box(&self) -> Box<dyn HostRecipe> {
         Box::new(self.clone()) // alloc: Program
     }

@@ -104,6 +104,12 @@ impl HostRecipe for BitmapMorselRecipe {
     fn bitmap_morsel(&self) -> Option<&BitmapMorselRecipe> {
         Some(self)
     }
+    fn bitmap_tree(&self) -> Option<&TreeRecipe> {
+        match &self.bitmap {
+            MorselBitmap::Leaf(_) => None,
+            MorselBitmap::Tree(t) => Some(t),
+        }
+    }
 }
 
 /// The heap walk's filter over one claim of the frozen entries.

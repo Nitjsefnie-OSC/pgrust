@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use gravity_driver::mem::root::Root;
 use gravity_driver::{Error, PullAdapter};
+use gravity_hosts::instr::Counts;
 use crate::receivers::DestSink;
 use crate::runner::{desc_of, eval_keys, run_inits};
 use crate::{glue, Admitted};
@@ -66,8 +67,12 @@ pub struct Serve {
     pub workers: u16,
     /// M12 Row B: per site a bitmap walk's counters over this execution (hosts v4/m12.rs `BitmapCounts`: tuples, exact /
     /// lossy pages, recheck-removed rows), less `bitmap_base` as `site_fetches`; `None` for any other site.
-    pub site_bitmap: Vec<Option<[u64; 5]>>,
-    bitmap_base: Vec<[u64; 5]>,
+    pub site_bitmap: Vec<Option<Counts>>,
+    bitmap_base: Vec<Counts>,
+    /// An EXPLAIN ANALYZE's: per leaf of each BitmapAnd / BitmapOr site its Bitmap Index Scan's plan node and its counters
+    /// over this execution, less `leaf_base` (`note_leaves`) as `site_bitmap`; empty for any other statement.
+    pub bitmap_leaves: Vec<(i32, Counts)>,
+    leaf_base: Vec<(i32, Counts)>,
     /// D1536: per site the rows its zone verdicts skipped over this execution (hosts granule_source `GranuleRecipe::skipped`,
     /// an EXPLAIN ANALYZE execution's fresh count; 0 for any other site), every one a row the scan's qual removes.
     pub site_skipped: Vec<u64>,
@@ -201,10 +206,10 @@ impl Serve {
         let natts = a.program.out.len();
         let cap = a.program.layout.out_rows as usize;
         let fetch_base = (0..a.program.sites.len()).map(|i| a.registry.recipe(i).map_or(0, |r| r.heap_fetches())).collect(); // alloc: Exec
-        let bitmap_base = (0..a.program.sites.len()).map(|i| a.registry.bitmap_recipe(i).or_else(|| a.registry.recipe(i)).map_or([0; 5], |r| r.bitmap().load())).collect(); // alloc: Exec
+        let bitmap_base = (0..a.program.sites.len()).map(|i| a.registry.bitmap_recipe(i).or_else(|| a.registry.recipe(i)).map_or(Counts::default(), |r| r.bitmap().load())).collect(); // alloc: Exec
         let nw = crate::runner::key_words(&a);
         let hosted = a.program.owner.is_some() || a.registry.owner_of().is_some() || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| x.program.owner.is_some()) || g.inits.iter().any(|x| x.program.owner.is_some()));
-        Ok(Box::new(Serve { sent: 0, started: false, home: 0, key: None, completion: false, fill_rows: false, nested: None, producers: None, pulled: None, serial: None, limited: false, rechecked: 0, via: VIA, hosted, cmd: a.cmd, shape: a.shape, run: PullAdapter::new(natts, cap), a, kparams: vec![0; nw], knulls: vec![0; nw], keys_done: false, arm: 0, snap: core::ptr::null(), cid, tupdesc, ctx, es_processed: 0, rows: 0, entries: 0, done: false, elapsed_ns: 0, site_rows: Vec::new(), site_rels: Vec::new(), site_fetches: Vec::new(), site_skipped: Vec::new(), fetch_base, workers: 0, site_bitmap: Vec::new(), bitmap_base, instr: Vec::new(), bufusage: Default::default(), report: None, ident: false, last_tid: None, fetched: i64::MIN, rearmed: false, run_rows: None, root_bound: false, named_cursor: false, fetch_portal: false, images: Vec::new(), held: Default::default(), inits: Default::default(), soft: false, pin: crate::admit::reentry::Pin::NONE })) // alloc: Exec
+        Ok(Box::new(Serve { sent: 0, started: false, home: 0, key: None, completion: false, fill_rows: false, nested: None, producers: None, pulled: None, serial: None, limited: false, rechecked: 0, via: VIA, hosted, cmd: a.cmd, shape: a.shape, run: PullAdapter::new(natts, cap), a, kparams: vec![0; nw], knulls: vec![0; nw], keys_done: false, arm: 0, snap: core::ptr::null(), cid, tupdesc, ctx, es_processed: 0, rows: 0, entries: 0, done: false, elapsed_ns: 0, site_rows: Vec::new(), site_rels: Vec::new(), site_fetches: Vec::new(), site_skipped: Vec::new(), fetch_base, workers: 0, site_bitmap: Vec::new(), bitmap_base, bitmap_leaves: Vec::new(), leaf_base: Vec::new(), instr: Vec::new(), bufusage: Default::default(), report: None, ident: false, last_tid: None, fetched: i64::MIN, rearmed: false, run_rows: None, root_bound: false, named_cursor: false, fetch_portal: false, images: Vec::new(), held: Default::default(), inits: Default::default(), soft: false, pin: crate::admit::reentry::Pin::NONE })) // alloc: Exec
     }
 
     /// D761: the relations the plan's ExecutorStart opens, held from the served ExecutorStart on (before any key
@@ -831,11 +836,27 @@ impl Serve {
             let rel = r.recipe(i).map(|s| s.heap).or_else(|| r.range_recipe(i).map(|s| s.heap)).or_else(|| r.granule_recipe(i).map(|s| s.rel)).unwrap_or(0);
             self.site_rels.push(rel); // alloc: Exec
             self.site_skipped.push(r.granule_recipe(i).and_then(|g| g.skipped_rows()).unwrap_or(0)); // alloc: Exec
-            let base = self.bitmap_base.get(i).copied().unwrap_or([0; 5]);
+            let base = self.bitmap_base.get(i).copied().unwrap_or_default();
             self.site_bitmap.push(self.a.registry.bitmap_recipe(i).or_else(|| self.a.registry.recipe(i)).map(|s| s.bitmap().load()).map(|c| core::array::from_fn(|j| c[j].saturating_sub(base[j])))); // alloc: Exec
             let fetched = self.a.registry.recipe(i).filter(|s| s.only).map(|s| s.heap_fetches().saturating_sub(self.fetch_base.get(i).copied().unwrap_or(0)));
             self.site_fetches.push(fetched); // alloc: Exec
         }
+        if self.report.is_some() {
+            self.bitmap_leaves = self.leaves();
+            for ((_, c), (_, base)) in self.bitmap_leaves.iter_mut().zip(self.leaf_base.iter()) {
+                *c = core::array::from_fn(|j| c[j].saturating_sub(base[j]));
+            }
+        }
+    }
+
+    /// An EXPLAIN ANALYZE's start: the bitmap trees' leaf counters before the run (`bitmap_leaves`).
+    pub(crate) fn note_leaves(&mut self) {
+        self.leaf_base = self.leaves();
+    }
+
+    fn leaves(&self) -> Vec<(i32, Counts)> {
+        let trees = (0..self.a.program.sites.len()).filter_map(|i| self.a.registry.bitmap_tree(i));
+        trees.flat_map(|t| t.leaves.iter()).filter_map(|l| Some((l.plan_node()?, l.bitmap().load()))).collect() // alloc: Exec
     }
 }
 

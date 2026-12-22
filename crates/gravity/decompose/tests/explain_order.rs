@@ -40,3 +40,13 @@ fn explain_order_numbers_each_printed_node_once() {
     }
     assert!(checked > 100, "only {checked} fixtures checked");
 }
+
+/// regress-090, `p = 3 OR q = 5`: Bitmap Heap Scan 0 over BitmapOr 1 over Bitmap Index Scans 2 and 3.
+#[test]
+fn a_bitmap_trees_nodes_name_their_heap_scan_and_first_leaf() {
+    let raw = fs::read_to_string(harness::plans_root().join("regress-090.plan")).unwrap();
+    let ctx = MemoryContext::new("fixture");
+    let fx = corpus::load(ctx.mcx(), &raw).unwrap();
+    let at = |id: i32| explain::bitmap_tree(fx.stmt, id).map(|t| (t.heap, t.root, t.first));
+    assert_eq!([0, 1, 2, 3].map(at), [None, Some((0, 2, 2)), Some((0, 2, 2)), Some((0, 2, 3))]);
+}

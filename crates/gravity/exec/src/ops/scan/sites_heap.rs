@@ -135,7 +135,7 @@ fn leaf_recipes(cx: &AdmitCx<'_>, heap: &types_rel::Relation<'_>, lock: i32, pla
             let recipe = SiteRecipe::from_plan_any_am(heap, &index, q, &NodeList::nil(), lock, cx.attnos);
             index.close(NoLock)?;
             match recipe {
-                Ok(r) => mcx::GrowIn::push_in(out, r),
+                Ok(r) => mcx::GrowIn::push_in(out, r.with_plan_node(*node_id)),
                 Err(e) => return Ok(refuse("hosts", e.message())),
             }
             Ok(Ok(Shape::Leaf(out.len() - 1)))

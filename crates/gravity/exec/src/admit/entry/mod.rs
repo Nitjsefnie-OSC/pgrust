@@ -1283,6 +1283,9 @@ fn start_ours(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
         serve.fill_rows = fill_rows;
         serve.nested = nested;
         serve.report = analyze.then(|| instrument::report_at_start(&serve.a, pstmt, admit_ns, memo));
+        if analyze {
+            serve.note_leaves();
+        }
         serve.named_cursor = partial_reader(qd.plannedstmt());
         serve.fetch_portal = reached_later(qd.plannedstmt());
         // D3865 L5: an identity serve too, once filed under the identity key (`Serve::shelvable`)

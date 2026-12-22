@@ -13,9 +13,12 @@ use gravity_program::SiteDesc;
 
 use crate::ops::Recipe;
 
-/// One bitmap recipe's counters, indexed by `NTIDS` / `EXACT` / `LOSSY` / `REMOVED` / `FILTERED`.
+/// A bitmap recipe's counters read (`BitmapCounts::load`).
+pub type Counts = [u64; 6];
+
+/// One bitmap recipe's counters, indexed by `NTIDS` / `EXACT` / `LOSSY` / `REMOVED` / `FILTERED` / `BUILDS`.
 #[derive(Default, Debug)]
-pub struct BitmapCounts([AtomicU64; 5]);
+pub struct BitmapCounts([AtomicU64; 6]);
 
 impl BitmapCounts {
     /// The tuples the index's `amgetbitmap` returned (a lossy AM counts what it reports: BRIN, pages x 10).
@@ -27,6 +30,9 @@ impl BitmapCounts {
     pub const REMOVED: usize = 3;
     /// The rows the scan's own qual dropped in the walk (D2988's pre-filter), before the program's Filter sees them.
     pub const FILTERED: usize = 4;
+    /// A BitmapAnd / BitmapOr tree's leaf: the bitmap builds that reached it (its MultiExecBitmapIndexScan calls: an AND
+    /// stops at an empty intersection).
+    pub const BUILDS: usize = 5;
 
     pub fn add(&self, which: usize, n: u64) {
         if n > 0 {
@@ -40,7 +46,7 @@ impl BitmapCounts {
         self.add(Self::LOSSY, now.1.saturating_sub(at.1));
     }
 
-    pub fn load(&self) -> [u64; 5] {
+    pub fn load(&self) -> Counts {
         core::array::from_fn(|i| self.0[i].load(Relaxed))
     }
 }
@@ -64,7 +70,7 @@ mod tests {
         c.pages((2, 1), (5, 1));
         c.add(BitmapCounts::REMOVED, 999);
         c.add(BitmapCounts::FILTERED, 7);
-        assert_eq!(c.load(), [50, 3, 0, 999, 7]);
+        assert_eq!(c.load(), [50, 3, 0, 999, 7, 0]);
     }
 }
 

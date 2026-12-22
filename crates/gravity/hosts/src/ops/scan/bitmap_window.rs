@@ -471,6 +471,8 @@ impl Tree {
                 if let Some(e) = self.held[*i].take() {
                     return Err(e);
                 }
+                let counts = self.recipe.leaves[*i].bitmap();
+                counts.add(crate::instr::BitmapCounts::BUILDS, 1);
                 let mut tbm = tidbitmap::TIDBitmap::new(mcx, maxbytes);
                 if self.dead[*i] {
                     return Ok(tbm);
@@ -479,7 +481,7 @@ impl Tree {
                 let native = self.index[*i].as_ref().is_some_and(|x| x.rd_rel.relam == crate::ops::scan::index_source::BTREE_AM_OID);
                 let scan = self.scans[*i].as_mut().ok_or_else(|| crate::pg_err("gravity: a bitmap tree leaf on an unbound source"))?;
                 // D433: a non-btree leaf's = ANY keys scan once per element (m2_bitmap_array.rs)
-                super::bitmap_array::getbitmap(mcx, scan, &self.keys[*i][..n], native, &mut tbm)?;
+                counts.add(crate::instr::BitmapCounts::NTIDS, super::bitmap_array::getbitmap(mcx, scan, &self.keys[*i][..n], native, &mut tbm)?);
                 Ok(tbm)
             }
             Shape::And(kids) | Shape::Or(kids) => {
@@ -522,6 +524,9 @@ impl HostRecipe for BitmapTreeRecipe {
     }
     fn derive(&self, desc: &SiteDesc, a: ArenaRef) -> SourceBox {
         box_source(BitmapSource::new(self.tree.leaves[0].clone(), self.recheck.clone()).with_tree(Tree::new(self.tree.clone())).paged_by(desc), a)
+    }
+    fn bitmap_tree(&self) -> Option<&TreeRecipe> {
+        Some(&self.tree)
     }
     fn clone_box(&self) -> Box<dyn HostRecipe> {
         Box::new(self.clone()) // alloc: Program

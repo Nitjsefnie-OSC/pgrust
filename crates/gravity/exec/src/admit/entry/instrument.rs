@@ -76,7 +76,7 @@ fn gravity_node(qd: &QueryDesc, plan_node_id: i32) -> Option<GravityNodeRows> {
             InitRan::Unknown => return Some(GravityNodeRows::NotCounted),
             InitRan::Ran | InitRan::NoInit => {}
         }
-        if let Some(leaf) = bitmap_leaf_rows(qd, plan_node_id) {
+        if let Some(leaf) = bitmap_leaf_rows(qd, plan_node_id).or_else(|| bitmap_tree_rows(qd, plan_node_id)) {
             return Some(leaf);
         }
         let rows_of = |id: i32| cell_counts(&s.a.program.instr, &s.instr, id).map(|c| c.0);
@@ -229,10 +229,34 @@ fn bitmap_leaf_rows(qd: &QueryDesc, id: i32) -> Option<GravityNodeRows> {
     }
 }
 
+/// A served BitmapAnd / BitmapOr, or a Bitmap Index Scan under one, as PostgreSQL counts it: a leaf's tuples over the builds
+/// that reached it (MultiExecBitmapIndexScan), an And or Or no tuples (MultiExecBitmapAnd / Or) over its first leaf's
+/// builds, which every run of it reaches. Exact or absent: `None` where the leaf's counters are not one site's, or the
+/// tree was not built once per start of its heap scan (a seek whose NULL keys empty it builds none).
+fn bitmap_tree_rows(qd: &QueryDesc, id: i32) -> Option<GravityNodeRows> {
+    use gravity_hosts::instr::BitmapCounts;
+    let s = qd.serve.as_ref().filter(|s| s.done)?;
+    let t = gravity_decompose::explain::bitmap_tree(qd.plannedstmt(), id)?;
+    if gravity_decompose::explain::written_under_material(qd.plannedstmt(), t.heap) {
+        return None;
+    }
+    let of = |leaf: i32| {
+        let mut at = s.bitmap_leaves.iter().filter(|l| l.0 == leaf);
+        at.next().filter(|_| at.next().is_none()).map(|l| l.1)
+    };
+    let GravityNodeRows::Counted { loops, .. } = gravity_node(qd, t.heap)? else { return None };
+    if of(t.root)?[BitmapCounts::BUILDS] as f64 != loops {
+        return None;
+    }
+    let first = of(t.first)?;
+    let rows = if t.first == id { first[BitmapCounts::NTIDS] } else { 0 };
+    Some(GravityNodeRows::Counted { rows: rows as f64, loops: first[BitmapCounts::BUILDS] as f64 })
+}
+
 /// Node `id`'s bitmap pair's heap scan node and its site's counters over this execution (hosts `BitmapCounts`: tuples,
 /// exact / lossy pages, rows the recheck removed, rows the walk's qual dropped), where `id` is one of the pair and one
 /// site builds that index's bitmap for that heap; `None` otherwise.
-fn bitmap_counts(qd: &QueryDesc, id: i32) -> Option<(i32, [u64; 5])> {
+fn bitmap_counts(qd: &QueryDesc, id: i32) -> Option<(i32, gravity_hosts::instr::Counts)> {
     let s = qd.serve.as_ref().filter(|s| s.done)?;
     let (heap_node, heap, index, sole) = gravity_decompose::explain::bitmap_leaf(qd.plannedstmt(), id)?;
     let ours = |i: usize| s.a.registry.bitmap_recipe(i).is_some_and(|r| r.heap == heap && r.index == index);

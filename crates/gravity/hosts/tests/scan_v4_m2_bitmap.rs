@@ -135,6 +135,34 @@ fn a_bitmap_tree_intersects_and_unions_its_probes() {
     quiesced();
 }
 
+/// EXPLAIN ANALYZE's counters of a tree: each leaf's tuples and the builds that reached it, a NULL key's among them; an AND
+/// stops at an empty intersection, so its second leaf counts no build there.
+#[test]
+fn a_bitmap_trees_leaves_count_their_tuples_and_builds() {
+    use gravity_hosts::instr::BitmapCounts;
+    let _g = serial();
+    install_bitmap();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("m2-bitmap-counts")));
+    let mcx = ctx.mcx();
+    load_rows(mcx, &(0..600).collect::<Vec<i32>>());
+    let snap = static_mvcc_snapshot();
+    let run = |shape: Shape, seeks: &[([u64; 2], [u8; 2])]| {
+        let leaves = vec![leaf(mcx, OP_INT4GT, F_INT4GT), leaf(mcx, OP_INT4EQ, F_INT4EQ)];
+        let mut s = BitmapSource::new(leaves[0].clone(), None).with_tree(Tree::new(TreeRecipe { leaves: leaves.clone(), shape })).paged(true);
+        s.bind(&binding_ref(&snap)).unwrap();
+        for (keys, nulls) in seeks {
+            drain_nulls(&mut s, keys, nulls);
+        }
+        s.unbind();
+        leaves.iter().map(|l| l.bitmap().load()).map(|c| (c[BitmapCounts::NTIDS], c[BitmapCounts::BUILDS])).collect::<Vec<_>>()
+    };
+    let both = || vec![Shape::Leaf(0), Shape::Leaf(1)];
+    assert_eq!(run(Shape::Or(both()), &[([589, 3], [0, 0]), ([589, 3], [1, 0])]), [(10, 2), (2, 2)], "an OR runs every leaf");
+    assert_eq!(run(Shape::And(both()), &[([589, 595], [0, 0]), ([700, 3], [0, 0])]), [(10, 2), (1, 1)], "an empty first leaf ends the AND");
+    quiesced();
+}
+
 /// D2180: a leaf whose key word is NULL is an empty bitmap (PG: SK_ISNULL, or a NULL array key skips that index scan). It
 /// empties an And; an Or still unions its other children (MultiExecBitmapOr). A dead leaf is never probed: its keys still
 /// hold the previous seek's arguments, so a rescan must not bring back the earlier key's rows.

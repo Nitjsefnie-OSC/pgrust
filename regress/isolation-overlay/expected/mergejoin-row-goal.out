@@ -1,0 +1,54 @@
+Parsed test spec with 1 sessions
+
+starting permutation: page rows most whole
+step page: 
+ EXPLAIN (COSTS OFF) SELECT r.fid, r.ln, r.n, p.cost FROM mg_r r JOIN mg_p p ON p.fid = r.fid AND p.ln = r.ln
+ WHERE (r.fid, r.ln) > (10, 0) ORDER BY r.fid, r.ln LIMIT 3000;
+
+QUERY PLAN                                                     
+---------------------------------------------------------------
+Limit                                                          
+  ->  Nested Loop                                              
+        ->  Index Scan using mg_r_pkey on mg_r r               
+              Index Cond: (ROW(fid, ln) > ROW(10, 0))          
+        ->  Memoize                                            
+              Cache Key: r.fid, r.ln                           
+              Cache Mode: logical                              
+              ->  Index Scan using mg_p_pkey on mg_p p         
+                    Index Cond: ((fid = r.fid) AND (ln = r.ln))
+(9 rows)
+
+step rows: 
+ SELECT count(*), min(n), max(n), sum(cost) FROM (SELECT r.n, p.cost FROM mg_r r JOIN mg_p p ON p.fid = r.fid AND p.ln = r.ln
+ WHERE (r.fid, r.ln) > (10, 0) ORDER BY r.fid, r.ln LIMIT 3000) x;
+
+count| min| max|     sum
+-----+----+----+--------
+ 3000|1001|4000|937687.5
+(1 row)
+
+step most: 
+ EXPLAIN (COSTS OFF) SELECT r.fid, r.ln, r.n, p.cost FROM mg_r r JOIN mg_p p ON p.fid = r.fid AND p.ln = r.ln
+ ORDER BY r.fid, r.ln LIMIT 99999;
+
+QUERY PLAN                                             
+-------------------------------------------------------
+Limit                                                  
+  ->  Merge Join                                       
+        Merge Cond: ((r.fid = p.fid) AND (r.ln = p.ln))
+        ->  Index Scan using mg_r_pkey on mg_r r       
+        ->  Index Scan using mg_p_pkey on mg_p p       
+(5 rows)
+
+step whole: 
+ EXPLAIN (COSTS OFF) SELECT r.fid, r.ln, r.n, p.cost FROM mg_r r JOIN mg_p p ON p.fid = r.fid AND p.ln = r.ln
+ ORDER BY r.fid, r.ln;
+
+QUERY PLAN                                       
+-------------------------------------------------
+Merge Join                                       
+  Merge Cond: ((r.fid = p.fid) AND (r.ln = p.ln))
+  ->  Index Scan using mg_r_pkey on mg_r r       
+  ->  Index Scan using mg_p_pkey on mg_p p       
+(4 rows)
+

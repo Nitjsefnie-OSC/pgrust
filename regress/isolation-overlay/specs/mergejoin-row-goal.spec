@@ -1,5 +1,5 @@
 # A page of a join in key order: a merge join stops at the LIMIT, but this engine reads its inner side whole before the
-# first joined row, so the planner takes the nested loop. Without a LIMIT, or with one that wants most rows, the merge
+# first joined row, so the planner takes the nested loop. Without a LIMIT, or with one that wants nearly all, the merge
 # join stays.
 
 setup
@@ -29,7 +29,7 @@ step rows	{
 }
 step most	{
  EXPLAIN (COSTS OFF) SELECT r.fid, r.ln, r.n, p.cost FROM mg_r r JOIN mg_p p ON p.fid = r.fid AND p.ln = r.ln
- ORDER BY r.fid, r.ln LIMIT 90000;
+ ORDER BY r.fid, r.ln LIMIT 99999;
 }
 step whole	{
  EXPLAIN (COSTS OFF) SELECT r.fid, r.ln, r.n, p.cost FROM mg_r r JOIN mg_p p ON p.fid = r.fid AND p.ln = r.ln

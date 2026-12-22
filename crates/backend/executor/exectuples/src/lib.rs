@@ -24,7 +24,7 @@ pub use batch::{
 };
 pub use deform::{
     heap_slot_getattr, minimal_slot_getattr, slot_attisnull, slot_getallattrs, slot_getattr,
-    slot_getmissingattrs, slot_getsomeattrs, slot_getsomeattrs_int, slot_getsysattr,
+    slot_getmissingattrs, slot_getsomeattrs, slot_getsomeattrs_int, slot_getsysattr, SlotColumns,
 };
 pub use slots::*;
 

@@ -53,6 +53,8 @@ pub struct BitmapSource {
     tbm: Option<tidbitmap::TIDBitmap<'static>>,
     iter: tidbitmap::TbmIterator,
     slot: Option<SlotData<'static>>,
+    /// The recipe's columns read from a heap row in `slot`, the ones between them stepped over.
+    columns: exectuples::SlotColumns,
     snapshot: Option<Rc<SnapshotData<'static>>>,
     substituted: Option<ScanPos>,
     fcinfo: LocalFcinfo<2>,
@@ -90,7 +92,7 @@ impl BitmapSource {
         let mut keys = recipe.keys.clone();
         let rows = crate::ops::scan::bitmap_window::row_members(&recipe, &mut keys);
         let natts = recipe.natts;
-        BitmapSource { held: HeldCharge::new(), recipe, recheck, entry: None, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, hscan: None, tbm: None, iter: tidbitmap::TbmIterator::empty(), slot: None, snapshot: None, substituted: None, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, page_recheck: false, lossy_pages: 0, exact_pages: 0, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), scratch: NodeScratch::new("GravityBitmapSource").with_bind(), page: None, pages: true, tree: None, via_image: false, leaves: 0, pre: Default::default(), seek_images: Default::default() } // alloc: Node
+        BitmapSource { held: HeldCharge::new(), recipe, recheck, entry: None, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, hscan: None, tbm: None, iter: tidbitmap::TbmIterator::empty(), slot: None, snapshot: None, substituted: None, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, page_recheck: false, lossy_pages: 0, exact_pages: 0, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), scratch: NodeScratch::new("GravityBitmapSource").with_bind(), page: None, pages: true, tree: None, via_image: false, leaves: 0, pre: Default::default(), seek_images: Default::default(), columns: Default::default() } // alloc: Node
     }
 
     /// Derived at registry entry `i` (scan derive.rs): each bind takes the executing statement's recheck qual for that entry
@@ -378,7 +380,7 @@ impl BitmapSource {
             return Err(crate::pg_err("gravity: a bitmap page window on an unbound source"));
         };
         let at = (self.exact_pages, self.lossy_pages);
-        let parts = crate::ops::scan::bitmap_window::PageParts { mcx: self.scratch.exec_mcx(), hscan, tbm: self.tbm.as_ref(), iter: &mut self.iter, slot, recheck: self.recheck.as_ref(), page_recheck: &mut self.page_recheck, lossy: &mut self.lossy_pages, exact: &mut self.exact_pages, counts: self.recipe.bitmap(), filter: self.recipe.filter.as_ref(), pre: &mut self.pre };
+        let parts = crate::ops::scan::bitmap_window::PageParts { mcx: self.scratch.exec_mcx(), hscan, tbm: self.tbm.as_ref(), iter: &mut self.iter, slot, recheck: self.recheck.as_ref(), page_recheck: &mut self.page_recheck, lossy: &mut self.lossy_pages, exact: &mut self.exact_pages, counts: self.recipe.bitmap(), filter: self.recipe.filter.as_ref(), pre: &mut self.pre, columns: &mut self.columns };
         let (rows, last) = b.fill(parts, self.recipe.heap, &self.recipe.attnos, w)?;
         self.recipe.bitmap().pages(at, (self.exact_pages, self.lossy_pages));
         self.open = rows > 0;
@@ -580,7 +582,9 @@ impl Source for BitmapSource {
                     continue;
                 }
             }
-            crate::ops::shared::heap_fetch::project(slot, &self.recipe.attnos, values, isnull).map_err(crate::stash)?;
+            if !self.columns.read(slot, &self.recipe.attnos, |k, v, null| (values[k], isnull[k]) = (v.as_u64(), null as u8)) {
+                crate::ops::shared::heap_fetch::project(slot, &self.recipe.attnos, values, isnull).map_err(crate::stash)?;
+            }
             self.pos = pos_of(self.recipe.heap, &slot.base().tts_tid);
             return Ok(true);
         }

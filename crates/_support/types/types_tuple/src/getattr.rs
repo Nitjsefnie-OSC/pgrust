@@ -410,7 +410,7 @@ pub fn heap_deform_tuple_prefix_atts(
 /// this only turns an out-of-bounds read into a deterministic corruption
 /// error and never changes valid-tuple behavior.
 #[inline]
-fn tuple_data_len(tuple: &HeapTupleData<'_>) -> usize {
+pub(crate) fn tuple_data_len(tuple: &HeapTupleData<'_>) -> usize {
     let t_hoff = tuple.t_data().t_hoff as usize;
     // t_hoff is an attacker-controlled on-disk field; a header claiming a
     // t_hoff past t_len would make getstruct() form an out-of-bounds pointer.
@@ -426,7 +426,7 @@ fn tuple_data_len(tuple: &HeapTupleData<'_>) -> usize {
 // OOB read.
 #[cold]
 #[inline(never)]
-fn deform_corrupt() -> ! {
+pub(crate) fn deform_corrupt() -> ! {
     std::panic::panic_any(alloc::boxed::Box::new(
         ::types_error::PgError::new(
             ::types_error::ERROR,

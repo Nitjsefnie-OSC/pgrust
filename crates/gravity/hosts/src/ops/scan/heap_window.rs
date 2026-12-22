@@ -78,6 +78,8 @@ pub struct Shape<'a> {
     pub missing: &'a [(bool, u64)],
     /// Lane `k`'s attribute number.
     pub attnos: &'a [i16],
+    /// The lanes' columns reached without storing the ones between them (`None`: every column up to the highest is deformed).
+    pub walk: Option<&'a types_tuple::ColumnWalk>,
 }
 
 /// Where the deform writes: lane `k` row `r` at `lanes[k * PAGE_ROWS + r]`, its bit in `valid[k * PAGE_VALIDITY_WORDS..]`;

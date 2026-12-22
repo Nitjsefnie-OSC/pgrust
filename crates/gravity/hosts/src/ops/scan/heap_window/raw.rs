@@ -60,6 +60,14 @@ pub unsafe fn deform_rows(page: &PageRef<'_>, blk: BlockNumber, s: &Shape<'_>, o
         let lpp = page.item_id_unchecked(off);
         let (ptr, len) = page.item_raw_unchecked(lpp);
         let tup = HeapTupleData::from_raw_parts(ptr, len, ItemPointerData::new(blk, off), s.heap);
+        let mut put = |k: usize, word: u64, valid: bool| {
+            out.lanes[k * PAGE_ROWS + r] = word;
+            let w = &mut out.valid[k * PAGE_VALIDITY_WORDS + r / 64];
+            *w = (*w & !(1 << (r % 64))) | (valid as u64) << (r % 64);
+        };
+        if s.walk.is_some_and(|w| w.read(&tup, upto, |k, v, null| put(k, v.as_u64(), !null))) {
+            continue;
+        }
         heap_deform_tuple_prefix_atts(&tup, &s.atts[..upto], &mut out.vals[..upto], &mut out.nulls[..upto], upto);
         // bounded("key-columns: one missing default per column the tuple predates, at most MaxTupleAttributeNumber (1664) columns")
         for i in (tup.t_data().natts() as usize).min(upto)..upto {
@@ -80,9 +88,7 @@ pub unsafe fn deform_rows(page: &PageRef<'_>, blk: BlockNumber, s: &Shape<'_>, o
             } else {
                 continue;
             };
-            out.lanes[k * PAGE_ROWS + r] = word;
-            let w = &mut out.valid[k * PAGE_VALIDITY_WORDS + r / 64];
-            *w = (*w & !(1 << (r % 64))) | (valid as u64) << (r % 64);
+            put(k, word, valid);
         }
     }
     Ok(())

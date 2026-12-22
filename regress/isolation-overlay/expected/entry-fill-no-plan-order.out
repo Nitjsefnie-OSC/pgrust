@@ -1,0 +1,18 @@
+Parsed test spec with 1 sessions
+
+starting permutation: fill sel
+step fill: 
+ CREATE TABLE nf_t AS
+ WITH rq AS MATERIALIZED (
+  SELECT f, l, 2 * x < lag(x) OVER (PARTITION BY f ORDER BY l) AS c, 10 / (x + 1) AS d FROM nf_r
+ )
+ SELECT a.f, r.d, count(*) AS n
+   FROM (SELECT DISTINCT f, line FROM nf_a, unnest(ln) line) a JOIN rq r ON r.f = a.f AND r.l >= a.line
+  GROUP BY 1, 2;
+
+step sel: SELECT count(*), sum(f) AS f, sum(d) AS d, sum(n) AS n FROM nf_t;
+count|   f|   d|   n
+-----+----+----+----
+  300|7350|1050|5801
+(1 row)
+

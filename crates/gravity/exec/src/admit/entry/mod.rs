@@ -948,6 +948,11 @@ fn executor_start(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
     let mut r = start_ours(h, eflags);
     if r.is_ok() && with_desc(h, unserve_unrestartable) {
         r = crate::runner::plan_order(|| start_ours(h, eflags));
+        // no plan-order form of its shape: the licensed program runs after all, and an error its departure raises, which
+        // no second run can answer, is a refusal then (`unrechecked`)
+        if r.as_ref().is_err_and(|e| crate::runner::refusal_of(e).is_some()) {
+            r = start_ours(h, eflags);
+        }
     }
     r
 }
@@ -959,7 +964,8 @@ fn restartable(dest: CommandDest) -> bool {
 
 /// v5 errorhold: a served program holding a recheck licence whose receiver cannot start again (a table fill's) would
 /// have no plan-order run if its licensed departure raised: its serve is released, the desc goes back to Created, and
-/// the caller starts the statement again in plan order (PostgreSQL's forms, never filed). `true` when it must.
+/// the caller starts the statement again in plan order (PostgreSQL's forms, never filed), or as it was where that is
+/// refused. `true` when it must.
 fn unserve_unrestartable(qd: &mut QueryDesc) -> bool {
     if crate::runner::in_plan_order() || qd.state != State::Serving || restartable(qd.dest) {
         return false;

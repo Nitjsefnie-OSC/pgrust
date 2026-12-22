@@ -235,8 +235,9 @@ fn alone(px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Result<(), NoSpill> {
     // D3918: under a full sort end the pipeline's last op is the sort's own step, a pass-through (ops/sort/lower.rs
     // `Pass`: the end takes the row as it is). This rule kept every probe under a plan Sort from B4b-1's end
     // (`end_takes_pair`), its build growing by name. `P'` makes that step again with the end. A form-G sort
-    // (`run_holds_rows`: it orders a drained group's records), a top and a presorted run are other kinds' steps.
-    let sort = |i: usize| i + 1 == p.ops.len() && gx.step_need(q, i) == KindId::RunsSort && gx.end_maker(q) == KindId::RunsSort && crate::frame::iface::run_holds_rows(gx, q);
+    // (`run_holds_rows`: it orders a drained group's records) and a presorted run are other kinds' steps. A row top's step
+    // is the same pass-through, its end's terms `pair_end`'s.
+    let sort = |i: usize| i + 1 == p.ops.len() && gx.step_need(q, i) == gx.end_maker(q) && matches!(gx.end_maker(q), KindId::RunsSort | KindId::RunsTopkRows) && crate::frame::iface::run_holds_rows(gx, q);
     if !(j + 1..p.ops.len()).all(|i| matches!(gx.step_need(q, i), KindId::StepFilter | KindId::StepProject) || sort(i)) {
         return Err(NoSpill::ChainTail);
     }
@@ -323,6 +324,9 @@ fn pair_end(gx: &crate::graph::Gx<'_, '_>, q: usize, via_drain: bool) -> Result<
             // D3057: another hash build's end keeps named growth. `P'` would be another arm of that build's records, and its
             // datum cells would settle against the probe arm's code words (D2854's one form per column, ops/hashjoin/build.rs)
             BreakerKind::HashBuild => Err(NoSpill::EndHashBuild),
+            // A row top is a full sort's run cut to its bound (ops/sort/topk_rows.rs, described to the driver as that sort's): `q`
+            // and `P'` each keep their own first rows and the merge takes the first of both
+            BreakerKind::TopK => ok(gx.end_maker(q) == KindId::RunsTopkRows && crate::ops::shared::sort::top_takes_pair(gx, q), NoSpill::EndOther),
             _ => Err(NoSpill::EndOther),
         },
         _ => Err(NoSpill::EndRowOp),

@@ -42,3 +42,17 @@ pub(crate) fn unlike_pair(gx: &Gx<'_, '_>, k: usize) -> bool {
     let unlike = |r: Rep| matches!(r, Rep::Code { .. }) || matches!(r, Rep::PackedNum { facts, .. } if facts.narrow());
     l.iter().any(|n| n.as_target_entry().and_then(|te| gx.out_of(te.expr)).is_some_and(|o| unlike(o.rep)))
 }
+
+/// Whether row top `k` (runs.topk_rows) takes a spill pair pass's rows as a second arm of its run, as a full sort does
+/// (`unlike_pair`): over no presorted prefix (its stop reads the rows in prefix order, and `P'` hands its rows on after
+/// `q`'s) and with no key ordered by a comparator alone (topk_rows.rs `heap`: PostgreSQL's one bounded heap over one run;
+/// a numeric's comparator orders only its words' ties, `heap_key`).
+pub(crate) fn top_takes_pair(gx: &Gx<'_, '_>, k: usize) -> bool {
+    let Some(d) = gx.pipelines()[k].ops.iter().find_map(|op| if let Op::Sort(d) = op { Some(d) } else { None }) else { return false };
+    let plain = |key: &gravity_decompose::ops::shared::sort::SortKey| {
+        let te = d.tlist.iter().filter_map(|n| n.as_target_entry()).find(|te| te.resno == key.resno);
+        let tf = te.and_then(|te| facts_of(gx.facts, type_of(te.expr).unwrap_or_else(|| result_type(te.expr))));
+        !key.own_family && !key.per_row && key.no_proc.is_none() && !key.compare_fn() && tf.is_some_and(|tf| tf.typid == types_core::catalog::NUMERICOID || tf.base != crate::rep::keylane::NAME && !crate::rep::keylane::hosted(&tf))
+    };
+    d.presorted == 0 && matches!(d.form, SortForm::TopK { .. }) && d.keys.iter().all(plain) && !unlike_pair(gx, k)
+}

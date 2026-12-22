@@ -89,6 +89,8 @@ mod t_hashjoin_d3168_memo_program;
 mod t_hashjoin_m1_join;
 #[path = "../../lowerv4/tests/hashjoin_m7_l0a.rs"]
 mod t_hashjoin_m7_l0a;
+#[path = "../../lowerv4/tests/hashjoin_topn_spill.rs"]
+mod t_hashjoin_topn_spill;
 #[path = "../../lowerv4/tests/keysem_image_fixture.rs"]
 mod t_keysem_image_fixture;
 #[path = "../../lowerv4/tests/lower_insns_guard.rs"]

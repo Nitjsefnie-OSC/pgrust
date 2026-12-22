@@ -1,6 +1,6 @@
-# EXPLAIN ANALYZE of statements whose nodes run more than once or not at all: an inner bitmap scan, SubPlans, an inner over
-# an aggregate, a CTE's write without RETURNING, a merge join and an empty hash build. Every node prints its rows and
-# loops, PostgreSQL's where both engines read the node alike.
+# EXPLAIN ANALYZE of statements whose nodes run more than once or not at all: an inner bitmap scan, SubPlans (one with
+# a LIMIT that runs again), an inner over an aggregate, a CTE's write without RETURNING, a merge join and an empty
+# hash build. Every node prints its rows and loops, PostgreSQL's where both engines read the node alike.
 
 setup
 {
@@ -41,6 +41,10 @@ step lookup	{
  EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
  SELECT a.id, (SELECT v FROM ic_d d WHERE d.id = a.m) FROM ic_a a;
 }
+step least	{
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT a.id, (SELECT min(r.id) FROM ic_r r WHERE r.f = a.m) FROM ic_a a WHERE a.id <= 7;
+}
 step result	{
  EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
  SELECT a.id, (SELECT a.m + 1 WHERE a.id > 3) FROM ic_a a WHERE id < 9;
@@ -63,4 +67,4 @@ teardown	{ ROLLBACK; }
 permutation bitmap
 permutation lateral
 permutation merge
-permutation lookup result arr empty silent
+permutation lookup least result arr empty silent

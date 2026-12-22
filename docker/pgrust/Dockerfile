@@ -6,8 +6,8 @@
 #
 # Stages:
 #   build    Debian + the C/C++ build dependencies + the Rust toolchain rust-toolchain.toml pins,
-#            then cargo build of postgres, initdb and psql
-#   runtime  debian:trixie-slim with the three binaries, their share/ directory and an entrypoint
+#            then cargo build of postgres, initdb, psql and pg_isready
+#   runtime  debian:trixie-slim with the four binaries, their share/ directory and an entrypoint
 #            that honours the official postgres image's main environment variables
 #
 # Build args:
@@ -45,9 +45,10 @@ RUN --mount=type=cache,id=pgrust-cargo-registry,target=/usr/local/cargo/registry
     --mount=type=cache,id=pgrust-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=pgrust-target,target=/src/target \
     set -eux; \
-    cargo build --locked --profile "${CARGO_PROFILE}" -p main_main -p initdb -p psql; \
+    cargo build --locked --profile "${CARGO_PROFILE}" -p main_main -p initdb -p psql -p pg_isready; \
     mkdir -p /out/bin; \
-    cp "target/${CARGO_PROFILE}/postgres" "target/${CARGO_PROFILE}/initdb" "target/${CARGO_PROFILE}/psql" /out/bin/; \
+    cp "target/${CARGO_PROFILE}/postgres" "target/${CARGO_PROFILE}/initdb" "target/${CARGO_PROFILE}/psql" \
+        "target/${CARGO_PROFILE}/pg_isready" /out/bin/; \
     cp -a "target/${CARGO_PROFILE}/share" /out/bin/share; \
     /out/bin/postgres --version; ldd /out/bin/postgres
 
@@ -64,12 +65,12 @@ RUN set -eux; \
     chmod 3777 /var/run/postgresql
 COPY --from=build /out/bin /usr/local/pgrust/bin
 COPY --chmod=0755 docker/pgrust/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN for b in postgres initdb psql; do ln -s /usr/local/pgrust/bin/$b /usr/local/bin/$b; done \
+RUN for b in postgres initdb psql pg_isready; do ln -s /usr/local/pgrust/bin/$b /usr/local/bin/$b; done \
  && /usr/local/bin/postgres --version
 
 # RUST_MIN_STACK: the deep-recursion headroom the README asks for on threads; the entrypoint raises
 # the main thread's stack up to the container's hard RLIMIT_STACK.
-# PGHOST: pgrust's psql defaults to /tmp, the official image's clients to /var/run/postgresql.
+# PGHOST: pgrust's psql and pg_isready default to /tmp, the official image's clients to /var/run/postgresql.
 ENV PGDATA=/var/lib/postgresql/data \
     PGHOST=/var/run/postgresql \
     RUST_MIN_STACK=33554432 \

@@ -14189,6 +14189,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg_isready"
+version = "0.0.0"
+
+[[package]]
 name = "pg_largeobject"
 version = "0.0.0"
 dependencies = [

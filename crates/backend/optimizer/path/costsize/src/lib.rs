@@ -4475,9 +4475,16 @@ pub fn final_cost_mergejoin(
         path.jpath.path.rows,
     ); // costsize.c:4067/4071
 
-    path.jpath.path.startup_cost = startup_cost;
+    path.jpath.path.startup_cost =
+        startup_cost + mergejoin_inner_first(run.root.tuple_fraction, inner_run_cost);
     path.jpath.path.total_cost = startup_cost + run_cost;
     Ok(())
+}
+
+/// gravity (`merge.join`): the inner side is a sealed run, read whole before the first joined row, so under a row goal
+/// its cost is a startup cost. Without one the startup cost chooses nothing, and stays PostgreSQL's.
+fn mergejoin_inner_first(tuple_fraction: f64, inner_run_cost: f64) -> f64 {
+    if tuple_fraction > 0.0 { inner_run_cost } else { 0.0 }
 }
 
 // set_joinrel_size_estimates + calc_joinrel_size_estimate (costsize.c),

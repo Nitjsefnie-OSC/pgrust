@@ -96,4 +96,6 @@ fn a_quiet_serial_inner_waits_for_the_outer() {
     };
     assert_eq!(lazy_for("facts-017.plan"), [3, -1, -1, -1]);
     assert!(lazy_for("bench-079.plan").iter().all(|&q| q == -1));
+    // a slot the inner's Sort fills is filled again before the merge: deferred, it would open over a live one
+    assert!(lazy_for("regress-full/inherit-035.plan").iter().all(|&q| q == -1));
 }

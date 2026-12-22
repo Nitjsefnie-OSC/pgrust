@@ -38,7 +38,10 @@ pub(crate) fn first_pull(px: &Px<'_, '_>, (k, j): (usize, usize), inner: usize, 
 /// consumed index and wait, as PG's ExecMergeJoin fetches no inner row under an empty outer. An optimisation alone, so
 /// `None` (the inner runs whole first) wherever deferring meets a form another part of the program refuses or runs
 /// slower: a Sort-ended inner or a parallel pipeline in the group (a deferred one runs serial), a rerun set, a statement
-/// that writes or locks, a hash drain in the group, a top drain (D2561), a pipeline between that may raise.
+/// that writes or locks, a hash drain in the group, a top drain (D2561), a pipeline between that may raise, a feeder of the
+/// inner that stays outside the group (its slot may be gone by then), a group member's slot filled again up to the merge's
+/// own end (the driver refuses a slot produced over a live one, L3). The outer and what is read beside it may act: a quiet
+/// inner moved past it shows nothing. Only the ops before the merge must be quiet, since the row they made re-enters.
 pub(crate) fn unread(px: &mut Px<'_, '_>, (k, j): (usize, usize), inner: usize, slot: u8, jt: JoinType) -> Option<(usize, &'static dyn LazyMech)> {
     use types_nodes::nodes_enums::CmdType;
     let gx = px.gx;
@@ -48,20 +51,22 @@ pub(crate) fn unread(px: &mut Px<'_, '_>, (k, j): (usize, usize), inner: usize, 
         && matches!(jt, JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI)
         && gx.run_arms(inner).is_empty()
         && !gx.cte_write(inner)
-        && !crate::effects::visible::merge::may_act_but(gx, k, j, Some(slot))
+        && crate::effects::visible::merge::quiet(gx, k, j)
         && (0..ps.len()).all(|x| crate::frame::program::top_drain(gx, x).is_none());
     if !select || !form {
         return None;
     }
     let consumed = px.consumed(k, slot)?;
-    let src = if let Source::Breaker { slot } = ps[k].source { Some(slot) } else { None };
-    let first: PgVec<'_, u8> = ps[k].desc.consumes.iter().take_while(|&&s| s != slot).copied().chain(src).collect_in(px.mcx());
+    let src = |x: usize| if let Source::Breaker { slot } = ps[x].source { Some(slot) } else { None };
+    let first: PgVec<'_, u8> = ps[k].desc.consumes.iter().copied().filter(|&s| s != slot).chain(src(k)).collect_in(px.mcx());
     let lz: &'static dyn LazyMech = crate::frame::iface::kind_impl::<LazyImpl>(&ps[k].node_id, KindId::JoinInner).0;
     let group = lz.group(px, inner, k, consumed, slot, &first)?;
     let rerun = |x: usize| gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(x as u16)));
     let drains = |x: usize| ps[x].ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Drain { .. } | JoinDesc::Probe { marks: true, .. })));
+    let fed = crate::ops::mergejoin::lazy_outer::lives(gx, inner, ps[inner].desc.consumes.iter().copied().chain(src(inner)));
+    let refilled = |x: usize| ps[x].desc.produces().is_some_and(|s| (x + 1..=k).any(|c| !group.contains(&c) && ps[c].desc.produces() == Some(s)));
     let raises = px.lazy_raises.borrow().iter().any(|&(b, q, _)| (b, q) == (inner, k));
-    if raises || rerun(k) || group.iter().any(|&x| rerun(x) || drains(x) || ps[x].desc.is_eligible()) {
+    if raises || rerun(k) || !fed.iter().all(|x| group.contains(x)) || group.iter().any(|&x| rerun(x) || drains(x) || refilled(x) || ps[x].desc.is_eligible()) {
         return None;
     }
     group.into_iter().for_each(|x| px.lazy.push((x, k))); // alloc: Program

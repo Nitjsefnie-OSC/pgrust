@@ -31,7 +31,7 @@
 //! own walk once its bound's prefix group closes (lowerv4 runs/topk_rows.rs `Stop`, V4R-179), so what feeds that walk one
 //! row at a time reads no further: a Merge Append's pull form under it (mergejoin r16 / r17: rnd-0028, rnd-4082) reads
 //! PostgreSQL's rows where its breaker form read every arm whole.
-use types_nodes::nodes_enums::LimitOption;
+use types_nodes::nodes_enums::{CmdType, LimitOption};
 use types_nodes::plannodes::{Agg, IncrementalSort, Limit};
 use types_nodes::primnodes::{AGGKIND_NORMAL, OUTER_VAR};
 use types_nodes::{Node, NodeTag};
@@ -42,6 +42,7 @@ use crate::ledger::Kind;
 use crate::ops::shared::agg_class::{Class, Collect};
 use crate::ops::shared::agg::KeyDecl;
 use crate::ops::shared::sort::SortForm;
+use crate::ops::shared::subplan::SubLink;
 use crate::catalog::typefacts::facts_of;
 use crate::walk::{Builder, Open};
 
@@ -556,7 +557,7 @@ pub fn sorts_stream<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
     if union || !(ordered_feed(a.plan.lefttree) || sorted && (hosted || !crate::ops::group::absorb::order_free(b, a))) || !ties_free(a, false) {
         return false;
     }
-    plain && (hit || hosted) && stream_read(b.stmt.planTree, a.plan.plan_node_id) && leaves_late(b, a)
+    plain && (hit || hosted) && (stream_read(b.stmt.planTree, a.plan.plan_node_id) || cte_read(b, a.plan.plan_node_id)) && leaves_late(b, a)
 }
 
 /// D3578: call `r`'s state is one the host keeps by reference (`Trans::Var`) under the most native fold its class has
@@ -600,9 +601,10 @@ pub(crate) fn sorts_builtin(b: &Builder<'_, '_>, r: &types_nodes::primnodes::Agg
 /// Whether sorted GroupAggregate `me` (in the plan from `n`) hands its groups to nodes that read a streamed group as they
 /// read the breaker form's groups: a row at a time or whole, through an Agg, Sort, Incremental Sort, Limit, Unique,
 /// SubqueryScan or a plain Result, a Nested Loop's outer side, or as a Merge Join's inner (directly or under its
-/// Material: `merge_inner`'s). A nest's inner or another Material re-reads its input per outer row, and a merge's outer
-/// meets the join's own fetch rules; those keep the breaker form. The main plan only: a SubPlan's or CTE's group keeps
-/// the breaker form. A call that raises by its partial sums is `leaves_late`'s (D2817).
+/// Material: `merge_inner`'s), or into an INSERT, which takes its source's rows one at a time. A nest's inner or
+/// another Material re-reads its input per outer row, and a merge's outer meets the join's own fetch rules; those keep
+/// the breaker form. The tree from `n` only: the main plan's, or a CTE's (`cte_read`); a SubPlan's group keeps the
+/// breaker form. A call that raises by its partial sums is `leaves_late`'s (D2817).
 fn stream_read(n: Option<Node<'_>>, me: i32) -> bool {
     crate::walk::stack_check(); // D3748
     let Some(node) = n else { return false };
@@ -619,8 +621,23 @@ fn stream_read(n: Option<Node<'_>>, me: i32) -> bool {
         return stream_read(s.subplan, me);
     }
     let result = node.as_result().is_some_and(|r| r.resconstantqual.is_none() && r.plan.qual.is_nil());
-    let passes = result || node.as_nest_loop().is_some() || node.as_agg().is_some() || node.as_sort().is_some() || node.as_incremental_sort().is_some() || node.as_limit().is_some() || node.as_unique().is_some();
+    let insert = node.as_modify_table().is_some_and(|m| m.operation == CmdType::CMD_INSERT);
+    let passes = result || insert || node.as_nest_loop().is_some() || node.as_agg().is_some() || node.as_sort().is_some() || node.as_incremental_sort().is_some() || node.as_limit().is_some() || node.as_unique().is_some();
     passes && stream_read(p.lefttree, me)
+}
+
+/// Whether sorted GroupAggregate `me` is in a CTE's plan and hands its groups to that plan's root as `stream_read` reads
+/// them. The CTE's store takes the root's rows once, in order, whoever scans the CTE and however often (a CteScan reads
+/// the store, never the plan), so the group streams there as under a Sort of the main plan.
+fn cte_read<'p>(b: &Builder<'p, '_>, me: i32) -> bool {
+    let mut hit = false;
+    crate::rerun::each_plan_node(b.stmt, &mut |n| {
+        let Some(p) = n.as_plan() else { return };
+        for s in p.initPlan.iter().filter_map(|x| x.as_sub_plan()).filter(|s| crate::ops::subplan::link_of(s.subLinkType) == SubLink::Cte) {
+            hit |= stream_read(crate::rerun::subplan_root(b.stmt, s.plan_id), me);
+        }
+    });
+    hit
 }
 
 /// Every aggregate call of `a` answers the same whatever order the Sort leaves its equal-key rows in: Gravity's sort does

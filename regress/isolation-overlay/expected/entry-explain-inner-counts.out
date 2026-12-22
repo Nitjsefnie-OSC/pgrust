@@ -1,0 +1,180 @@
+Parsed test spec with 1 sessions
+
+starting permutation: bitmap
+step bitmap: 
+ SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT a.id, r.id FROM ic_a a JOIN ic_r r ON r.f = a.m WHERE a.id <= 6;
+
+QUERY PLAN                                                                
+--------------------------------------------------------------------------
+Nested Loop (actual rows=1200.00 loops=1)                                 
+  ->  Bitmap Heap Scan on ic_a a (actual rows=6.00 loops=1)               
+        Recheck Cond: (id <= 6)                                           
+        Heap Blocks: exact=1                                              
+        ->  Bitmap Index Scan on ic_a_pkey (actual rows=6.00 loops=1)     
+              Index Cond: (id <= 6)                                       
+              Index Searches: 1                                           
+  ->  Memoize (actual rows=200.00 loops=6)                                
+        Cache Key: a.m                                                    
+        Cache Mode: logical                                               
+        ->  Bitmap Heap Scan on ic_r r (actual rows=200.00 loops=5)       
+              Recheck Cond: (f = a.m)                                     
+              Heap Blocks: exact=55                                       
+              ->  Bitmap Index Scan on ic_r_f (actual rows=200.00 loops=5)
+                    Index Cond: (f = a.m)                                 
+                    Index Searches: 5                                     
+(16 rows)
+
+
+starting permutation: lateral
+step lateral: 
+ SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT d.id, l.c FROM ic_d d LEFT JOIN LATERAL (SELECT count(*) c FROM ic_r r WHERE r.f = d.id AND r.id < 200) l ON true;
+
+QUERY PLAN                                                                   
+-----------------------------------------------------------------------------
+Nested Loop Left Join (actual rows=11.00 loops=1)                            
+  ->  Seq Scan on ic_d d (actual rows=11.00 loops=1)                         
+  ->  Aggregate (actual rows=1.00 loops=11)                                  
+        ->  Index Scan using ic_r_pkey on ic_r r (actual rows=18.09 loops=11)
+              Index Cond: (id < 200)                                         
+              Filter: (f = d.id)                                             
+              Rows Removed by Filter: 181                                    
+              Index Searches: 11                                             
+(8 rows)
+
+
+starting permutation: merge
+step merge: 
+ SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT * FROM ic_a a JOIN ic_d d ON d.id = a.m;
+
+QUERY PLAN                                                 
+-----------------------------------------------------------
+Merge Join (actual rows=100.00 loops=1)                    
+  Merge Cond: (a.m = d.id)                                 
+  ->  Sort (actual rows=100.00 loops=1)                    
+        Sort Key: a.m                                      
+        Sort Method: quicksort  Memory: 28kB               
+        ->  Seq Scan on ic_a a (actual rows=100.00 loops=1)
+  ->  Sort (actual rows=11.00 loops=1)                     
+        Sort Key: d.id                                     
+        Sort Method: quicksort  Memory: 25kB               
+        ->  Seq Scan on ic_d d (actual rows=11.00 loops=1) 
+(10 rows)
+
+
+starting permutation: lookup least result arr empty silent
+step lookup: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT a.id, (SELECT v FROM ic_d d WHERE d.id = a.m) FROM ic_a a;
+
+QUERY PLAN                                             
+-------------------------------------------------------
+Seq Scan on ic_a a (actual rows=100.00 loops=1)        
+  SubPlan 1                                            
+    ->  Seq Scan on ic_d d (actual rows=1.00 loops=100)
+          Filter: (id = a.m)                           
+          Rows Removed by Filter: 10                   
+(5 rows)
+
+step least: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT a.id, (SELECT min(r.id) FROM ic_r r WHERE r.f = a.m) FROM ic_a a WHERE a.id <= 7;
+
+QUERY PLAN                                                                           
+-------------------------------------------------------------------------------------
+Seq Scan on ic_a a (actual rows=7.00 loops=1)                                        
+  Filter: (id <= 7)                                                                  
+  Rows Removed by Filter: 93                                                         
+  SubPlan 2                                                                          
+    ->  Result (actual rows=1.00 loops=7)                                            
+          InitPlan 1                                                                 
+            ->  Limit (actual rows=1.00 loops=7)                                     
+                  ->  Index Scan using ic_r_pkey on ic_r r (actual rows=1.00 loops=7)
+                        Filter: (f = a.m)                                            
+                        Rows Removed by Filter: 2                                    
+                        Index Searches: 7                                            
+(11 rows)
+
+step result: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT a.id, (SELECT a.m + 1 WHERE a.id > 3) FROM ic_a a WHERE id < 9;
+
+QUERY PLAN                                   
+---------------------------------------------
+Seq Scan on ic_a a (actual rows=8.00 loops=1)
+  Filter: (id < 9)                           
+  Rows Removed by Filter: 92                 
+  SubPlan 1                                  
+    ->  Result (actual rows=0.62 loops=8)    
+          One-Time Filter: (a.id > 3)        
+(6 rows)
+
+step arr: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ UPDATE ic_d SET v = (SELECT array(SELECT DISTINCT x FROM unnest(ARRAY[ic_d.v, 'a', 'b']) x ORDER BY x))[1] WHERE id < 4;
+
+QUERY PLAN                                                                            
+--------------------------------------------------------------------------------------
+Update on ic_d (actual rows=0.00 loops=1)                                             
+  ->  Seq Scan on ic_d (actual rows=4.00 loops=1)                                     
+        Filter: (id < 4)                                                              
+        Rows Removed by Filter: 7                                                     
+        SubPlan 2                                                                     
+          ->  Result (actual rows=1.00 loops=4)                                       
+                InitPlan 1                                                            
+                  ->  Unique (actual rows=3.00 loops=4)                               
+                        ->  Sort (actual rows=3.00 loops=4)                           
+                              Sort Key: x.x                                           
+                              Sort Method: quicksort  Memory: 25kB                    
+                              ->  Function Scan on unnest x (actual rows=3.00 loops=4)
+(12 rows)
+
+step empty: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ WITH s AS MATERIALIZED (SELECT * FROM ic_a), b AS MATERIALIZED (SELECT m, count(*) c FROM s WHERE id < 0 GROUP BY m)
+ SELECT * FROM s JOIN b ON b.m = s.m;
+
+QUERY PLAN                                                      
+----------------------------------------------------------------
+Hash Join (actual rows=0.00 loops=1)                            
+  Hash Cond: (s.m = b.m)                                        
+  CTE s                                                         
+    ->  Seq Scan on ic_a (actual rows=100.00 loops=1)           
+  CTE b                                                         
+    ->  GroupAggregate (actual rows=0.00 loops=1)               
+          Group Key: s_1.m                                      
+          ->  Sort (actual rows=0.00 loops=1)                   
+                Sort Key: s_1.m                                 
+                Sort Method: quicksort  Memory: 25kB            
+                ->  CTE Scan on s s_1 (actual rows=0.00 loops=1)
+                      Filter: (id < 0)                          
+                      Rows Removed by Filter: 100               
+                      Storage: Memory  Maximum Storage: 20kB    
+  ->  CTE Scan on s (actual rows=0.00 loops=1)                  
+        Storage: Memory  Maximum Storage: 20kB                  
+  ->  Hash (actual rows=0.00 loops=1)                           
+        Buckets: 1024  Batches: 1  Memory Usage: 8kB            
+        ->  CTE Scan on b (actual rows=0.00 loops=1)            
+              Storage: Memory  Maximum Storage: 17kB            
+(20 rows)
+
+step silent: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ WITH u AS (UPDATE ic_a SET k = k + 1 WHERE id < 5) SELECT count(*) FROM ic_d;
+
+QUERY PLAN                                               
+---------------------------------------------------------
+Aggregate (actual rows=1.00 loops=1)                     
+  CTE u                                                  
+    ->  Update on ic_a (actual rows=0.00 loops=1)        
+          ->  Seq Scan on ic_a (actual rows=4.00 loops=1)
+                Filter: (id < 5)                         
+                Rows Removed by Filter: 96               
+  ->  Seq Scan on ic_d (actual rows=11.00 loops=1)       
+(7 rows)
+

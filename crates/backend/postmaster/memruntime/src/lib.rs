@@ -390,6 +390,36 @@ struct SampleFiles {
     host_open: bool,
     refaults: Option<u64>,
     host: mempolicy::hostpress::HostPress,
+    last: Option<CgroupRead>,
+}
+
+/// The last sample's reading of the limiting cgroup's memory.stat and memory.events, and what it was read at.
+#[derive(Clone, Copy)]
+struct CgroupRead {
+    own: u64,
+    current: u64,
+    /// samples served from it since
+    served: u32,
+    clean: u64,
+    view: u64,
+    file: u64,
+    inactive: u64,
+    mapped: u64,
+    refaults: Option<u64>,
+    max_events: u64,
+}
+
+/// memory.stat costs the kernel 30 times memory.current, so a quiet server reads it once a second, not every sample.
+const STAT_SAMPLES: u32 = 10;
+const STAT_MOVED: u64 = 1 << 20;
+
+impl CgroupRead {
+    /// Whether this reading still stands for a sample at `own` and `current` bytes: nothing moved by `STAT_MOVED`, and the
+    /// cgroup under half its limit, where the kernel reclaims no page cache for it (nearer the limit anon could take the
+    /// cache's place at an unmoved memory.current).
+    fn holds(&self, own: u64, current: u64, limit: u64) -> bool {
+        self.served + 1 < STAT_SAMPLES && current < limit / 2 && own.abs_diff(self.own) < STAT_MOVED && current.abs_diff(self.current) < STAT_MOVED
+    }
 }
 
 /// The sample's read buffer, apart from `SampleFiles` ({D}): its Options' None niches (-1 fds, the PathBuf's capacity) are
@@ -409,6 +439,7 @@ impl SampleFiles {
             host_open: false,
             refaults: None,
             host: mempolicy::hostpress::HostPress::new(),
+            last: None,
         }
     }
 
@@ -436,12 +467,13 @@ impl SampleFiles {
             self.stat = dir.and_then(|d| open(&d.join("memory.stat")));
             self.events = dir.and_then(|d| open(&d.join("memory.events")));
             self.cgroup = dir.map(std::path::Path::to_path_buf);
+            self.last = None;
         }
     }
 
     /// `governed_resident` from the open files: anon + shmem, and at least the cgroup's unreclaimable bytes.
     fn resident(&mut self, buf: &mut SampleBuf) -> Option<u64> {
-        let SampleFiles { status, current, stat, events, .. } = self;
+        let SampleFiles { status, current, stat, events, last, .. } = self;
         let text = pread(status.as_ref()?, buf)?;
         let own = (field(text, b"RssAnon:") + field(text, b"RssShmem:")) * 1024;
         let Some(current) = current.as_ref().and_then(|f| pread(f, buf)).map(|t| field(t, b"")) else {
@@ -452,14 +484,28 @@ impl SampleFiles {
             LAST_OWN.store(own, Ordering::Relaxed);
             return Some(own);
         };
-        let (clean, view, file, inactive, mapped, refaults) = stat.as_ref().and_then(|f| pread(f, buf)).map_or((0, own.max(current), 0, 0, 0, None), |t| {
-            let refaults = field(t, b"workingset_refault_file ").saturating_mul(page_bytes());
-            // ladder_reconcile: the split its rule 3 checks against (two more lines read, with the knob on only)
-            let (anon, shmem) = if mcx::reconcile::on() { (field(t, b"anon "), field(t, b"shmem ")) } else { (0, 0) };
-            CGROUP_SEEN.anon.store(anon, Ordering::Relaxed);
-            CGROUP_SEEN.shmem.store(shmem, Ordering::Relaxed);
-            (reclaimable_file(t), own_view_in(own, current, t), field(t, b"file "), field(t, b"inactive_file ").saturating_sub(dirty_file(t)), field(t, b"file_mapped "), Some(refaults))
-        });
+        let read = match *last {
+            Some(r) if r.holds(own, current, LIMIT_BYTES.load(Ordering::Relaxed)) => CgroupRead { served: r.served + 1, ..r },
+            _ => {
+                let mut r = CgroupRead { own, current, served: 0, clean: 0, view: own.max(current), file: 0, inactive: 0, mapped: 0, refaults: None, max_events: 0 };
+                if let Some(t) = stat.as_ref().and_then(|f| pread(f, buf)) {
+                    // ladder_reconcile: the split its rule 3 checks against (two more lines read, with the knob on only)
+                    let (anon, shmem) = if mcx::reconcile::on() { (field(t, b"anon "), field(t, b"shmem ")) } else { (0, 0) };
+                    CGROUP_SEEN.anon.store(anon, Ordering::Relaxed);
+                    CGROUP_SEEN.shmem.store(shmem, Ordering::Relaxed);
+                    r.clean = reclaimable_file(t);
+                    r.view = own_view_in(own, current, t);
+                    r.file = field(t, b"file ");
+                    r.inactive = field(t, b"inactive_file ").saturating_sub(dirty_file(t));
+                    r.mapped = field(t, b"file_mapped ");
+                    r.refaults = Some(field(t, b"workingset_refault_file ").saturating_mul(page_bytes()));
+                }
+                r.max_events = events.as_ref().and_then(|f| pread(f, buf)).map_or(0, |t| field(t, b"max "));
+                r
+            }
+        };
+        *last = Some(read);
+        let CgroupRead { clean, view, file, inactive, mapped, refaults, max_events, .. } = read;
         CGROUP_SEEN.clean.store(clean, Ordering::Relaxed);
         // D4872: the cgroup's refaults for the host-pressure tracker too (`host_pressed`)
         self.refaults = refaults;
@@ -468,7 +514,6 @@ impl SampleFiles {
             Some(b) => mcx::ladder::note_file_refaults(b, mcx::governor::decide_ms()),
             None => mcx::ladder::no_file_refaults(),
         }
-        let max_events = events.as_ref().and_then(|f| pread(f, buf)).map_or(0, |t| field(t, b"max "));
         CGROUP_SEEN.note(current, file, inactive, mapped, max_events, mcx::governor::decide_ms());
         LAST_OWN.store(view, Ordering::Relaxed);
         Some(own.max(current.saturating_sub(clean)))
@@ -3968,6 +4013,42 @@ mod tests {
         // no cgroup limit: anon + shmem from the status file alone
         files.open(None);
         assert!(files.resident(&mut buf).is_some_and(|r| r > 0 && r < want));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A steady cgroup under half its limit keeps its memory.stat reading for `STAT_SAMPLES` samples; memory that moved, or a
+    /// limit that is near, is read again at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quiet_cgroup_keeps_its_stat_reading_until_memory_moves_or_the_limit_is_near() {
+        let _one = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        const G: u64 = 1 << 30;
+        let limit0 = LIMIT_BYTES.swap(400 * G, Ordering::Relaxed);
+        let stat = |clean: u64| format!("file {clean}\nactive_file {clean}\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+        let root = fake_tree("quiet", &[("u/memory.current", &format!("{}\n", 100 * G)), ("u/memory.stat", &stat(G)), ("u/memory.events", "max 0\n")]);
+        let dir = root.join("u");
+        let mut files = Box::new(SampleFiles::new());
+        let mut buf: Box<SampleBuf> = Box::new([0; SAMPLE_BUF]);
+        files.open(Some(&dir));
+        assert_eq!(files.resident(&mut buf), Some(99 * G));
+        // rewritten in place: the sample holds the files open
+        std::fs::write(dir.join("memory.stat"), stat(3 * G)).unwrap();
+        // the process's own anon may move past STAT_MOVED under a parallel test run, so the held reading is set to it
+        let hold = |files: &mut SampleFiles, buf: &mut SampleBuf| {
+            let text = std::fs::read("/proc/self/status").unwrap();
+            files.last.as_mut().unwrap().own = (field(&text, b"RssAnon:") + field(&text, b"RssShmem:")) * 1024;
+            files.resident(buf)
+        };
+        assert_eq!(hold(&mut files, &mut buf), Some(99 * G), "steady: the last reading");
+        files.last.as_mut().unwrap().served = STAT_SAMPLES - 1;
+        assert_eq!(hold(&mut files, &mut buf), Some(97 * G), "a second old: read again");
+        std::fs::write(dir.join("memory.stat"), stat(5 * G)).unwrap();
+        std::fs::write(dir.join("memory.current"), format!("{}\n", 100 * G + STAT_MOVED)).unwrap();
+        assert_eq!(hold(&mut files, &mut buf), Some(95 * G + STAT_MOVED), "memory.current moved: read again");
+        std::fs::write(dir.join("memory.stat"), stat(7 * G)).unwrap();
+        LIMIT_BYTES.store(150 * G, Ordering::Relaxed);
+        assert_eq!(hold(&mut files, &mut buf), Some(93 * G + STAT_MOVED), "past half the limit: read every sample");
+        LIMIT_BYTES.store(limit0, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
     }
 

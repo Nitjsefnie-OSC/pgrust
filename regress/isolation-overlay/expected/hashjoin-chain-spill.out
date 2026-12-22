@@ -1,0 +1,170 @@
+Parsed test spec with 1 sessions
+
+starting permutation: serial top agg outer semi grp nest explain
+step serial: SET LOCAL max_parallel_workers_per_gather = 0;
+step top: 
+ SELECT r.n, r.ln, f.v, d.v, p.cost, r.pad FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did
+ ORDER BY r.n DESC, r.fid, r.ln LIMIT 5;
+
+     n| ln|v   |v  |   cost|pad      
+------+---+----+---+-------+---------
+999997|186|f239|d46| 123.25|pad47986 
+999994|179|f359|d39|122.375|pad71979 
+999991|172|f479|d32|  121.5|pad95972 
+999988|165|f599|d25|120.625|pad119965
+999985|158|f719|d18| 119.75|pad143958
+(5 rows)
+
+step agg: 
+ SELECT count(*), sum(r.n), sum(p.cost), sum(length(f.v || d.v || r.pad))
+ FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did;
+
+ count|        sum|         sum|    sum
+------+-----------+------------+-------
+171428|85710270100|12824928.875|2689676
+(1 row)
+
+step outer: 
+ SELECT count(*), sum(r.n), count(p.cost), count(f.v), count(d.v), sum(length(coalesce(f.v, '-') || coalesce(d.v, '-') || r.pad))
+ FROM cs_r r LEFT JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln LEFT JOIN cs_f f ON f.fid = r.fid LEFT JOIN cs_d d ON d.id = r.did;
+
+ count|         sum| count| count| count|    sum
+------+------------+------+------+------+-------
+300000|149986541729|257142|240000|250000|4421290
+(1 row)
+
+step semi: 
+ SELECT count(*), sum(r.n), count(d.v) FROM cs_r r LEFT JOIN cs_d d ON d.id = r.did
+ WHERE EXISTS (SELECT 1 FROM cs_p p WHERE p.fid = r.fid AND p.ln = r.ln) AND NOT EXISTS (SELECT 1 FROM cs_f f WHERE f.fid = r.fid);
+
+count|        sum|count
+-----+-----------+-----
+51428|25686424358|42857
+(1 row)
+
+step grp: 
+ SELECT f.v, count(*), sum(p.cost) FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did
+ GROUP BY f.v ORDER BY 3 DESC, 1 LIMIT 5;
+
+v    |count|     sum
+-----+-----+--------
+f1084|  147|16547.75
+f1189|  147|16547.75
+f1294|  147|16547.75
+f139 |  147|16547.75
+f1399|  147|16547.75
+(5 rows)
+
+step nest: 
+ SELECT count(*), sum(r.n), sum(length(f.v || g.v || r.pad))
+ FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln
+ JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.fid OFFSET 0) f ON true
+ LEFT JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.did OFFSET 0) g ON true;
+
+ count|         sum|    sum
+------+------------+-------
+205714|102871174994|2587616
+(1 row)
+
+step explain: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT r.n, f.v, g.v FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln
+ JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.fid OFFSET 0) f ON true
+ LEFT JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.did OFFSET 0) g ON true ORDER BY r.n DESC LIMIT 5;
+
+QUERY PLAN                                                                                         
+---------------------------------------------------------------------------------------------------
+Limit (actual rows=5.00 loops=1)                                                                   
+  ->  Sort (actual rows=5.00 loops=1)                                                              
+        Sort Key: r.n DESC                                                                         
+        Sort Method: top-N heapsort  Memory: 25kB                                                  
+        ->  Nested Loop Left Join (actual rows=205714.00 loops=1)                                  
+              ->  Nested Loop (actual rows=205714.00 loops=1)                                      
+                    ->  Hash Join (actual rows=257142.00 loops=1)                                  
+                          Hash Cond: ((r.fid = p.fid) AND (r.ln = p.ln))                           
+                          ->  Seq Scan on cs_r r (actual rows=300000.00 loops=1)                   
+                          ->  Hash (actual rows=257142.00 loops=1)                                 
+                                Buckets: 65536  Batches: 8  Memory Usage: 1768kB                   
+                                ->  Seq Scan on cs_p p (actual rows=257142.00 loops=1)             
+                    ->  Memoize (actual rows=0.80 loops=257142)                                    
+                          Cache Key: r.fid                                                         
+                          Cache Mode: binary                                                       
+                          Hits: 254142  Misses: 3000  Evictions: 0  Overflows: 0  Memory Usage: 0kB
+                          ->  Index Scan using cs_f_pkey on cs_f (actual rows=0.80 loops=3000)     
+                                Index Cond: (fid = r.fid)                                          
+                                Index Searches: 3000                                               
+              ->  Memoize (actual rows=0.80 loops=205714)                                          
+                    Cache Key: r.did                                                               
+                    Cache Mode: binary                                                             
+                    Hits: 205594  Misses: 120  Evictions: 0  Overflows: 0  Memory Usage: 0kB       
+                    ->  Index Scan using cs_f_pkey on cs_f cs_f_1 (actual rows=0.80 loops=120)     
+                          Index Cond: (fid = r.did)                                                
+                          Index Searches: 120                                                      
+(26 rows)
+
+
+starting permutation: top agg outer semi grp nest
+step top: 
+ SELECT r.n, r.ln, f.v, d.v, p.cost, r.pad FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did
+ ORDER BY r.n DESC, r.fid, r.ln LIMIT 5;
+
+     n| ln|v   |v  |   cost|pad      
+------+---+----+---+-------+---------
+999997|186|f239|d46| 123.25|pad47986 
+999994|179|f359|d39|122.375|pad71979 
+999991|172|f479|d32|  121.5|pad95972 
+999988|165|f599|d25|120.625|pad119965
+999985|158|f719|d18| 119.75|pad143958
+(5 rows)
+
+step agg: 
+ SELECT count(*), sum(r.n), sum(p.cost), sum(length(f.v || d.v || r.pad))
+ FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did;
+
+ count|        sum|         sum|    sum
+------+-----------+------------+-------
+171428|85710270100|12824928.875|2689676
+(1 row)
+
+step outer: 
+ SELECT count(*), sum(r.n), count(p.cost), count(f.v), count(d.v), sum(length(coalesce(f.v, '-') || coalesce(d.v, '-') || r.pad))
+ FROM cs_r r LEFT JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln LEFT JOIN cs_f f ON f.fid = r.fid LEFT JOIN cs_d d ON d.id = r.did;
+
+ count|         sum| count| count| count|    sum
+------+------------+------+------+------+-------
+300000|149986541729|257142|240000|250000|4421290
+(1 row)
+
+step semi: 
+ SELECT count(*), sum(r.n), count(d.v) FROM cs_r r LEFT JOIN cs_d d ON d.id = r.did
+ WHERE EXISTS (SELECT 1 FROM cs_p p WHERE p.fid = r.fid AND p.ln = r.ln) AND NOT EXISTS (SELECT 1 FROM cs_f f WHERE f.fid = r.fid);
+
+count|        sum|count
+-----+-----------+-----
+51428|25686424358|42857
+(1 row)
+
+step grp: 
+ SELECT f.v, count(*), sum(p.cost) FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln JOIN cs_f f ON f.fid = r.fid JOIN cs_d d ON d.id = r.did
+ GROUP BY f.v ORDER BY 3 DESC, 1 LIMIT 5;
+
+v    |count|     sum
+-----+-----+--------
+f1084|  147|16547.75
+f1189|  147|16547.75
+f1294|  147|16547.75
+f139 |  147|16547.75
+f1399|  147|16547.75
+(5 rows)
+
+step nest: 
+ SELECT count(*), sum(r.n), sum(length(f.v || g.v || r.pad))
+ FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln
+ JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.fid OFFSET 0) f ON true
+ LEFT JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.did OFFSET 0) g ON true;
+
+ count|         sum|    sum
+------+------------+-------
+205714|102871174994|2587616
+(1 row)
+

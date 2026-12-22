@@ -33,3 +33,9 @@ upstream.
   end (11 rows for 5), the outer side of a join over an empty build is
   not read (0 rows for 1), and a Memoize over a bitmap scan prints no
   `Hits` line.
+- `expected/hashjoin-chain-spill.out`. A new spec, so nothing is replaced,
+  but the two Memoize nodes of its EXPLAIN ANALYZE are this engine's own
+  counts, not C PostgreSQL 18's. The rows of a spilled build pass the later
+  joins in a second pass with a fresh cache, so each Memoize misses every
+  key once more (3000 for 1500 and 120 for 60) and the index scan under it
+  runs that often. A Memoize prints `Memory Usage: 0kB`.

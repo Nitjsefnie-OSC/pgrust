@@ -479,9 +479,11 @@ fn map_merge_join<'p>(b: &mut Builder<'p, '_>, mj: &'p MergeJoin<'p>) -> Result<
     let inner = plan.righttree.ok_or(Refusal::shape(k, id, "no inner subtree"))?;
     let outer = plan.lefttree.ok_or(Refusal::shape(k, id, "no outer subtree"))?;
     let (want_outer, want_inner) = (merge_side_order(b.facts, mj, OUTER_VAR, k, id)?, merge_side_order(b.facts, mj, INNER_VAR, k, id)?);
+    let p0 = b.graph.pipelines.len();
     let inner_open = b.plan(inner)?;
     crate::ops::shared::order::ordered_as_order(&crate::ops::shared::order::order_of(b, &inner_open), crate::ops::shared::order::projection(&inner_open), &want_inner, k, id, "a merge join's inner with no known order", "a merge join's inner not in the clauses' order")?;
     let slot = crate::ops::shared::breaker::spool_run(b, inner_open, k, id)?;
+    crate::ops::mergejoin::hold_inner(b, p0, slot, jt);
     crate::ops::mergejoin::ask_exact(b, inner); // jmerge-0012: an acting scan inner, pulled as PG fetches it
     b.closed_by(inner);
     let probe = b.plan(outer)?;

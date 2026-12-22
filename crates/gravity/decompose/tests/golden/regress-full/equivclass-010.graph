@@ -42,32 +42,32 @@ p4 node=7 serial site=-1 reason=NoDrivingSite end=breaker(slot=2 Materialize)
   spool
   outs 1=w8:val
   outs 1=w8:val 2=? 3=? 4=w8:val
-p5 node=2 serial site=0 reason=IndexSource end=breaker(slot=0 Sort)
+p5 node=2 serial site=0 reason=IndexSource end=breaker(slot=3 Sort)
   nodes n2@0 n1@1^
   source index rel=39127 rti=17 am=heap index=39140
     lanes Attr(1):byval8:w8:val
   project (1=op688(op688(v17.1, c23:2), c23:1))
-  feed slot=0 ordered
+  feed slot=3 ordered
   outs 1=w8:val
-p6 node=3 serial site=0 reason=IndexSource end=breaker(slot=0 Sort)
+p6 node=3 serial site=0 reason=IndexSource end=breaker(slot=3 Sort)
   nodes n3@0 n1@1^
   source index rel=39127 rti=18 am=heap index=39141
     lanes Attr(1):byval8:w8:val
   project (1=op688(op688(v18.1, c23:3), c23:1))
-  feed slot=0 ordered
+  feed slot=3 ordered
   outs 1=w8:val
-p7 node=4 serial site=0 reason=IndexSource end=breaker(slot=0 Sort)
+p7 node=4 serial site=0 reason=IndexSource end=breaker(slot=3 Sort)
   nodes n4@0 n1@1^
   source index rel=39127 rti=19 am=heap index=39142
     lanes Attr(1):byval8:w8:val
   project (1=op688(v19.1, c23:4))
-  feed slot=0 ordered
+  feed slot=3 ordered
   outs 1=w8:val
 p8 node=1 serial site=-1 reason=NoDrivingSite end=sink
-  desc consumes=slot0@p7 consumes=slot2@p4
+  desc consumes=slot3@p7 consumes=slot2@p4
   nodes n1@0 n0@2
-  source breaker slot=0
-  append merge slot=0 children=3 keys=1+:I64
+  source breaker slot=3
+  append merge slot=3 children=3 keys=1+:I64
   project (1=outer.1)
   merge slot=2 inner=n5 JOIN_INNER clauses=(op410(outer.1, inner.4)) reversals=[false] nulls_first=[false]
   project (1=inner.1, 2=inner.2, 3=inner.3, 4=inner.4, 5=outer.1)
@@ -78,7 +78,7 @@ breaker slot=1 kind=Sort budget=Share spill=Runs producer=p1 layout=[I64]->[Coun
 breaker slot=1 kind=Sort budget=Share spill=Runs producer=p2 layout=[I64]->[Count@8] 16B order=1+
 breaker slot=1 kind=Sort budget=Share spill=Runs producer=p3 layout=[I64]->[Count@8] 16B order=1+
 breaker slot=2 kind=Materialize budget=Share spill=Runs producer=p4 layout=[]->[Count@0] 8B order=4+
-breaker slot=0 kind=Sort budget=Share spill=Runs producer=p5 layout=[I64]->[Count@8] 16B order=1+
-breaker slot=0 kind=Sort budget=Share spill=Runs producer=p6 layout=[I64]->[Count@8] 16B order=1+
-breaker slot=0 kind=Sort budget=Share spill=Runs producer=p7 layout=[I64]->[Count@8] 16B order=1+
+breaker slot=3 kind=Sort budget=Share spill=Runs producer=p5 layout=[I64]->[Count@8] 16B order=1+
+breaker slot=3 kind=Sort budget=Share spill=Runs producer=p6 layout=[I64]->[Count@8] 16B order=1+
+breaker slot=3 kind=Sort budget=Share spill=Runs producer=p7 layout=[I64]->[Count@8] 16B order=1+
 mapped: MergeAppend IndexScan MergeJoin Material Sort

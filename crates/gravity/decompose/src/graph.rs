@@ -612,7 +612,7 @@ pub struct PipelineGraph<'p> {
     /// D3646: the re-run ranges `breakers::hold_range` held while they were mapped, `(first pipeline, end)` (a nest's inner
     /// that reads a NestLoopParam, a correlated nested SubPlan's plan; D4584: every nest's inner, a param-free one too):
     /// every slot a pipeline of one fills or reads stays leased for the statement (`breakers::leased`), as a
-    /// rerun set's do: the range runs inside its owner's pipeline.
+    /// rerun set's do: the range runs inside its owner's pipeline. A merge join's deferrable inner too (`ops::mergejoin::hold_inner`).
     pub held: ArenaVec<(u16, u16)>,
     /// D1018 item 9 (b): the rerun set members PG keeps at a rescan that changes no param (a nest inner's root Sort, top-k
     /// or hashed group and every pipeline filling it, `rerun::declare_breaker_rerun`): they run at their set's first run only

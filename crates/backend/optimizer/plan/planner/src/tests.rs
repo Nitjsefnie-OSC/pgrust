@@ -3051,25 +3051,33 @@ mod join {
     /// statement's, and the settings are back after; with none admitted the first plan stands.
     #[test]
     fn a_refused_plan_is_planned_again() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static ALL: AtomicBool = AtomicBool::new(false);
+        use std::cell::Cell;
+        // what the engine refuses on this thread (the seam is the process's, other tests' plannings pass): every merge
+        // join, then every plan
+        thread_local!(static REFUSES: Cell<(bool, bool)> = const { Cell::new((false, false)) });
         let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cx = cx();
         let mcx = cx.mcx();
         if !guc_tables::vars::work_mem.installed() {
             init_small::init_seams();
         }
+        if !xact_seams::is_in_parallel_mode::is_installed() {
+            xact_seams::is_in_parallel_mode::set(|| false);
+        }
         guc::initialize_guc_options().unwrap();
         gravity_entry_seams::note_replanned::set(|_| {});
-        // the engine here refuses every merge join, then every plan
-        gravity_entry_seams::plan_refused::set(|p, _| Ok(ALL.load(Ordering::Relaxed) || p.planTree.unwrap().as_merge_join().is_some()));
+        gravity_entry_seams::plan_refused::set(|p, _| {
+            let (merge, all) = REFUSES.get();
+            Ok(all || merge && p.planTree.unwrap().as_merge_join().is_some())
+        });
+        REFUSES.set((true, false));
         let plan = || {
             let q = leak_q(mcx, join_query_rels(mcx, JT3, JT4));
             planner_seams::planner::call(mcx, q, "SELECT * FROM jt3, jt4 WHERE jt3.a = jt4.a", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap()
         };
         assert!(plan().as_hash_join().is_some(), "the cheapest plan without a merge join");
         assert!(crate::gucs::enable_mergejoin(), "the settings held only while it planned");
-        ALL.store(true, Ordering::Relaxed);
+        REFUSES.set((true, true));
         assert!(plan().as_merge_join().is_some(), "none admitted: the first plan");
     }
 

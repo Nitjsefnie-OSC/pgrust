@@ -1065,8 +1065,8 @@ fn start_ours(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
         };
         // D3381: EXPLAIN ANALYZE of a write with triggers: PostgreSQL prints a line per trigger with its calls (and time),
         // which the statement level's counters keep (trigger crate `instr`, opened after the AFTER trigger query bracket
-        // below); a write whose lines name relations the served write does not track (several result relations, a
-        // partitioned one) is refused (0A000)
+        // below); a write whose lines name relations the served write does not track (a partitioned one's, one relation's
+        // per write) is refused (0A000)
         let trig_report = match qd.instrument_options != 0 {
             true => match crate::ops::modifytable::after_query::trigger_report(pstmt, qd.instrument_options)? {
                 crate::ops::modifytable::after_query::TriggerReport::Refuse(why) => return Err(removed(Road::ExplainAnalyze, why)),

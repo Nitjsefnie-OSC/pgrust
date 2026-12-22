@@ -1,7 +1,6 @@
 use gravity_program::Cmd;
 use types_core::Oid;
 use types_error::PgResult;
-use types_nodes::nodes_enums::CmdType;
 use types_nodes::plannodes::PlannedStmt;
 
 /// `standard_ExecutorStart` / `standard_ExecutorFinish`'s AFTER trigger query bracket for a served write (a SELECT
@@ -95,13 +94,21 @@ pub fn finish(cmd: Cmd, skip_queue: bool) -> PgResult<()> {
 pub enum TriggerReport {
     /// No result relation fires a trigger: PostgreSQL prints no trigger line.
     None,
-    /// One result relation, not partitioned: the statement level's counters (trigger crate `instr`) over it as the one
-    /// opened result relation; an AFTER event on another relation (an RI action's SPI write) adds it as a trig-target one,
-    /// as ExecGetTriggerResultRel does.
+    /// The result relations, none partitioned and each named once, in the order PostgreSQL opens them (`opened`): the
+    /// statement level's counters (trigger crate `instr`, one set per relation) over them as the opened ones; an AFTER event
+    /// on another relation (an RI action's SPI write) adds it as a trig-target one, as ExecGetTriggerResultRel does.
     Level(Vec<trigger::instr::StmtTrigRel>),
-    /// Several result relations, a partitioned one or a SELECT's data-modifying CTE, with triggers: PostgreSQL's lines name
-    /// the relations it opened or routed to, in its order, which the served write does not track (the reason).
+    /// A partitioned result relation, or one relation written by two ModifyTables, with triggers: PostgreSQL's lines name
+    /// the relations it routed to, or the relation once per ModifyTable, which the served write does not track (the reason).
     Refuse(&'static str),
+}
+
+/// The result relations (range table indexes) in `es_opened_result_relations`' order, each with its ModifyTable's root
+/// relation (0: none): InitPlan (execMain.c) initializes the subplans, a data-modifying CTE's among them, before the main
+/// plan, and ExecInitModifyTable opens its own list in order. `pstmt.resultRelations` names the main plan's first.
+fn opened<'a>(pstmt: &'a PlannedStmt<'_>) -> impl Iterator<Item = (i32, u32)> + 'a {
+    let plans = pstmt.subplans.iter().flatten().chain(pstmt.planTree);
+    plans.filter_map(|n| n.as_modify_table()).flat_map(|m| m.resultRelations.iter().map(move |rti| (rti, m.rootRelation as u32)))
 }
 
 /// The write's trigger report under `instrument_options` (the result relations as ExecInitModifyTable opens them).
@@ -109,37 +116,53 @@ pub fn trigger_report(pstmt: &PlannedStmt<'_>, instrument_options: i32) -> PgRes
     if pstmt.resultRelations.iter().next().is_none() || !relcache_seams::relation_get_trigger_desc::is_installed() {
         return Ok(TriggerReport::None);
     }
-    let mut first = None;
-    let mut count = 0usize;
-    let mut fires = false;
-    for rti in pstmt.resultRelations.iter() {
+    let mut rels: Vec<(Oid, _)> = Vec::new(); // alloc: Cold
+    let (mut fires, mut partitioned, mut rooted, mut twice) = (false, false, false, false);
+    for (rti, root) in opened(pstmt) {
         let Some(rte) = pstmt.rtable.iter().nth(rti as usize - 1).and_then(|n| n.as_range_tbl_entry()) else { continue };
         if rte.relid == 0 {
             continue;
         }
-        let desc = relcache_seams::relation_get_trigger_desc::call(rte.relid as Oid)?;
-        let partitioned = lsyscache::relation::get_rel_relkind(rte.relid as Oid)? as u8 == types_rel::RELKIND_PARTITIONED_TABLE;
+        let relid = rte.relid as Oid;
+        let desc = relcache_seams::relation_get_trigger_desc::call(relid)?;
         fires |= desc.is_some();
-        if count == 0 {
-            first = Some((rte.relid as Oid, desc, partitioned));
-        }
-        count += 1;
+        partitioned |= lsyscache::relation::get_rel_relkind(relid)? as u8 == types_rel::RELKIND_PARTITIONED_TABLE;
+        rooted |= root != 0;
+        twice |= rels.iter().any(|r| r.0 == relid);
+        rels.push((relid, desc)); // alloc: Cold
     }
     if !fires {
         return Ok(TriggerReport::None);
     }
-    if pstmt.commandType == CmdType::CMD_SELECT {
-        return Ok(TriggerReport::Refuse("entry: EXPLAIN ANALYZE of a SELECT whose data-modifying CTE fires triggers (its trigger lines)"));
+    if partitioned || (rooted && rels.len() > 1) {
+        return Ok(TriggerReport::Refuse("entry: EXPLAIN ANALYZE of a write with triggers into a partitioned table (its routed relations' trigger lines)"));
     }
-    let one = if count == 1 { first } else { None };
-    match one {
-        Some((relid, desc, false)) => {
-            let ctx = gravity_driver::mem::root::Root::new("GravityTriggerReport"); // alloc: Cold
-            let name = lsyscache::relation::get_rel_name(ctx.mcx(), relid)?.map(|n| n.to_string()).unwrap_or_default(); // alloc: Cold
-            let rel = trigger::instr::StmtTrigRel::new(trigger::instr::TRIG_REL_OPENED, relid, &name, desc.as_deref(), instrument_options)?;
-            Ok(TriggerReport::Level(vec![rel])) // alloc: Cold
-        }
-        Some(_) => Ok(TriggerReport::Refuse("entry: EXPLAIN ANALYZE of a write with triggers into a partitioned table (its routed relations' trigger lines)")),
-        None => Ok(TriggerReport::Refuse("entry: EXPLAIN ANALYZE of a write with triggers over several result relations (their trigger lines in PostgreSQL's order)")),
+    if twice {
+        return Ok(TriggerReport::Refuse("entry: EXPLAIN ANALYZE of a statement that writes one relation with triggers twice (its trigger lines per write)"));
+    }
+    let ctx = gravity_driver::mem::root::Root::new("GravityTriggerReport"); // alloc: Cold
+    let level = rels.iter().map(|(relid, desc)| {
+        let name = lsyscache::relation::get_rel_name(ctx.mcx(), *relid)?.map(|n| n.to_string()).unwrap_or_default(); // alloc: Cold
+        trigger::instr::StmtTrigRel::new(trigger::instr::TRIG_REL_OPENED, *relid, &name, desc.as_deref(), instrument_options)
+    });
+    Ok(TriggerReport::Level(level.collect::<PgResult<Vec<_>>>()?)) // alloc: Cold
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opened;
+    use types_nodes::list::{IntList, OptNodeList};
+    use types_nodes::plannodes::{ModifyTable, PlannedStmt};
+    use types_nodes::Node;
+
+    /// Two writing CTEs under a writing main plan: PostgreSQL's trigger lines follow the subplans, then the main plan.
+    #[test]
+    fn a_ctes_result_relations_open_before_the_main_plans() {
+        let ctx = mcx::MemoryContext::new("t");
+        let m = ctx.mcx();
+        let write = |rels: &[i32], root| Node::mk(m, ModifyTable { resultRelations: IntList::from_slice(m, rels).unwrap(), rootRelation: root, ..Default::default() }).unwrap();
+        let subplans = OptNodeList::from_slice(m, &[None, Some(write(&[3], 0)), Some(write(&[4, 5], 9))]).unwrap();
+        let stmt = PlannedStmt { planTree: Some(write(&[1], 0)), subplans, resultRelations: IntList::from_slice(m, &[1, 3, 4, 5]).unwrap(), ..Default::default() };
+        assert_eq!(opened(&stmt).collect::<Vec<_>>(), [(3, 0), (4, 9), (5, 9), (1, 0)]);
     }
 }

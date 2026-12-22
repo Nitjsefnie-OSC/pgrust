@@ -834,10 +834,8 @@ pub fn init_seams() {
     gravity_entry_seams::execute::set(runner::execute);
     gravity_entry_seams::fetch::set(runner::fetch);
     gravity_entry_seams::simple::set(runner::simple);
-    gravity_entry_seams::simple_refused_at_admission::set(runner::simple_refused_at_admission);
+    gravity_entry_seams::plan_refused::set(runner::plan_refused);
     gravity_entry_seams::note_replanned::set(runner::note_replanned);
-    gravity_entry_seams::replan_arm::set(runner::replan_arm);
-    gravity_entry_seams::replan_end::set(runner::replan_end);
     gravity_entry_seams::plan_skip::set(runner::plan_skip);
     gravity_entry_seams::feedback_flush::set(inputs::knobs::feedback_file::flush);
     // the process's fingerprint seed: drawn by the postmaster (`launch_backend::rtpool::gravity_prewarm_register`), else by

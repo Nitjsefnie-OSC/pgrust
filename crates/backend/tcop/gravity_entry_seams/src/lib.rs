@@ -31,24 +31,12 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
-    /// Re-plan and retry: whether the last `simple` call refused its statement at the admission, before anything ran or
-    /// reached the client (read once).
-    pub fn simple_refused_at_admission() -> bool
+    /// Re-plan and retry: whether Gravity refuses `pstmt` for its shape, asked at the end of its planning (nothing runs).
+    pub fn plan_refused<'p, 'a>(pstmt: &'p PlannedStmt<'a>, params: ParamListHandle) -> PgResult<bool>
 );
 
 seam_core::seam!(
-    /// Re-plan and retry: tcop may plan the next `simple` statement again if its admission refuses, so the refusal's
-    /// verdict line waits for `replan_end`.
-    pub fn replan_arm()
-);
-
-seam_core::seam!(
-    /// Re-plan and retry: the armed statement's road ends; `served` false logs the first plan's refusal line.
-    pub fn replan_end(served: bool)
-);
-
-seam_core::seam!(
-    /// Re-plan and retry: a statement was served by a plan made under `settings` after its first plan was refused.
+    /// Re-plan and retry: a statement's plan is one made under `settings`, its first plan refused.
     pub fn note_replanned<'s>(settings: &'s str)
 );
 

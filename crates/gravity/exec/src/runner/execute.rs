@@ -530,68 +530,7 @@ impl Drop for KeptGuard {
 }
 
 pub fn simple(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>) -> PgResult<Option<QueryCompletion>> {
-    ADMISSION_REFUSED.with(|c| c.set(false));
-    let armed = REPLAN_ARMED.with(|c| c.replace(false));
-    let r = simple_at(pstmt, dest, None, armed);
-    DEFER_REFUSAL_LINE.with(|c| c.set(false));
-    r
-}
-
-leader_tls::leader_tls! {
-    thread_local! {
-        /// Re-plan and retry (v0.4 FALLBACK-OPTIONS (d)): the last `simple` call refused its statement at the admission,
-        /// before anything ran or reached the client (no RowDescription, no row, no snapshot taken).
-        static ADMISSION_REFUSED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-        /// Re-plan and retry: tcop may plan the next `simple` statement again if its admission refuses (`replan_arm`).
-        static REPLAN_ARMED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-        /// Re-plan and retry: an armed statement's admission is running; its refusal line waits (`refusal_report`).
-        static DEFER_REFUSAL_LINE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-        /// Re-plan and retry: the first plan's refusal line, held until tcop knows whether another plan was served
-        /// (`replan_end`).
-        static PENDING_REFUSAL_LINE: core::cell::RefCell<Option<String>> = const { core::cell::RefCell::new(None) };
-    }
-}
-
-/// Re-plan and retry: tcop may plan the next `simple` statement again, so a refusal of its admission does not log the
-/// statement's `gravity: graph refused` verdict line yet (`refusal_report`, `replan_end`).
-pub fn replan_arm() {
-    REPLAN_ARMED.with(|c| c.set(true));
-}
-
-/// Re-plan and retry: the statement's road ends. `served` false: no plan was served, and the first plan's refusal line
-/// (held by `refusal_report`) is logged as the statement's verdict; true: another plan ran, and the line is dropped.
-pub fn replan_end(served: bool) {
-    let held = PENDING_REFUSAL_LINE.with(|p| p.borrow_mut().take());
-    if let Some(line) = held.filter(|_| !served) {
-        let _ = crate::with_existing_backend(|b| b.report_line(&line));
-    }
-}
-
-/// The admission's `gravity: graph refused (..)` report line, or, inside an armed statement's admission (re-plan and
-/// retry), held: the first plan's line waits for `replan_end`, a later plan's is logged as a `gravity: replan refused`
-/// line, which no reader takes for the statement's verdict.
-pub(crate) fn refusal_report(b: &crate::Backend, line: String) {
-    if !DEFER_REFUSAL_LINE.with(|c| c.get()) {
-        return b.report_line(&line);
-    }
-    let first = PENDING_REFUSAL_LINE.with(|p| {
-        let mut p = p.borrow_mut();
-        let first = p.is_none();
-        if first {
-            *p = Some(line.clone()); // alloc: Cold
-        }
-        first
-    });
-    if !first {
-        b.report_line(&line.replacen("gravity: graph refused", "gravity: replan refused", 1));
-    }
-}
-
-/// Re-plan and retry: whether the last `simple` call's error is an admission refusal (`ADMISSION_REFUSED`), read once.
-/// tcop's exec_simple_query plans the statement again under other planner settings and offers each plan in turn
-/// (simple_query.rs `replan_refused`); a refusal at run time, or any other error, is the statement's.
-pub fn simple_refused_at_admission() -> bool {
-    ADMISSION_REFUSED.with(|c| c.replace(false))
+    simple_at(pstmt, dest, None)
 }
 
 /// Re-plan and retry: the report line of a statement served by a plan made after its first plan was refused.
@@ -609,7 +548,7 @@ pub fn note_replanned(settings: &str) {
 /// pglfast C7: the most key words `simple_at` keeps on its frame (256 + 32 bytes); a statement with more takes the heap.
 const KEY_WORDS_ON_FRAME: usize = 32;
 
-fn simple_at(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, mut kept_snap: Option<Rc<SnapshotData<'static>>>, armed: bool) -> PgResult<Option<QueryCompletion>> {
+fn simple_at(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, mut kept_snap: Option<Rc<SnapshotData<'static>>>) -> PgResult<Option<QueryCompletion>> {
     stack_depth_core::check_stack_depth()?;
     // D3198: an executor-hook module acts on this backend's statements: the statement takes the portal's way, whose
     // executor seams fire the hooks for a statement the entry serves (admit::entry)
@@ -658,15 +597,8 @@ fn simple_at(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, mut kept_snap
         // C3 S4c: nothing files this admission (no plan key): it records no reads (`admit::unfiled`)
         // D4454: the admission is written once into this frame's slot and read there (never moved through the layers)
         let mut slot = None;
-        DEFER_REFUSAL_LINE.with(|c| c.set(armed && kept_snap.is_none()));
-        let admitted = crate::admit::unfiled(|| admit_any(b, mcx, pstmt_s, ParamListHandle::NULL, false, false, WORDS, &mut slot));
-        DEFER_REFUSAL_LINE.with(|c| c.set(false));
-        if admitted.as_ref().is_err_and(|e| refusal_of(e).is_some()) && kept_snap.is_none() {
-            ADMISSION_REFUSED.with(|c| c.set(true));
-        }
-        admitted?;
+        crate::admit::unfiled(|| admit_any(b, mcx, pstmt_s, ParamListHandle::NULL, false, false, WORDS, &mut slot))?;
         let Some(a) = slot.as_mut() else {
-            ADMISSION_REFUSED.with(|c| c.set(kept_snap.is_none()));
             return Err(refused(&last_refusal_line()));
         };
         crate::phases::mark("admit");
@@ -886,7 +818,7 @@ fn simple_at(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, mut kept_snap
         // v5 errorhold: the statement once more in plan order (every licence denied); its rows or its error are the statement's
         Some(snap) => {
             core::mem::drop(kept);
-            let r = plan_order(|| simple_at(pstmt, dest, Some(snap), false));
+            let r = plan_order(|| simple_at(pstmt, dest, Some(snap)));
             match first.filter(|e| surfaces_over_refusal(e)) {
                 Some(first) => plan_order_or_first(r, first),
                 None => r,

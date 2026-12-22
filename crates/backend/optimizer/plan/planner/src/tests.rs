@@ -3047,6 +3047,32 @@ mod join {
         assert!((hj.join.plan.total_cost - 18050.0).abs() < 1e-9, "{}", hj.join.plan.total_cost);
     }
 
+    /// replan.rs: a plan the engine refuses is planned again under other settings, the cheapest admitted one is the
+    /// statement's, and the settings are back after; with none admitted the first plan stands.
+    #[test]
+    fn a_refused_plan_is_planned_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ALL: AtomicBool = AtomicBool::new(false);
+        let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cx = cx();
+        let mcx = cx.mcx();
+        if !guc_tables::vars::work_mem.installed() {
+            init_small::init_seams();
+        }
+        guc::initialize_guc_options().unwrap();
+        gravity_entry_seams::note_replanned::set(|_| {});
+        // the engine here refuses every merge join, then every plan
+        gravity_entry_seams::plan_refused::set(|p, _| Ok(ALL.load(Ordering::Relaxed) || p.planTree.unwrap().as_merge_join().is_some()));
+        let plan = || {
+            let q = leak_q(mcx, join_query_rels(mcx, JT3, JT4));
+            planner_seams::planner::call(mcx, q, "SELECT * FROM jt3, jt4 WHERE jt3.a = jt4.a", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap()
+        };
+        assert!(plan().as_hash_join().is_some(), "the cheapest plan without a merge join");
+        assert!(crate::gucs::enable_mergejoin(), "the settings held only while it planned");
+        ALL.store(true, Ordering::Relaxed);
+        assert!(plan().as_merge_join().is_some(), "none admitted: the first plan");
+    }
+
     // Round-9 RB-12: an INNER hash join with a NON-hashable residual qual
     // (Join Filter). C's final_cost_hashjoin charges the per-tuple CPU term
     // over approx_tuple_count(hashclauses) — the tuples that pass the hash

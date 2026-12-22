@@ -57,6 +57,7 @@ pub mod prepjointree;
 mod pushdown;
 pub mod prepagg;
 pub mod relnode;
+mod replan;
 pub mod restriction_rows;
 pub mod run;
 pub mod setrefs;
@@ -162,7 +163,7 @@ pub mod gucs {
 pub fn init_seams() {
     fmgr_core::register_late_builtins(selfuncs_builtins::SELFUNCS_BUILTINS);
     planner_seams::planner::set(|mcx, parse, query_string, cursor_options, bound_params| {
-        planner(mcx, parse, query_string, cursor_options, bound_params)
+        replan::plan(mcx, parse, query_string, cursor_options, bound_params)
     });
     planner_seams::planning_tapped::set(|| tap_planner_enter::is_installed() || tap_planner_leave::is_installed());
     // find_simplified_clause's gate (rangetypes.c): volatile / subplan /

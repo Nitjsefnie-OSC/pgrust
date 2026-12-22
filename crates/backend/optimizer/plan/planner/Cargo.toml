@@ -77,6 +77,9 @@ pg_locale = { path = "../../../utils/adt/pg_locale" }
 regexp_seams = { path = "../../../utils/adt/regexp_seams" }
 guc_tables = { path = "../../../utils/misc/guc_tables" }
 guc_seams = { path = "../../../utils/misc/guc_seams" }
+guc = { path = "../../../utils/misc/guc" }
+types_guc = { path = "../../../../_support/types/types_guc" }
+gravity_entry_seams = { path = "../../../tcop/gravity_entry_seams" }
 pgvector_hnsw = { path = "../../../../contrib/pgvector_hnsw" }
 init_small = { path = "../../../utils/init/init_small" }
 tidbitmap = { path = "../../../nodes/tidbitmap" }

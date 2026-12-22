@@ -2623,7 +2623,7 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
                 }
                 b.report_line(&format!("gravity: graph admit {} key={:032x} decompose={}us key+lookup={}us lower={}us backend={}us total={}us words={} sites={} pipelines={} tier={} plan_peak={} plan_held={} ir_bytes={}{}", if t.front { "hit front" } else if t.shared { "hit shared" } else if t.hit { "hit" } else { "lowered" }, a.graph.as_ref().map_or(0, |g| g.key.0), t.decompose, t.key, t.lower, t.backend, t0.map_or(0, us), a.nkparams, a.program.sites.len(), a.program.pipelines.len(), t.tier, t.plan.0, t.plan.1, t.ir_bytes, stale.as_deref().map(|w| format!(" stale=[{w}]")).unwrap_or_default())) // alloc: Cold
             }
-            Err(r) => crate::runner::refusal_report(b, format!("gravity: graph refused ({r}) total={}us", t0.map_or(0, us))), // alloc: Cold
+            Err(r) => b.report_line(&format!("gravity: graph refused ({r}) total={}us", t0.map_or(0, us))), // alloc: Cold
         }
     }
     if let (Ok(_), Some(a)) = (&r, out.as_mut()) {

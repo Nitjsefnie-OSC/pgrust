@@ -493,7 +493,8 @@ mod d607 {
         let facts = F { byval };
         let gx = Gx { graph: &g, facts: &facts, catalog: &gravity_expr::PgCatalog, over: None, mcx: rig.mcx() };
         let mut plan = Sequential::new(a);
-        f(&Px::new(a, &gx, &mut plan), a)
+        let px = Px::new(a, &gx, &mut plan);
+        f(&px, a)
     }
 
     /// D607: a relation with no by-value column drives by its first live column (the dropped one skipped), where it

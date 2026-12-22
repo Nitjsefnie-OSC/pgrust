@@ -6,7 +6,7 @@ use ::types_tuple::tupmacs::{
     att_isnull, att_nominal_alignby, att_pointer_alignby, fetch_att,
 };
 use ::types_tuple::{
-    heap_getsysattr, CompactAttribute, HeapTupleData, MinimalTupleData,
+    heap_getsysattr, ColumnWalk, CompactAttribute, HeapTupleData, MinimalTupleData,
     SelfItemPointerAttributeNumber, SizeofMinimalTupleHeader, TableOidAttributeNumber,
     HEAP_HASNULL, MINIMAL_TUPLE_OFFSET,
 };
@@ -691,6 +691,39 @@ pub fn slot_getsysattr(slot: &SlotData<'_>, attnum: i32, isnull: &mut bool) -> P
     match tuple {
         Some(t) => Ok(heap_getsysattr(t, attnum, isnull)),
         None => Err(no_system_columns()),
+    }
+}
+
+/// The columns `cols` of a slot's heap tuple read by a [`ColumnWalk`]. It is made at the second row, so a single-row read
+/// pays nothing for it, from that row's descriptor: one `SlotColumns` reads one slot, whose descriptor never changes.
+#[derive(Default)]
+pub struct SlotColumns {
+    walk: Option<ColumnWalk>,
+    rows: u8,
+}
+
+impl SlotColumns {
+    /// Gives `put` cell `k` = column `cols[k]` (the same `cols` at every call), the cells in no fixed order. `false`:
+    /// nothing was read, and the caller reads the slot the usual way.
+    #[inline]
+    pub fn read(&mut self, slot: &SlotData<'_>, cols: &[AttrNumber], put: impl FnMut(usize, Datum, bool)) -> bool {
+        let h = match slot {
+            SlotData::Heap(h) => h,
+            SlotData::BufferHeap(b) => &b.base,
+            SlotData::Virtual(_) | SlotData::Minimal(_) => return false,
+        };
+        if self.rows < 2 {
+            self.rows += 1;
+            if self.rows < 2 {
+                return false;
+            }
+            self.walk = h.base.tts_tupleDescriptor.as_ref().and_then(|d| ColumnWalk::new(&d.compact_attrs, cols));
+        }
+        // a prefix the qual deformed is reused
+        match (&self.walk, &h.tuple) {
+            (Some(w), Some(t)) if h.base.tts_nvalid == 0 => w.read(t, usize::MAX, put),
+            _ => false,
+        }
     }
 }
 

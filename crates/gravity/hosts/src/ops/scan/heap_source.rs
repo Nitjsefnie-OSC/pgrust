@@ -485,6 +485,8 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     /// One deformed tuple's cells (`want` of them), reused per row.
     vals: Vec<datum::Datum>,
     nulls: Vec<bool>,
+    /// The recipe's columns reached without storing the ones between them (`heap_window::Shape::walk`).
+    walk: Option<types_tuple::ColumnWalk>,
     /// The EPQ position the driver substituted for this site: the next window is that row alone.
     substituted: Option<ScanPos>,
     /// The page protocol (`SiteDesc::raw_pages`): the window is the pinned page, its visible offsets and its flags; the lanes are
@@ -595,6 +597,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
     pub fn with_sample(recipe: RangeRecipe, sample: S) -> HeapRangeSource<S> {
         let natts = recipe.natts;
         let want = recipe.want;
+        let walk = types_tuple::ColumnWalk::new(&recipe.atts, &recipe.attnos[..natts]);
         HeapRangeSource {
             held: HeldCharge::new(),
             recipe,
@@ -619,6 +622,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             valid: vec![0; natts * PAGE_VALIDITY_WORDS], // alloc: Node
             vals: vec![datum::Datum::from_u64(0); want], // alloc: Node
             nulls: vec![false; want], // alloc: Node
+            walk, // alloc: Node
             substituted: None,
             raw: false,
             filled: 0,
@@ -1358,7 +1362,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             DEFORMED_PAGES.fetch_add(1, Ordering::Relaxed);
         }
         let r = &self.recipe;
-        let shape = Shape { heap: r.heap, atts: &r.atts[..], missing: &r.missing[..], attnos: &r.attnos[..r.natts] };
+        let shape = Shape { heap: r.heap, atts: &r.atts[..], missing: &r.missing[..], attnos: &r.attnos[..r.natts], walk: self.walk.as_ref() };
         let mut out = Lanes { lanes: &mut self.lanes, valid: &mut self.valid, vals: &mut self.vals, nulls: &mut self.nulls };
         // the page stays pinned while it is staged; `vis` holds its normal line pointers
         raw::deform_page(&page, blk, &shape, &mut out, &self.vis[..self.nvis], rows, upto)?;

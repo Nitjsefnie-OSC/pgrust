@@ -89,6 +89,8 @@ pub struct PageParts<'a> {
     /// keeps before its cells are read; the program applies the qual to every row it gets.
     pub filter: Option<&'a FilterFn>,
     pub pre: &'a mut crate::ops::scan::index_source::Prefilter,
+    /// The source's reading of `attnos` from `slot`.
+    pub columns: &'a mut exectuples::SlotColumns,
 }
 
 impl PageBatch {
@@ -188,7 +190,10 @@ impl PageBatch {
                         continue;
                     }
                 }
-                crate::ops::shared::heap_fetch::project(p.slot, attnos, &mut self.vals, &mut self.nulls)?;
+                let (vals, nulls) = (&mut self.vals, &mut self.nulls);
+                if !p.columns.read(p.slot, attnos, |k, v, null| (vals[k], nulls[k]) = (v.as_u64(), null as u8)) {
+                    crate::ops::shared::heap_fetch::project(p.slot, attnos, vals, nulls)?;
+                }
                 self.tids[rows] = p.slot.base().tts_tid;
                 self.offs[rows] = h.rs_vistuples[i as usize];
                 if let Some(sp) = self.span.as_mut() {

@@ -805,6 +805,8 @@ pub struct IndexSource {
     batch: Option<crate::ops::scan::index_window::IosBatch>,
     pre: Prefilter,
     proj: crate::ops::shared::heap_fetch::Proj,
+    /// The recipe's columns read from a heap row in `slot`, the ones between them stepped over.
+    columns: exectuples::SlotColumns,
 }
 
 /// The columns past which a projection's deform alone is dear (`copy_dear`).
@@ -871,7 +873,7 @@ impl IndexSource {
         let natts = recipe.natts;
         let am = recipe.am.as_ref().map(|a| crate::ops::scan::index_window::AmWalk::new(a, &scratch));
         let proj = crate::ops::shared::heap_fetch::Proj::of(&recipe.attnos);
-        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), proj } // alloc: Node
+        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), proj, columns: Default::default() } // alloc: Node
     }
 
     pub fn scratch_used(&self) -> usize {
@@ -1071,6 +1073,9 @@ impl IndexSource {
             return Ok(false);
         }
         let slot = self.slot.as_mut().expect("bound");
+        if self.columns.read(slot, &self.recipe.attnos, |k, v, null| cells.put(k, v.as_u64(), null)) {
+            return Ok(true);
+        }
         let last = self.proj.last();
         if last > 0 {
             exectuples::slot_getsomeattrs(slot, last as i32);
@@ -1416,7 +1421,10 @@ impl IndexSource {
         if !self.walk()? {
             return Ok(false);
         }
-        crate::ops::shared::heap_fetch::project_by(self.slot.as_mut().expect("bound"), &self.recipe.attnos, self.proj, values, isnull).map_err(crate::stash)?;
+        let slot = self.slot.as_mut().expect("bound");
+        if !self.columns.read(slot, &self.recipe.attnos, |k, v, null| (values[k], isnull[k]) = (v.as_u64(), null as u8)) {
+            crate::ops::shared::heap_fetch::project_by(slot, &self.recipe.attnos, self.proj, values, isnull).map_err(crate::stash)?;
+        }
         Ok(true)
     }
 }

@@ -63,6 +63,8 @@ mod t_facts_stream_insert_cte;
 mod t_facts_typefacts;
 #[path = "facts_uniq_passenger.rs"]
 mod t_facts_uniq_passenger;
+#[path = "facts_wide_group.rs"]
+mod t_facts_wide_group;
 #[path = "hashjoin_keys.rs"]
 mod t_hashjoin_keys;
 #[path = "hashjoin_semi_unread.rs"]

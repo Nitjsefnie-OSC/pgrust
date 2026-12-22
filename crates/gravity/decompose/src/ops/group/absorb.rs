@@ -68,7 +68,7 @@ pub fn key_sort<'p>(b: &Builder<'p, '_>, plan: &'p Plan<'p>, cols: &[i16], colls
 
 /// D2061: the same full Sort by any key type, or an Incremental Sort (it orders by every key as a Sort does), which
 /// stays a pipe, so a group's printed key is its first row's, as in PostgreSQL: a sorted group by more than eight keys
-/// reads its directions past the eight keys an `Order` holds.
+/// reads its directions past the eight keys an `Order` holds. The Sort's keys may go on past the group's.
 pub fn wide_sort<'p>(b: &Builder<'p, '_>, plan: &'p Plan<'p>, cols: &[i16], colls: &[u32]) -> Option<KeySort> {
     sort_dirs(b, plan, cols, colls, false)
 }
@@ -82,7 +82,9 @@ fn dirs_of<'p>(b: &Builder<'p, '_>, plan: &'p Plan<'p>, cols: &[i16], colls: &[u
     let s = plain_sort(b, plan, !absorbs).filter(|s| !absorbs || !rescan_kept(b, s))?;
     let sp = &s.plan;
     let n = cols.len();
-    if n == 0 || s.numCols.max(0) as usize != n || s.sortColIdx.len() < n || s.sortOperators.len() < n || s.nullsFirst.len() < n {
+    // keys past the group's (a presorted DISTINCT or ordered aggregate's argument) leave a pipe's directions as they are
+    let extra = !absorbs && s.numCols.max(0) as usize > n;
+    if n == 0 || (s.numCols.max(0) as usize != n && !extra) || s.sortColIdx.len() < n || s.sortOperators.len() < n || s.nullsFirst.len() < n {
         return None;
     }
     let mut dirs = ArenaVec::with_capacity_in(n, b.arena);

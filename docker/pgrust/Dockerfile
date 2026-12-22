@@ -58,7 +58,8 @@ RUN set -eux; \
     groupadd -r -g 999 postgres; \
     useradd -r -u 999 -g postgres -d /var/lib/postgresql -s /bin/bash postgres; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libre2-11 libstdc++6 tzdata gosu; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libre2-11 libstdc++6 tzdata gosu locales; \
+    localedef -i en_US -c -f UTF-8 -A /usr/share/locale/locale.alias en_US.UTF-8; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /var/lib/postgresql/data /var/run/postgresql /docker-entrypoint-initdb.d; \
     chown -R postgres:postgres /var/lib/postgresql /var/run/postgresql; \
@@ -71,10 +72,11 @@ RUN for b in postgres initdb psql pg_isready; do ln -s /usr/local/pgrust/bin/$b 
 # RUST_MIN_STACK: the deep-recursion headroom the README asks for on threads; the entrypoint raises
 # the main thread's stack up to the container's hard RLIMIT_STACK.
 # PGHOST: pgrust's psql and pg_isready default to /tmp, the official image's clients to /var/run/postgresql.
+# LANG: the official image's; initdb makes the cluster's databases in it, so text sorts the same in the two images.
 ENV PGDATA=/var/lib/postgresql/data \
     PGHOST=/var/run/postgresql \
     RUST_MIN_STACK=33554432 \
-    LANG=C.UTF-8
+    LANG=en_US.utf8
 
 VOLUME /var/lib/postgresql/data
 STOPSIGNAL SIGINT

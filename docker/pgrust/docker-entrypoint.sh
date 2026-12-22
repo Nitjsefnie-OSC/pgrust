@@ -62,7 +62,7 @@ if [ ! -s "$PGDATA/PG_VERSION" ]; then
 		pwargs=(--pwfile="$pwfile")
 	fi
 	# shellcheck disable=SC2086
-	"$PGBIN/initdb" -D "$PGDATA" -U "$POSTGRES_USER" --encoding UTF8 --no-locale \
+	"$PGBIN/initdb" -D "$PGDATA" -U "$POSTGRES_USER" --encoding UTF8 \
 		--auth-local=trust --auth-host="$POSTGRES_HOST_AUTH_METHOD" \
 		"${pwargs[@]}" $POSTGRES_INITDB_ARGS
 	[ -n "${pwfile:-}" ] && rm -f "$pwfile"

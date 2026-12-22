@@ -74,6 +74,10 @@ jobs:
           done
           docker exec -e PGPASSWORD=smoke smoke psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc \
             'create table t (a int primary key, b text); insert into t select g, g::text from generate_series(1, 1000) g; update t set b = b || a where a % 2 = 0; select count(*), sum(length(b)) from t; select version()'
+          # the official postgres image's locale: a dump restored here keeps its text order
+          docker exec -e PGPASSWORD=smoke smoke psql -h 127.0.0.1 -U postgres -d postgres -Atc \
+            "select datcollate, (select string_agg(x, ',' order by x) from unnest(array['Bash', 'analyst']) x) from pg_database where datname = 'postgres'" \
+            | tee /dev/stderr | grep -qx 'en_US.utf8|analyst,Bash'
           docker logs smoke 2>&1 | tail -20
           docker rm -fv smoke
 

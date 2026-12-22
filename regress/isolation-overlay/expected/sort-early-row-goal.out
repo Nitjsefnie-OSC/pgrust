@@ -1,0 +1,81 @@
+Parsed test spec with 1 sessions
+
+starting permutation: plan top inner whole
+step plan: 
+ EXPLAIN (COSTS OFF) SELECT r.id, r.n, p.cost, m.name FROM se_r r JOIN se_p p ON p.fid = r.fid AND p.ln = r.ln
+ LEFT JOIN se_m m ON m.m = r.m ORDER BY r.n DESC LIMIT 10;
+
+QUERY PLAN                                                           
+---------------------------------------------------------------------
+Limit                                                                
+  ->  Nested Loop Left Join                                          
+        ->  Nested Loop                                              
+              ->  Sort                                               
+                    Sort Key: r.n DESC                               
+                    ->  Seq Scan on se_r r                           
+              ->  Memoize                                            
+                    Cache Key: r.fid, r.ln                           
+                    Cache Mode: logical                              
+                    ->  Index Scan using se_p_pkey on se_p p         
+                          Index Cond: ((fid = r.fid) AND (ln = r.ln))
+        ->  Memoize                                                  
+              Cache Key: r.m                                         
+              Cache Mode: logical                                    
+              ->  Index Scan using se_m_pkey on se_m m               
+                    Index Cond: (m = r.m)                            
+(16 rows)
+
+step top: 
+ SELECT r.id, r.n, p.cost, m.name FROM se_r r JOIN se_p p ON p.fid = r.fid AND p.ln = r.ln
+ LEFT JOIN se_m m ON m.m = r.m ORDER BY r.n DESC LIMIT 10;
+
+   id|     n|    cost|name
+-----+------+--------+----
+ 5367|100001| 670.875|m2  
+10734| 99999| 1341.75|    
+16101| 99997|2012.625|m1  
+  985| 99984| 123.125|m0  
+ 6352| 99982|     794|m2  
+11719| 99980|1464.875|    
+17086| 99978| 2135.75|m1  
+ 1970| 99965|  246.25|m0  
+ 7337| 99963| 917.125|m2  
+12704| 99961|    1588|    
+(10 rows)
+
+step inner: 
+ SELECT r.id, r.n, p.cost, m.name FROM se_r r JOIN se_p p ON p.fid = r.fid AND p.ln = r.ln
+ JOIN se_m m ON m.m = r.m WHERE r.n > 50 ORDER BY r.n, r.id LIMIT 7 OFFSET 3;
+
+   id|  n|    cost|name
+-----+---+--------+----
+12161| 70|1520.125|m1  
+ 1427| 74| 178.375|m2  
+16543| 87|2067.875|m3  
+11176| 89|    1397|m1  
+  442| 93|   55.25|m2  
+15558|106| 1944.75|m3  
+10191|108|1273.875|m1  
+(7 rows)
+
+step whole: 
+ EXPLAIN (COSTS OFF) SELECT r.id, r.n, p.cost, m.name FROM se_r r JOIN se_p p ON p.fid = r.fid AND p.ln = r.ln
+ LEFT JOIN se_m m ON m.m = r.m ORDER BY r.n DESC;
+
+QUERY PLAN                                                           
+---------------------------------------------------------------------
+Sort                                                                 
+  Sort Key: r.n DESC                                                 
+  ->  Hash Left Join                                                 
+        Hash Cond: (r.m = m.m)                                       
+        ->  Nested Loop                                              
+              ->  Seq Scan on se_r r                                 
+              ->  Memoize                                            
+                    Cache Key: r.fid, r.ln                           
+                    Cache Mode: logical                              
+                    ->  Index Scan using se_p_pkey on se_p p         
+                          Index Cond: ((fid = r.fid) AND (ln = r.ln))
+        ->  Hash                                                     
+              ->  Seq Scan on se_m m                                 
+(13 rows)
+

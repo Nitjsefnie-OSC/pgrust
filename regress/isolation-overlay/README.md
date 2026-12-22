@@ -44,3 +44,8 @@ upstream.
   reads its inner side whole before the first joined row, so under a LIMIT
   the planner charges that read up front and takes a nested loop where
   PostgreSQL takes the merge join. The rows are PostgreSQL's.
+- `expected/sort-early-row-goal.out`. A new spec, so nothing is replaced,
+  but the plan of its first step is not C PostgreSQL 18's. PostgreSQL sorts
+  a relation in the query's order below a join only under a Gather Merge.
+  This planner builds no Gather and offers that sort under a LIMIT, so the
+  join stops after ten rows. The rows are PostgreSQL's.

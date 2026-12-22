@@ -568,6 +568,10 @@ pub(crate) fn age_free_runs(budget: usize) -> (usize, usize) {
     if crate::thp_partial() == crate::THP_KEEP {
         return (0, 0);
     }
+    // no resident free run: nothing to see or release, and a taken run is unmarked by its take (an idle server's every mark)
+    if stats::FREE_RUNS.load(Relaxed) <= 0 {
+        return (0, 0);
+    }
     let n_super = crate::reserve::zones().nsuper;
     let (mut got, mut remapped) = (0usize, 0usize);
     let mut batch = [(NONE, 0u32); 32];

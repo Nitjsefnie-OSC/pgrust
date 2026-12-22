@@ -228,8 +228,8 @@ fn size_class(rows: u64, a: &[u64; 4]) -> u64 {
 }
 
 /// Whether op `i` of `q`, after a spilling probe, is a join the pair pipeline makes again over the kept rows: a nest over a
-/// scan (its Memoize too), or an INNER, LEFT, SEMI or ANTI probe whose build ran before `q`. A build or a spool that waits
-/// for the first row (D824, D2157) is not: `q` may keep every row, and that row then never comes.
+/// scan of a table or an index (its Memoize too), or an INNER, LEFT, SEMI or ANTI probe whose build ran before `q`. A build
+/// or a spool that waits for the first row (D824, D2157) is not: `q` may keep every row, and that row then never comes.
 fn replays(gx: &crate::graph::Gx<'_, '_>, q: usize, i: usize) -> bool {
     use crate::ops::hashjoin::build_class::{endless, fed, nonbuiltin_build, side, Side};
     use gravity_decompose::join::JoinDesc;
@@ -237,7 +237,7 @@ fn replays(gx: &crate::graph::Gx<'_, '_>, q: usize, i: usize) -> bool {
     use types_nodes::jointype::JoinType;
     match &gx.pipelines()[q].ops[i] {
         Op::Join(JoinDesc::Nest { inner, .. }) => {
-            matches!(inner.source, gravity_decompose::Source::Range { .. }) && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Join(JoinDesc::Memo { .. })))
+            matches!(inner.source, gravity_decompose::Source::Range { .. } | gravity_decompose::Source::Index { .. }) && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Join(JoinDesc::Memo { .. })))
         }
         Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, outer_first, catalog, .. }) => {
             let Some(b) = gx.life_of(q, *slot).map(|l| l.0 as usize).filter(|&b| b < gx.pipelines().len()) else { return false };

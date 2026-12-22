@@ -140,4 +140,5 @@ wchar = { path = "../../../../common/wchar" }
 relcache = { path = "../../../utils/cache/relcache" }
 relcache_build_seams = { path = "../../../utils/cache/relcache_build_seams" }
 relation_seams = { path = "../../../access/common/relation_seams" }
+scalar_seams = { path = "../../../utils/adt/scalar_seams" }
 types_nbtree = { path = "../../../../_support/types/types_nbtree" }

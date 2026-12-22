@@ -3064,7 +3064,18 @@ mod join {
         if !xact_seams::is_in_parallel_mode::is_installed() {
             xact_seams::is_in_parallel_mode::set(|| false);
         }
+        if !scalar_seams::parse_bool::is_installed() {
+            scalar_seams::parse_bool::set(|v| match v {
+                "on" | "true" | "yes" => Some(true),
+                "off" | "false" | "no" => Some(false),
+                _ => None,
+            });
+        }
+        if !guc_tables::vars::enable_mergejoin.installed() {
+            crate::gucs::install(); // a setting without its owner's accessors is set without effect
+        }
         guc::initialize_guc_options().unwrap();
+        miscinit::SetUserIdAndSecContext(10, 0); // the bootstrap superuser, this thread's: the settings are changed as it
         gravity_entry_seams::note_replanned::set(|_| {});
         gravity_entry_seams::plan_refused::set(|p, _| {
             let (merge, all) = REFUSES.get();
@@ -3075,7 +3086,8 @@ mod join {
             let q = leak_q(mcx, join_query_rels(mcx, JT3, JT4));
             planner_seams::planner::call(mcx, q, "SELECT * FROM jt3, jt4 WHERE jt3.a = jt4.a", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap()
         };
-        assert!(plan().as_hash_join().is_some(), "the cheapest plan without a merge join");
+        let p = plan();
+        assert!(p.as_hash_join().is_some(), "the cheapest plan without a merge join, not {:?} at {}", p.node_tag(), p.as_plan().unwrap().total_cost);
         assert!(crate::gucs::enable_mergejoin(), "the settings held only while it planned");
         REFUSES.set((true, true));
         assert!(plan().as_merge_join().is_some(), "none admitted: the first plan");

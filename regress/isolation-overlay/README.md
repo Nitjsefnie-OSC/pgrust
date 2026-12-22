@@ -27,3 +27,9 @@ upstream.
   PostgreSQL rechecks the row and writes it, the statement fails with
   SQLSTATE 40001 and writes nothing. The other permutations are
   byte-identical to PostgreSQL 18.7.
+- `expected/entry-explain-inner-counts.out`. A new spec, so nothing is
+  replaced, but three lines of its EXPLAIN ANALYZE are this engine's own
+  counts, not C PostgreSQL 18's. A merge join's inner Sort is read to its
+  end (11 rows for 5), the outer side of a join over an empty build is
+  not read (0 rows for 1), and a Memoize over a bitmap scan prints no
+  `Hits` line.

@@ -603,12 +603,7 @@ impl StepMech for WinStep<'_> {
             b.cond_br(is_pass, (l_next, &[]), (l_check, &[]));
             b.switch_to(l_check);
             let l_fail = b.create_block(&[]);
-            for &q in self.runcond.iter() {
-                let ok = self.ex.pred(b, env, self.node, &wrow, q);
-                let l_yes = b.create_block(&[]);
-                b.cond_br(ok, (l_yes, &[]), (l_fail, &[]));
-                b.switch_to(l_yes);
-            }
+            self.all(b, env, &wrow, &self.runcond, l_fail);
             b.br(l_kept, &[]);
             b.switch_to(l_fail);
             let f = host(b, "m10_win_runfail", &[Type::Ptr, Type::I64], gravity_abi::host_words!(abi::m10_win_runfail(ctx, h)));
@@ -628,12 +623,7 @@ impl StepMech for WinStep<'_> {
             // D1234: PG's top qual over the projected row: a row it filters was projected
             b.switch_to(l_kept);
             let l_out = b.create_block(&[]);
-            for &q in self.qual.iter() {
-                let ok = self.ex.pred(b, env, self.node, &wrow, q);
-                let l_yes = b.create_block(&[]);
-                b.cond_br(ok, (l_yes, &[]), (l_out, &[]));
-                b.switch_to(l_yes);
-            }
+            self.all(b, env, &wrow, &self.qual, l_out);
             b.br(l_next, &[]);
             b.switch_to(l_out);
             self.project(b, env, &wrow);
@@ -703,10 +693,26 @@ impl WinStep<'_> {
     }
 
     /// D1234: the projection's computed entries over `wrow`, values dropped (a raise leaves through the row's raise block).
+    /// On a drop edge, so aside (`Env::aside`): the kept row's projection may not read a datum decoded here.
     fn project(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, wrow: &RowVals) {
-        for &e in self.proj.iter() {
-            let _ = self.ex.emit(b, env, self.node, wrow, e);
-        }
+        env.aside(|env| {
+            for &e in self.proj.iter() {
+                let _ = self.ex.emit(b, env, self.node, wrow, e);
+            }
+        });
+    }
+
+    /// `quals` over `wrow`, to `fail` at the first that fails; the builder left where all pass. Aside, as `project`: the
+    /// kept row is reached past them too (`ROW_PASS`), and the drop edges leave between them.
+    fn all(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, wrow: &RowVals, quals: &[ExId], fail: Block) {
+        env.aside(|env| {
+            for &q in quals {
+                let ok = self.ex.pred(b, env, self.node, wrow, q);
+                let l_yes = b.create_block(&[]);
+                b.cond_br(ok, (l_yes, &[]), (fail, &[]));
+                b.switch_to(l_yes);
+            }
+        });
     }
 
     /// To `to` when `st` is `code`; the builder left on the other edge.

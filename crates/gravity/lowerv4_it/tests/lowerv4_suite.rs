@@ -181,3 +181,5 @@ mod t_subplan_m8_initplan;
 mod t_subplan_m8_subhash_lazy_consumes;
 #[path = "../../lowerv4/tests/topn_dc04_group_top_region.rs"]
 mod t_topn_dc04_group_top_region;
+#[path = "../../lowerv4/tests/window_dropped_row.rs"]
+mod t_window_dropped_row;

@@ -412,6 +412,51 @@ fn sum_accum_positive_negative_split() {
     assert!(numeric_avg(Some(&mut empty)).unwrap().is_none());
 }
 
+// A sum that fits 128 bits is one integer in the state; 1e60 added first (and
+// taken off last) makes the same inputs take the limbs from the start.
+#[test]
+fn sum_accum_integer_equals_limbs() {
+    let sum = |vals: &[String], limbs: bool| {
+        let ctx = ::mcx::MemoryContext::new("agg-test");
+        let mut state = NumericAggState::new(false);
+        let ends = |s: &mut NumericAggState, v: &str| if limbs { do_numeric_accum(s, ctx.mcx(), n(v).num()).unwrap() };
+        ends(&mut state, "1e60");
+        for v in vals {
+            do_numeric_accum(&mut state, ctx.mcx(), n(v).num()).unwrap();
+        }
+        ends(&mut state, "-1e60");
+        (out(&numeric_sum(Some(&mut state)).unwrap().unwrap()), ctx.used())
+    };
+    let mut x = 88172645463325252u64;
+    let mut next = |below: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % below
+    };
+    let mut wide = 0;
+    for round in 0..3000 {
+        // up to 30 integer and 30 fraction digits: sums that stay an integer and sums that leave it midway
+        let (ip, fp) = (1 + next(1 + round / 100), next(1 + round / 100));
+        let vals: Vec<String> = (0..1 + next(12))
+            .map(|_| {
+                let sign = if next(2) == 0 { "-" } else { "" };
+                let (ip, fp) = (1 + next(ip), next(fp + 1));
+                let int: String = (0..ip).map(|_| char::from(b'0' + next(10) as u8)).collect();
+                let frac: String = (0..fp).map(|_| char::from(b'0' + next(10) as u8)).collect();
+                if fp == 0 { format!("{sign}{int}") } else { format!("{sign}{int}.{frac}") }
+            })
+            .collect();
+        let (got, used) = sum(&vals, false);
+        assert_eq!(got, sum(&vals, true).0, "{vals:?}");
+        if round < 900 {
+            assert_eq!(used, 0, "{vals:?}");
+        }
+        wide += (used != 0) as u32;
+    }
+    assert!(wide > 100, "{wide} sums took limbs");
+}
+
 // accum_sum_rescale (numeric.c:12553, :12557) pfrees the replaced digit
 // buffers: ever-wider inputs must not retain every superseded pair.
 #[test]

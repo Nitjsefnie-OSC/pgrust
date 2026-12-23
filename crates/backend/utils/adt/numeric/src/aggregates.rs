@@ -5,7 +5,7 @@ use types_error::PgResult;
 use crate::arith::{add_var, cmp_var, div_var, mul_var, select_div_scale, sub_var};
 use crate::math::sqrt_var;
 use crate::ops::numeric_avg_div;
-use crate::var::{int64_to_var, make_result, NumericImage, NumericVar, VarView};
+use crate::var::{int128_to_var, int64_to_var, make_result, NumericImage, NumericVar, VarView};
 use crate::{Num, NumericDigit, NBASE, NUMERIC_NEG, NUMERIC_POS};
 
 /// C's NumericSumAccum: 32-bit digit limbs with lazy carry, positive and
@@ -13,14 +13,70 @@ use crate::{Num, NumericDigit, NBASE, NUMERIC_NEG, NUMERIC_POS};
 /// context the state itself occupies (C pallocs them in agg_context and
 /// pfrees on rescale), so the state stays drop-free — every method taking
 /// `Mcx` must get that same context.
+///
+/// Until a sum needs more than 128 bits it is one integer in the state itself,
+/// with no limbs: a grouped sum of small groups keeps nothing beside its state.
 pub struct NumericSumAccum {
     ndigits: i32,
+    /// The first limb's weight; while `!wide` the base-NBASE fraction digits `sum.int` holds.
     weight: i32,
     dscale: i32,
-    num_uncarried: i32,
+    num_uncarried: i16,
     have_carry_space: bool,
+    /// The sum is in limbs, not in `sum.int`.
+    wide: bool,
+    sum: Sum,
+}
+
+#[repr(C)]
+union Sum {
+    /// The sum times NBASE^weight, an i128 in two halves (low, high): the state keeps 8-byte alignment.
+    int: [u64; 2],
     /// The positive inputs' `ndigits` limbs, then the negative ones', in one block.
     digits: *mut i32,
+}
+
+const _: () = assert!(core::mem::size_of::<NumericSumAccum>() == 32);
+
+fn halves(v: i128) -> [u64; 2] {
+    [v as u64, (v >> 64) as u64]
+}
+
+fn whole([lo, hi]: [u64; 2]) -> i128 {
+    (((hi as u128) << 64) | lo as u128) as i128
+}
+
+/// NBASE to the powers an i128 can take (10^36 < 2^127).
+const NBASE_POW: [i128; 10] = {
+    let mut t = [1i128; 10];
+    let mut i = 1;
+    while i < t.len() {
+        t[i] = t[i - 1] * NBASE as i128;
+        i += 1;
+    }
+    t
+};
+
+/// `v` times NBASE^`by`, if an i128 holds it.
+fn shifted(v: i128, by: i32) -> Option<i128> {
+    if by == 0 || v == 0 {
+        return Some(v);
+    }
+    v.checked_mul(*NBASE_POW.get(by as usize)?)
+}
+
+/// `val`'s digits as one integer, if an i128 is sure to hold them.
+fn digits_int(val: VarView<'_>) -> Option<i128> {
+    if val.digits.len() > 9 {
+        return None;
+    }
+    // four digits at a time fit 64 bits
+    let mut v = 0i128;
+    for c in val.digits.chunks(4) {
+        let c4 = c.iter().fold(0u64, |a, &d| a * NBASE as u64 + d as u64);
+        v = v * NBASE_POW[c.len()] + c4 as i128;
+    }
+    Some(if val.sign == NUMERIC_NEG { -v } else { v })
 }
 
 const _: () = assert!(!core::mem::needs_drop::<NumericSumAccum>());
@@ -51,8 +107,45 @@ impl NumericSumAccum {
             dscale: 0,
             num_uncarried: 0,
             have_carry_space: false,
-            digits: core::ptr::null_mut(),
+            wide: false,
+            sum: Sum { int: [0; 2] },
         }
+    }
+
+    /// `val` added to the integer; false, the sum as before, when it does not fit.
+    #[inline]
+    fn add_int(&mut self, val: VarView<'_>) -> bool {
+        // SAFETY: `!wide`, the caller's check, is what makes `int` the live field.
+        let sum = whole(unsafe { self.sum.int });
+        let rscale = val.ndigits - val.weight - 1;
+        let to = self.weight.max(rscale);
+        let new = (|| {
+            let v = shifted(digits_int(val)?, to - rscale)?;
+            shifted(sum, to - self.weight)?.checked_add(v)
+        })();
+        let Some(new) = new else { return false };
+        self.sum.int = halves(new);
+        self.weight = to;
+        self.dscale = self.dscale.max(val.dscale);
+        true
+    }
+
+    /// The integer as a numeric.
+    fn int_var(&self, result: &mut NumericVar) {
+        // SAFETY: as `add_int`.
+        int128_to_var(whole(unsafe { self.sum.int }), result);
+        result.weight -= self.weight;
+        result.dscale = self.dscale;
+        result.strip();
+    }
+
+    /// The integer moved to limbs.
+    #[cold]
+    fn widen(&mut self, mcx: Mcx<'_>) -> PgResult<()> {
+        let mut v = NumericVar::new();
+        self.int_var(&mut v);
+        *self = NumericSumAccum { wide: true, sum: Sum { digits: core::ptr::null_mut() }, ..NumericSumAccum::new() };
+        self.add(mcx, v.view())
     }
 
     #[inline]
@@ -60,9 +153,9 @@ impl NumericSumAccum {
         if self.ndigits == 0 {
             return &mut [];
         }
-        // SAFETY: non-zero ndigits implies a live same-arena block of twice that
+        // SAFETY: non-zero ndigits implies `wide` and a live same-arena block of twice that
         // length (alloc_zeroed_digits in rescale); sole access path.
-        unsafe { core::slice::from_raw_parts_mut(self.digits, self.ndigits as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.sum.digits, self.ndigits as usize) }
     }
 
     #[inline]
@@ -71,10 +164,14 @@ impl NumericSumAccum {
             return &mut [];
         }
         // SAFETY: as `pos`.
-        unsafe { core::slice::from_raw_parts_mut(self.digits.add(self.ndigits as usize), self.ndigits as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.sum.digits.add(self.ndigits as usize), self.ndigits as usize) }
     }
 
     pub fn reset(&mut self) {
+        if !self.wide {
+            *self = NumericSumAccum::new();
+            return;
+        }
         self.dscale = 0;
         self.pos().fill(0);
         self.neg().fill(0);
@@ -83,7 +180,13 @@ impl NumericSumAccum {
 
     /// C `accum_sum_add`; `mcx` is the owning agg context (rescale target).
     pub fn add(&mut self, mcx: Mcx<'_>, val: VarView<'_>) -> PgResult<()> {
-        if self.num_uncarried == NBASE - 1 {
+        if !self.wide {
+            if self.add_int(val) {
+                return Ok(());
+            }
+            self.widen(mcx)?;
+        }
+        if self.num_uncarried == NBASE as i16 - 1 {
             self.carry();
         }
 
@@ -167,18 +270,18 @@ impl NumericSumAccum {
                 // old_ndigits slots; the old block was allocated from this
                 // same context by alloc_zeroed_digits and is not read again.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(self.digits, new.add(weightdiff), old_n);
+                    core::ptr::copy_nonoverlapping(self.sum.digits, new.add(weightdiff), old_n);
                     core::ptr::copy_nonoverlapping(
-                        self.digits.add(old_n),
+                        self.sum.digits.add(old_n),
                         new.add(accum_ndigits as usize + weightdiff),
                         old_n,
                     );
                     let old = core::alloc::Layout::array::<i32>(2 * old_n)
                         .expect("digit buffer layout");
-                    mcx.deallocate(core::ptr::NonNull::new_unchecked(self.digits.cast()), old);
+                    mcx.deallocate(core::ptr::NonNull::new_unchecked(self.sum.digits.cast()), old);
                 }
             }
-            self.digits = new;
+            self.sum.digits = new;
 
             self.weight = accum_weight;
             self.ndigits = accum_ndigits;
@@ -195,6 +298,10 @@ impl NumericSumAccum {
 
     /// C `accum_sum_final`.
     pub fn finalize(&mut self, result: &mut NumericVar) {
+        if !self.wide {
+            self.int_var(result);
+            return;
+        }
         if self.ndigits == 0 {
             result.set_zero();
             result.dscale = 0;
@@ -236,19 +343,20 @@ impl NumericSumAccum {
 
     /// C `accum_sum_copy`.
     pub fn copy_from(&mut self, mcx: Mcx<'_>, src: &mut NumericSumAccum) -> PgResult<()> {
+        *self = NumericSumAccum { sum: Sum { int: [0; 2] }, ..*src };
+        if !src.wide {
+            // SAFETY: `!wide`: `int` is the live field.
+            self.sum.int = unsafe { src.sum.int };
+            return Ok(());
+        }
         let n = src.ndigits as usize;
-        self.digits = core::ptr::null_mut();
+        self.sum.digits = core::ptr::null_mut();
         if n > 0 {
-            self.digits = alloc_zeroed_digits(mcx, 2 * n)?;
+            self.sum.digits = alloc_zeroed_digits(mcx, 2 * n)?;
             // SAFETY: a fresh 2n-slot block; src's block lives per the arena
             // contract.
-            unsafe { core::ptr::copy_nonoverlapping(src.digits, self.digits, 2 * n) };
+            unsafe { core::ptr::copy_nonoverlapping(src.sum.digits, self.sum.digits, 2 * n) };
         }
-        self.num_uncarried = src.num_uncarried;
-        self.ndigits = src.ndigits;
-        self.weight = src.weight;
-        self.dscale = src.dscale;
-        self.have_carry_space = src.have_carry_space;
         Ok(())
     }
 

@@ -9,6 +9,7 @@ name = "shmem"
 path = "src/lib.rs"
 
 [dependencies]
+libc = "0.2"
 s_lock_seams = { path = "../../lmgr/s_lock_seams" }
 dynahash = { path = "../../../utils/hash/dynahash" }
 types_hash = { path = "../../../../_support/types/hash" }

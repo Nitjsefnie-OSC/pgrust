@@ -117,19 +117,58 @@ fn ShmemAllocRaw(size: usize, allocated_size: &mut usize) -> (*mut u8, usize) {
     else {
         return (std::ptr::null_mut(), 0);
     };
-    // SAFETY: layout has non-zero size. Zeroed to match a fresh C segment;
-    // leaked for the cluster lifetime, as C shmem is never freed.
-    let new_space = unsafe { std::alloc::alloc_zeroed(layout) };
+    // Zeroed to match a fresh C segment; leaked for the cluster lifetime, as
+    // C shmem is never freed.
+    let new_space = zeroed(layout);
     if new_space.is_null() {
         return (std::ptr::null_mut(), 0);
     }
     let Some(off) = carve(&SHMEM_FREEOFFSET, SHMEM_TOTALSIZE.load(Ordering::Relaxed), padded)
     else {
-        // SAFETY: new_space came from alloc_zeroed(layout) just above.
-        unsafe { std::alloc::dealloc(new_space, layout) };
+        // SAFETY: new_space came from zeroed(layout) just above.
+        unsafe { give_back(new_space, layout) };
         return (std::ptr::null_mut(), 0);
     };
     (new_space, off)
+}
+
+// From this size on a request gets pages of its own, backed as they are touched
+// like the segment's: many structures are sized for the most backends and hold
+// a few, and the allocator would write the zeros of all of it.
+#[cfg(all(unix, not(miri)))]
+const OWN_PAGES_MIN: usize = 32 << 10;
+
+fn zeroed(layout: Layout) -> *mut u8 {
+    #[cfg(all(unix, not(miri)))]
+    if layout.size() >= OWN_PAGES_MIN {
+        // SAFETY: a new private anonymous mapping, page-aligned and zeroed.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                layout.size(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        return if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p.cast() };
+    }
+    // SAFETY: the caller's layout has non-zero size.
+    unsafe { std::alloc::alloc_zeroed(layout) }
+}
+
+/// # Safety
+/// `p` came from `zeroed(layout)` and nothing uses it.
+unsafe fn give_back(p: *mut u8, layout: Layout) {
+    #[cfg(all(unix, not(miri)))]
+    if layout.size() >= OWN_PAGES_MIN {
+        // SAFETY: the whole mapping `zeroed` made.
+        unsafe { libc::munmap(p.cast(), layout.size()) };
+        return;
+    }
+    // SAFETY: the caller's.
+    unsafe { std::alloc::dealloc(p, layout) }
 }
 
 // shmem.c:210-216 under ShmemLock: newFree = freeoffset + size is carved

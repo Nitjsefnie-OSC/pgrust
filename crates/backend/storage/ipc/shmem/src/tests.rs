@@ -369,3 +369,27 @@ fn carve_refuses_past_totalsize_and_leaves_freeoffset() {
     assert_eq!(carve(&counter, 0, 4096), Some(1024));
     assert_eq!(counter.load(Ordering::Relaxed), 5120);
 }
+
+// A big structure is zeroed and cache-line aligned like a small one, and its
+// pages are backed only as they are touched.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_big_structure_backs_only_the_pages_it_touches() {
+    let size = 8 << 20;
+    let mut allocated = 0;
+    let (p, _) = ShmemAllocRaw(size, &mut allocated);
+    assert!(!p.is_null() && p as usize % PG_CACHE_LINE_SIZE == 0 && allocated == size);
+    // SAFETY: inside the structure just made.
+    unsafe {
+        assert_eq!(p.add(size / 2).read(), 0);
+        p.add(size - 1).write(1);
+    }
+    let backed = || {
+        let mut v = vec![0u8; size / 4096 + 1];
+        // SAFETY: the structure's own pages, a status byte for each.
+        assert_eq!(unsafe { libc::mincore(p.cast(), size, v.as_mut_ptr()) }, 0);
+        v.iter().filter(|&&b| b & 1 != 0).count()
+    };
+    // huge pages, where the host gives them unasked, back 512 at once
+    assert!(backed() <= 1024, "{} pages", backed());
+}

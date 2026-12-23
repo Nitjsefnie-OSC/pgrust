@@ -19577,6 +19577,7 @@ dependencies = [
  "dynahash",
  "elog",
  "funcapi",
+ "libc",
  "mcx",
  "s_lock",
  "s_lock_seams",

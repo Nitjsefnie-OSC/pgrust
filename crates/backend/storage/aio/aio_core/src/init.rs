@@ -128,11 +128,8 @@ pub fn AioShmemInit() -> PgResult<()> {
             io_handle_off += imc as u32;
         }
 
-        // SAFETY: zero-fill of POD regions the kernel handed us.
-        unsafe {
-            std::ptr::write_bytes(iovecs, 0, procs * per_backend_iovecs);
-            std::ptr::write_bytes(handle_data, 0, procs * per_backend_iovecs);
-        }
+        // The iovecs and handle data are zero as ShmemInitStruct made them
+        // (C's memsets): writing the zeros again would back all their pages.
 
         // SAFETY: fresh in-bounds allocation; published (Release) below
         // before any other thread can reach it.

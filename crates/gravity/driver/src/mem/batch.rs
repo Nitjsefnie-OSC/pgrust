@@ -43,6 +43,10 @@ pub struct Batched {
 unsafe impl Send for Batched {}
 unsafe impl Sync for Batched {}
 
+/// The most one owner region of a spilled group takes before it is folded in batches, and the most one batch takes: the
+/// records are in the slot's files by partition already, so a smaller batch writes nothing more.
+const BATCH_BYTES: u64 = 64 << 20;
+
 /// Whether producer `p`'s slot `slot` is read by one refilling emit alone: the one pipeline that reads its life is a
 /// plain serial group emit (`Pipeline::refills`) that consumes the slot first (its refills name consumed region 0).
 pub(crate) fn read_by_refill(program: &Program, p: usize, slot: u8) -> bool {
@@ -57,14 +61,14 @@ pub(crate) fn read_by_refill(program: &Program, p: usize, slot: u8) -> bool {
 /// no entry runs), one refilling emit reads it (`read_by_refill`), its merge has a one-round runs form
 /// (`Merge::batch_fold`, no kept run), and the one owner's region the old road asks over every held and spilled record
 /// (`section.rs own_all`: `one_owner_bytes`, at most the wall) passes both the producer's `spare` region (cut from it,
-/// no pin) and `room`, what W and G hold now: the old road's pin past W and G (`AggOwnerAll`).
+/// no pin) and `room`, what W and G hold now (the old road's pin past W and G, `AggOwnerAll`), or `BATCH_BYTES`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_for(program: &Program, p: usize, slot: u8, stream: &Stream, merge: &dyn Merge, partials: &[Partial<'_>], held: usize, rec: usize, room: u64, spare: usize, kept: &mut dyn FnMut() -> Option<u64>) -> Option<Box<dyn BatchFold>> {
     if !stream.spilled() || stream.handed() || !read_by_refill(program, p, slot) {
         return None;
     }
     let ask = crate::section::one_owner_bytes(held, rec).min(crate::section::owner_wall_at());
-    if ask as u64 <= room || ask <= spare {
+    if ask as u64 <= room.min(BATCH_BYTES) || ask <= spare {
         return None;
     }
     if merge.kept_run_memo(kept).is_some() {
@@ -140,7 +144,7 @@ pub(crate) fn held_of(partials: &[Partial<'_>], stream: &Stream) -> (usize, usiz
 }
 
 /// What one batch of producer `p`'s slot folds within: its breaker's ceiling (`grant::ceiling_of`: hash_mem, PostgreSQL's
-/// budget for the node whose spilled batches it refills), else W.
+/// budget for the node whose spilled batches it refills), else W; at most `BATCH_BYTES`.
 pub(crate) fn budget(ctx: *mut Ctx, program: &Program, p: usize) -> u64 {
     // SAFETY: the callers pass the node's ctx, bound for the statement, on the leader thread.
     let n = unsafe { crate::hostimpl::inner_of(ctx) };
@@ -148,6 +152,7 @@ pub(crate) fn budget(ctx: *mut Ctx, program: &Program, p: usize) -> u64 {
         0 => n.w,
         c => c,
     }
+    .min(BATCH_BYTES)
 }
 
 /// What a pin on the leader may take inside the statement's grant now (`arena::pin_room`: W and G's room), else (a pool

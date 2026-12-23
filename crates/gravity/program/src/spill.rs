@@ -88,7 +88,7 @@ pub enum NoSpill {
     ChainTail,
     /// A rerun set holds the build, the probe pipeline or the slot.
     ResidentInRerun,
-    /// The program writes or locks rows.
+    /// The program locks rows or writes them, other than by an INSERT in a pipeline apart from the build's and the probe's.
     ProgramWrites,
     /// The pair pipeline would make a rerun set again under its own identity.
     RemadeSet,
@@ -220,7 +220,7 @@ impl NoSpill {
             ConsumesMore => "A hash join whose outer side reads a finished intermediate result (the output of an aggregate, DISTINCT, sort, Materialize or CTE) or a UNION ALL with a constant, VALUES, set-returning or aggregated branch keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             ChainTail => "A hash join whose rows go on in the same pipeline into another join keeps its whole hash table in memory when another hash join of that pipeline is estimated larger, or when a later step is not a filter, a projection, a hash join or a nested loop over a scan, where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             ResidentInRerun => "A hash join inside something that runs many times (a correlated subquery, the inner side of a LATERAL join or nested loop, or a recursive CTE term) keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
-            ProgramWrites => "A hash join in a statement that writes or locks rows (INSERT, UPDATE, DELETE, MERGE, or SELECT FOR UPDATE or FOR SHARE) keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
+            ProgramWrites => "A hash join in a statement that updates, deletes, merges or locks rows (UPDATE, DELETE, MERGE, or SELECT FOR UPDATE or FOR SHARE), or whose rows an INSERT writes with no grouping or sort between, keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             RemadeSet => "A hash join with a correlated subquery over an aggregate, a sort or another hash join in its join condition keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             DrainShape => "A RIGHT, FULL, RIGHT SEMI or RIGHT ANTI hash join whose unmatched rows Gravity cannot read in a later step (for example one on the inner side of a nested loop) keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",
             DrainShared => "A RIGHT or FULL hash join in a chain of right hash joins or in a partitionwise join keeps its whole hash table in memory where PostgreSQL would spill it to disk, so the statement fails with an out-of-memory error when the server has no more memory to give it.",

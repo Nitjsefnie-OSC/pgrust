@@ -5,6 +5,101 @@
 use super::*;
 use gravity_abi::Ctx;
 
+/// The most words of a homes' block (64 KiB).
+const BLOCK_WORDS: usize = 8 << 10;
+
+/// A home's record in its shard's blocks: the number of its identity words, those words, then its state slots. The table
+/// finds it by its identity words.
+pub(super) struct Rec(core::ptr::NonNull<u64>);
+
+// SAFETY: a record lies in a block of the shard that holds the `Rec`, and both are reached under the shard's lock.
+unsafe impl Send for Rec {}
+
+impl Rec {
+    pub(super) const NONE: Rec = Rec(core::ptr::NonNull::dangling());
+}
+
+impl core::borrow::Borrow<[u64]> for Rec {
+    #[inline]
+    fn borrow(&self) -> &[u64] {
+        // SAFETY: `Homes::home` wrote the count and the words, which nothing writes again; the block outlives the table.
+        unsafe { core::slice::from_raw_parts(self.0.as_ptr().add(1), self.0.read() as usize) }
+    }
+}
+
+impl core::hash::Hash for Rec {
+    #[inline]
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        core::borrow::Borrow::<[u64]>::borrow(self).hash(h)
+    }
+}
+
+impl PartialEq for Rec {
+    #[inline]
+    fn eq(&self, o: &Rec) -> bool {
+        core::borrow::Borrow::<[u64]>::borrow(self) == core::borrow::Borrow::<[u64]>::borrow(o)
+    }
+}
+
+impl Eq for Rec {}
+
+impl Homes {
+    /// `keys`'s home of `n` state words, zeroed when made here, and the heap bytes a new block took.
+    pub(super) fn home(&mut self, keys: &[u64], n: usize) -> (*mut u64, u64) {
+        if let Some(r) = self.map.get(keys) {
+            // SAFETY: the record's states follow its words, in the same block.
+            return (unsafe { r.0.as_ptr().add(1 + keys.len()) }, 0);
+        }
+        let need = 1 + keys.len() + n;
+        let mut heap = 0;
+        if self.left < need {
+            // a quarter of what the shard holds: a few groups take a few records, many waste at most a fifth
+            let len = (self.words / 4).min(BLOCK_WORDS).max(need);
+            let mut b = vec![0u64; len].into_boxed_slice(); // alloc: Exec charged AggArena::owner (Homes::note)
+            self.next = Rec(core::ptr::NonNull::from(&mut b[..]).cast());
+            self.blocks.push(b); // alloc: Exec charged AggArena::owner (Homes::note)
+            (self.left, self.words, heap) = (len, self.words + len, 8 * len as u64);
+        }
+        let p = self.next.0;
+        // SAFETY: `need` words from `next` are the last block's, zeroed and no record's yet; other threads write only
+        // their records' states.
+        unsafe {
+            p.write(keys.len() as u64);
+            core::ptr::copy_nonoverlapping(keys.as_ptr(), p.as_ptr().add(1), keys.len());
+            self.next = Rec(p.add(need));
+        }
+        self.left -= need;
+        self.bytes += 8 * need as u64 + 16;
+        self.map.insert(Rec(p)); // alloc: Exec charged AggArena::owner (Homes::note)
+        // SAFETY: inside the record just laid out.
+        (unsafe { p.as_ptr().add(1 + keys.len()) }, heap)
+    }
+
+    /// Every home forgotten; the records stay in the blocks.
+    pub(super) fn forget(&mut self) {
+        self.map.clear();
+    }
+}
+
+#[cfg(test)]
+impl Homes {
+    /// `keys`'s home of `n` words, asserted zero, filled with `v`.
+    pub(super) fn fill(&mut self, keys: &[u64], n: usize, v: u64) -> *mut u64 {
+        let p = self.home(keys, n).0;
+        // SAFETY: the home's `n` state words.
+        let s = unsafe { core::slice::from_raw_parts_mut(p, n) };
+        assert!(s.iter().all(|&w| w == 0), "a new home is zeroed");
+        s.fill(v);
+        p
+    }
+
+    pub(super) fn read(&mut self, keys: &[u64], n: usize) -> (*mut u64, Vec<u64>) {
+        let p = self.home(keys, n).0;
+        // SAFETY: as `fill`.
+        (p, unsafe { core::slice::from_raw_parts(p, n) }.to_vec()) // alloc: Cold
+    }
+}
+
 impl AggArena {
     /// `advance_transition_function` (v1 `advance_at` / `advance_loaded`): the strict input check, the first input as
     /// the state (`ExecAggInitGroup`), a NULL state kept, else the call and the by-reference copy (`ExecAggCopyTransValue`).
@@ -320,24 +415,19 @@ pub(super) unsafe fn combine_keep_of(h: *mut AggHead, ordinal: u16, aggno: u32, 
 
 /// V4R-375: keyed group `keys`'s home, `n` zeroed state slots at its first record (kernels `AggHead.home`); a wide
 /// arena's holds `wide` per aggregate. Only the locked shards are shared: a wide arena's workers open homes at once.
-/// CONVERT (wave 2, H1): the state and key boxes and the map's growth are noted on the shard's charge (`Homes::note`),
+/// CONVERT (wave 2, H1): the blocks and the table's growth are noted on the shard's charge (`Homes::note`) at each block,
 /// whose owner and kind are the keyed HashAgg slot's (`OpArena::own_owner_kind`: the slot `ctx`'s pipeline folds into, or
 /// the one an emit's owner fold reads), read at the arena's first home.
 pub(super) unsafe fn home_of(h: *mut AggHead, ctx: *mut Ctx, keys: *const u64, nkeys: usize, n: usize) -> *mut u8 {
     let a = &*(h as *const AggArena);
     let keys = core::slice::from_raw_parts(keys, nkeys);
     let mut hm = a.shard(home_shard(keys)).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = hm.map.get_mut(keys) {
-        return s.as_mut_ptr() as *mut u8;
+    let (p, heap) = hm.home(keys, n * a.head.wide.max(1) as usize * AGG_STATE_BYTES as usize / 8);
+    if heap != 0 {
+        let owner = *a.owner.get_or_init(|| gravity_fn::arena::OpArena::own_owner_kind(ctx));
+        hm.note(owner, heap, a.homes_batch());
     }
-    let owner = *a.owner.get_or_init(|| gravity_fn::arena::OpArena::own_owner_kind(ctx));
-    let mut s = vec![0u64; n * a.head.wide.max(1) as usize * AGG_STATE_BYTES as usize / 8].into_boxed_slice(); // alloc: Exec charged AggArena::owner (Homes::note)
-    let p = s.as_mut_ptr() as *mut u8;
-    let heap = 8 * (s.len() + nkeys) as u64;
-    hm.bytes += heap + 32;
-    hm.map.insert(keys.into(), s); // alloc: Exec charged AggArena::owner (Homes::note)
-    hm.note(owner, heap, a.homes_batch());
-    p
+    p as *mut u8
 }
 
 /// V4R-375: the homes forgotten, their states kept (kernels `AggHead.homes_clear`). D3062-b: not a wide arena's: each
@@ -348,13 +438,9 @@ pub(super) unsafe fn homes_clear_of(h: *mut AggHead) {
     if a.head.wide > 1 {
         return;
     }
-    let (owner, batch) = (a.homes_owner(), a.homes_batch());
-    // bounded("const-domain: one pass per made home shard, at most HOME_SHARDS (64); a pass moves the shard's states to its forgotten list")
+    // bounded("const-domain: one pass per made home shard, at most HOME_SHARDS (64); a pass clears the shard's table")
     for m in a.shards() {
-        let mut hm = m.lock().unwrap_or_else(|e| e.into_inner());
-        let super::Homes { map, forgot, .. } = &mut *hm;
-        forgot.extend(map.drain().map(|(_, s)| s)); // alloc: Exec charged AggArena::owner (Homes::note)
-        hm.note(owner, 0, batch);
+        m.lock().unwrap_or_else(|e| e.into_inner()).forget();
     }
 }
 

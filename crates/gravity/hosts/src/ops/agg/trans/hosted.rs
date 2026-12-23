@@ -3,7 +3,7 @@
 //! reached by the kernels entries (host_abi/v4/m6_agg.rs) through its head. Created by M6-HOSTS.
 use core::hash::{BuildHasherDefault, Hasher};
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use datum::{Datum, NullableDatum};
 use gravity_abi::hash::phi_fold;
@@ -89,26 +89,32 @@ pub struct AggArena {
     pub(crate) budget: u64,
 }
 
-/// One shard of the keyed groups' homes: each group's one home (its record identity words -> its state slots), the homes
-/// a fresh table's run forgot (kept to the arena's end: their records' tags never dangle), and their bytes (the grant's
-/// charge: every state of a wide home).
-/// CONVERT (wave 2, H1): the shard's heap (the states, the keys, the map's and the forgotten list's tables, by their
-/// capacity) is charged to the keyed fold's slot owner (`AggArena::owner`), committed by the arena's batch
-/// (`AggArena::homes_batch`) and at `AggArena::bytes` (each pipeline's end, the leader alone), so during a fold the shards
-/// together wait uncharged at most what the folding threads' own ledger folds may (`memledger::DOOR_FOLD_BYTES` each). `charge` is declared first: it drops (its bytes back to the dropping thread's account) before the boxes it holds.
+/// One shard of the keyed groups' homes: each group's one record (its identity words, then its state slots) in the shard's
+/// blocks, and a table of pointers to them by the identity words. The homes a fresh table's run forgot stay in the blocks to
+/// the arena's end (their records' tags never dangle). `bytes`: the records' and their table entries' (the grant's charge:
+/// every state of a wide home).
+/// CONVERT (wave 2, H1): the shard's heap (the blocks, and the table by its capacity) is charged to the keyed fold's slot
+/// owner (`AggArena::owner`), committed by the arena's batch (`AggArena::homes_batch`) and at `AggArena::bytes` (each
+/// pipeline's end, the leader alone), so during a fold the shards together wait uncharged at most what the folding threads'
+/// own ledger folds may (`memledger::DOOR_FOLD_BYTES` each). `charge` is declared first: it drops (its bytes back to the
+/// dropping thread's account) before the blocks it holds.
 pub(crate) struct Homes {
     charge: Charge,
     pending: u64,
-    /// The map's and the forgotten list's table bytes counted so far (`table_bytes`).
+    /// The table's bytes counted so far (`table_bytes`).
     tables: u64,
-    map: HashMap<Box<[u64]>, Box<[u64]>, BuildHasherDefault<Words>>, // alloc: Exec charged AggArena::owner (Homes::note)
-    forgot: Vec<Box<[u64]>>, // alloc: Exec charged AggArena::owner (Homes::note)
+    map: HashSet<raw::Rec, BuildHasherDefault<Words>>, // alloc: Exec charged AggArena::owner (Homes::note)
+    blocks: Vec<Box<[u64]>>, // alloc: Exec charged AggArena::owner (Homes::note)
+    /// Where the next record goes in the last block, the words left there, and the words of all blocks.
+    next: raw::Rec,
+    left: usize,
+    words: usize,
     bytes: u64,
 }
 
 impl Default for Homes {
     fn default() -> Homes {
-        Homes { charge: Charge::NONE, pending: 0, tables: 0, map: HashMap::default(), forgot: Vec::new(), bytes: 0 } // alloc: Exec
+        Homes { charge: Charge::NONE, pending: 0, tables: 0, map: HashSet::default(), blocks: Vec::new(), next: raw::Rec::NONE, left: 0, words: 0, bytes: 0 } // alloc: Exec
     }
 }
 
@@ -124,10 +130,10 @@ fn table_bytes(cap: usize, entry: usize) -> u64 {
 }
 
 impl Homes {
-    /// `heap` more bytes allocated for this shard (a new home's state and key) and its tables re-read: on its charge, opened
+    /// `heap` more bytes allocated for this shard (a new block) and its tables re-read: on its charge, opened
     /// on `owner` at the first (None: nothing is charged); committed when `batch` bytes wait (`AggArena::homes_batch`).
     fn note(&mut self, owner: Option<(Owner, Kind)>, heap: u64, batch: u64) {
-        let tables = table_bytes(self.map.capacity(), core::mem::size_of::<(Box<[u64]>, Box<[u64]>)>()) + 16 * self.forgot.capacity() as u64;
+        let tables = table_bytes(self.map.capacity(), core::mem::size_of::<raw::Rec>());
         self.pending += heap + tables.saturating_sub(self.tables);
         self.tables = tables;
         if self.pending >= batch {
@@ -160,8 +166,8 @@ const HOME_SHARDS: usize = 64;
 /// shard here, as before (a keyed arena of one group made and dropped 64 locked shards, and each pipeline end's
 /// `AggArena::bytes` locked and committed all 64: ~10k instructions a statement of an `IN (SELECT .. LIMIT 1)`).
 /// Charges: none moves. The eager 64 were never charged (`Homes::default` allocates nothing and its charge is
-/// `Charge::NONE`); a shard, made or lazy, lives in place in this one box (no allocation of its own), and its map and
-/// forgotten list are charged by `Homes::note` on the homes' owner from its first home, as before; `bytes` counts every
+/// `Charge::NONE`); a shard, made or lazy, lives in place in this one box (no allocation of its own), and its table and
+/// blocks are charged by `Homes::note` on the homes' owner from its first home, as before; `bytes` counts every
 /// made shard, and an unmade one holds 0 bytes, as an untouched eager shard did.
 fn home_cells() -> Box<[pgsync::OnceLock<Mutex<Homes>>]> {
     let cells = empty_home_cells();
@@ -432,5 +438,28 @@ mod tests {
             used.insert(b.hash_one(&img) & ((1 << 15) - 1));
         }
         assert!(used.len() > 13_000, "{} buckets", used.len());
+    }
+
+    /// 5,000 groups of 1 to 3 identity words: each has zeroed states of its own, found again as they were left; the homes
+    /// forgotten, the same groups get fresh ones beside the old.
+    #[test]
+    fn homes_keep_each_groups_states_apart() {
+        let mut h = Homes::default();
+        let keys: Vec<Vec<u64>> = (0..5_000u64).map(|i| (0..=i % 3).map(|k| i * 7 + k).collect()).collect(); // alloc: Cold
+        let mut old: Vec<*mut u64> = Vec::new(); // alloc: Cold
+        for round in 0..2u64 {
+            let got: Vec<_> = keys.iter().enumerate().map(|(i, k)| h.fill(k, 1 + i % 5, round << 32 | i as u64)).collect(); // alloc: Cold
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(h.read(k, 1 + i % 5), (got[i], vec![round << 32 | i as u64; 1 + i % 5]), "group {i}"); // alloc: Cold
+            }
+            assert_eq!(h.map.len(), keys.len());
+            assert!(got.iter().all(|p| !old.contains(p)), "a fresh home");
+            old = got;
+            h.forget();
+        }
+        let held = h.blocks.iter().map(|b| b.len()).sum::<usize>();
+        assert_eq!(held, h.words);
+        let need = 2 * keys.iter().enumerate().map(|(i, k)| 1 + k.len() + 1 + i % 5).sum::<usize>();
+        assert!(held < need * 5 / 4 + 64, "{held} words for {need}");
     }
 }

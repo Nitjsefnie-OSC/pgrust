@@ -211,12 +211,34 @@ pub fn XLOGShmemInit() {
         xlblocks.push(AtomicU64::new(InvalidXLogRecPtr));
     }
 
-    let layout =
-        std::alloc::Layout::from_size_align(XLOG_BLCKSZ * xlog_buffers as usize, XLOG_BLCKSZ)
+    // xlog.c:4985-4991: the ShmemInitStruct rows pg_shmem_allocations lists.
+    // Substrate test binaries without a shmem seam lack them.
+    let row = |name, size| {
+        shmem_seams::shmem_init_struct::call(name, size)
+            .unwrap_or_else(|e| panic!("XLOGShmemInit: {}", e.message()))
+            .0
+    };
+    let bytes = XLOG_BLCKSZ * xlog_buffers as usize;
+    let pages = if shmem_seams::shmem_init_struct::is_installed() {
+        let size = XLOGShmemSize();
+        let ctl = row("XLOG Ctl", size);
+        row("Control File", controldata_utils::SIZEOF_CONTROL_FILE_DATA);
+        // xlog.c:5046: the page buffers are the block-aligned end of "XLOG
+        // Ctl" (the size has a block to spare for it), zero as that is made
+        // and backed as they are written. The rest of it stays untouched: the
+        // state itself lives below.
+        // SAFETY: inside the structure just made, past its spare block.
+        unsafe {
+            let end = ctl.add(size - bytes);
+            end.sub(end as usize % XLOG_BLCKSZ)
+        }
+    } else {
+        let layout = std::alloc::Layout::from_size_align(bytes, XLOG_BLCKSZ)
             .expect("xlog buffer layout");
-    // SAFETY: non-zero size; zeroed + leaked for the cluster lifetime, as C's
-    // shmem segment is.
-    let pages = unsafe { std::alloc::alloc_zeroed(layout) };
+        // SAFETY: non-zero size; zeroed + leaked for the cluster lifetime, as
+        // C's shmem segment is.
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    };
     assert!(!pages.is_null(), "out of memory allocating WAL buffers");
 
     let make_insert_lock = || {
@@ -274,18 +296,6 @@ pub fn XLOGShmemInit() {
     }));
 
     XLOG_CTL.set(ctl).unwrap_or_else(|_| panic!("XLOGShmemInit raced"));
-    // xlog.c:4985-4991: the ShmemInitStruct rows pg_shmem_allocations lists;
-    // the state itself lives above (cluster lifetime, like C shmem). Substrate
-    // test binaries without a shmem seam only lack the rows.
-    if shmem_seams::shmem_init_struct::is_installed() {
-        for (name, size) in [
-            ("XLOG Ctl", XLOGShmemSize()),
-            ("Control File", controldata_utils::SIZEOF_CONTROL_FILE_DATA),
-        ] {
-            shmem_seams::shmem_init_struct::call(name, size)
-                .unwrap_or_else(|e| panic!("XLOGShmemInit: {}", e.message()));
-        }
-    }
 }
 
 fn reset_lwlock_in_place(lock: &LWLock) {

@@ -243,7 +243,7 @@ fn insert_flush_smoke() {
     // xlog.c:4985-4991: "XLOG Ctl" and "Control File" are ShmemIndex rows
     // (pg_shmem_allocations); a second ShmemInitStruct finds them
     // (audit fp-transam-xlog-p2#7).
-    let (_, found) = shmem::ShmemInitStruct("XLOG Ctl", XLOGShmemSize()).unwrap();
+    let (row, found) = shmem::ShmemInitStruct("XLOG Ctl", XLOGShmemSize()).unwrap();
     assert!(found, "XLOG Ctl is missing from the ShmemIndex");
     let (_, found) =
         shmem::ShmemInitStruct("Control File", controldata_utils::SIZEOF_CONTROL_FILE_DATA)
@@ -253,6 +253,12 @@ fn insert_flush_smoke() {
     let n = xlog_buffers() as usize;
     assert_eq!(XLOGShmemSize(), 456 + 128 * 9 + 8 * n + 8192 + 8192 * n);
     let ctl = XLogCtl();
+    // xlog.c:5046: the page buffers are block-aligned, inside "XLOG Ctl", past
+    // its header.
+    let at = ctl.page_ptr(0) as usize;
+    assert_eq!(at % 8192, 0);
+    assert!(at >= row as usize + XLOGShmemSize() - 8192 * (n + 1));
+    assert!(at + 8192 * n <= row as usize + XLOGShmemSize());
     // xlog.c:4860 show_in_hot_standby reads the shared recovery state, not
     // the reported backing bool (which stays at its boot value here).
     let show_in_hot_standby = guc_tables::hooks::show_in_hot_standby.get();

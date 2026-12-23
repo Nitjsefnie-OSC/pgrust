@@ -4,7 +4,7 @@
 // booted once; thread_local backend state (globals, vfd cache, MyProc) is
 // booted once per calling thread, so multi-threaded test harnesses work.
 // Stub seams are install-if-absent: a test's own stubs win if installed first.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Once, OnceLock};
 
@@ -18,6 +18,8 @@ use types_core::{BackendType, XLogRecPtr};
 pub const WAL_SEG_SIZE: i32 = 16 * 1024 * 1024;
 pub const SYS_ID: u64 = 0x5544_3322_1100_AACD;
 pub const END_OF_LOG: XLogRecPtr = 2 * WAL_SEG_SIZE as u64;
+
+const DIR_PREFIX: &str = "pgrust_boot_";
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS: Once = Once::new();
@@ -35,12 +37,34 @@ pub fn data_dir() -> &'static PathBuf {
     DATA_DIR.get().expect("boot_wal not called")
 }
 
+/// Removes the boot directories whose process is gone: a killed run leaves its own,
+/// and so does a test that never removes it. Without `/proc` no process can be told dead, so none goes.
+fn reclaim_dead(tmp: &Path) {
+    let proc = Path::new("/proc");
+    if !proc.join("self").exists() {
+        return;
+    }
+    for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(DIR_PREFIX))
+            .and_then(|n| n.rsplit_once('_'))
+            .and_then(|(_, pid)| pid.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !proc.join(pid.to_string()).exists()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Idempotent per process and per thread. Call it before the first WAL-driven
 /// operation on every thread that performs one; test-specific seam stubs must
 /// be installed before the first call.
 pub fn boot_wal(tag: &str) {
     let dir = DATA_DIR.get_or_init(|| {
-        std::env::temp_dir().join(format!("pgrust_boot_{tag}_{}", std::process::id()))
+        let tmp = std::env::temp_dir();
+        reclaim_dead(&tmp);
+        tmp.join(format!("{DIR_PREFIX}{tag}_{}", std::process::id()))
     });
     thread_globals(dir.to_str().unwrap());
     PROCESS.call_once(|| process_boot(dir));
@@ -218,4 +242,31 @@ fn write_control_file(dir: &std::path::Path) {
     let mut image = vec![0u8; PG_CONTROL_FILE_SIZE];
     image[..controldata_utils::SIZEOF_CONTROL_FILE_DATA].copy_from_slice(&cf.to_disk_bytes());
     std::fs::write(dir.join("global/pg_control"), &image).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_directories_of_dead_processes_are_reclaimed() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let own = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("test_boot_reclaim_{own}"));
+        let dirs = [
+            format!("{DIR_PREFIX}some_tag_{dead}"),
+            format!("{DIR_PREFIX}some_tag_{own}"),
+            format!("{DIR_PREFIX}no-pid"),
+            format!("other_{dead}"),
+        ];
+        for d in &dirs {
+            std::fs::create_dir_all(tmp.join(d).join("global")).unwrap();
+        }
+        reclaim_dead(&tmp);
+        let left = dirs.each_ref().map(|d| tmp.join(d).exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(left, [false, true, true, true]);
+    }
 }

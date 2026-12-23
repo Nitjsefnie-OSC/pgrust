@@ -1117,7 +1117,7 @@ static TAIL_BUDGET_NS: AtomicU64 = AtomicU64::new(500_000);
 pub(crate) fn tail_on() -> bool {
     match TAIL_SWITCH.load(Relaxed) {
         0 => {
-            let v = if crate::os::env_is_one(c"PGRUST_POOL_IDLE_TAIL") { 2 } else { 1 };
+            let v = if crate::os::env_on_by_default(c"PGRUST_POOL_IDLE_TAIL") { 2 } else { 1 };
             TAIL_SWITCH.store(v, Relaxed);
             v == 2
         }

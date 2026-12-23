@@ -710,11 +710,12 @@ unsafe fn give_back_whole(lo: usize, len: usize, huge: bool) -> core::ffi::c_int
     0
 }
 
-/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`, default off): at a session's idle release, each small run the calling thread
-/// owns with blocks out gives its whole pages past its last used block back to the OS, for 0.5 ms or so a call. The
-/// resident bytes given back (0 with the switch off, the pool off, or no small heap on this thread), and whether the
-/// call stopped at its budget with runs left: then call again with `resume` (a timer slice later), which goes on from
-/// the run it stopped at; without, a cut starts over at the first class. Idle only: it walks the thread's free lists.
+/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`, on unless `0`: an idle connection held 2.2 MiB, 1.0 with it): at a session's
+/// idle release, each small run the calling thread owns with blocks out gives its whole pages past its last used block
+/// back to the OS, for 0.5 ms or so a call. The resident bytes given back (0 with the switch off, the pool off, or no
+/// small heap on this thread), and whether the call stopped at its budget with runs left: then call again with `resume`
+/// (a timer slice later), which goes on from the run it stopped at; without, a cut starts over at the first class. Idle
+/// only: it walks the thread's free lists.
 pub fn idle_tails(resume: bool) -> (usize, bool) {
     #[cfg(all(feature = "global", not(target_family = "wasm")))]
     if on() && small::tail_on() {

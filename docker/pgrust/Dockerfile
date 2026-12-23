@@ -71,7 +71,8 @@ RUN for b in postgres initdb psql pg_isready; do ln -s /usr/local/pgrust/bin/$b 
 # random_page_cost: the server's default of 4 is a spinning disk's; 2 suits an SSD or a cached database. A cluster takes it at
 # initdb, in its postgresql.conf.
 RUN sed -i 's/^#random_page_cost = 4\.0/random_page_cost = 2.0 /' /usr/local/pgrust/bin/share/postgresql.conf.sample \
- && grep -q '^random_page_cost = 2\.0' /usr/local/pgrust/bin/share/postgresql.conf.sample
+ && grep -q '^random_page_cost = 2\.0' /usr/local/pgrust/bin/share/postgresql.conf.sample \
+ && printf '\n# The start-up read of every system catalog into shared buffers (about 20 MiB on a small server); off, the first\n# statements read the pages they need.\npgrust.gravity_prewarm = off\n' >> /usr/local/pgrust/bin/share/postgresql.conf.sample
 
 # RUST_MIN_STACK: the deep-recursion headroom the README asks for on threads; the entrypoint raises
 # the main thread's stack up to the container's hard RLIMIT_STACK.

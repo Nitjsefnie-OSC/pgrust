@@ -1152,7 +1152,7 @@ pub mod wpool {
     //! never touch task N+1's bookkeeping. With retention off, threads rotate
     //! — one task per standby — exactly as phase 1 shipped.
 
-    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
 
     // PERMIT-S2 (F2, the SECOND spawn door): the standby handoff channels
     // and the pool registries are pgsync types. Native arm = the identical
@@ -1210,6 +1210,9 @@ pub mod wpool {
     // after a flush must not re-park itself into the drained pool (its GUC
     // prelude snapshot predates the reload; on crash the pool is dead).
     static FLUSH_EPOCH: AtomicU64 = AtomicU64::new(0);
+    // A parallel worker was asked for: the pool is kept from then on. Each parked standby holds 2 to 3 MiB, and a server
+    // whose plans run on the runtime's own workers never asks. (The sim's demos fill the pool by hand.)
+    static WANTED: AtomicBool = AtomicBool::new(cfg!(pgrust_sim));
 
     fn available() -> pgsync::MutexGuard<'static, Vec<Standby>> {
         AVAILABLE.lock().unwrap_or_else(|e| e.into_inner())
@@ -1222,7 +1225,7 @@ pub mod wpool {
     }
 
     fn target() -> i32 {
-        if std::env::var_os("PGRUST_NO_WORKER_POOL").is_some() {
+        if !WANTED.load(Relaxed) || std::env::var_os("PGRUST_NO_WORKER_POOL").is_some() {
             return 0;
         }
         init_small::globals::max_parallel_workers()
@@ -1677,6 +1680,7 @@ pub mod wpool {
     }
 
     fn dispatch_inner(slot: i32, generation: u64, dboid: Oid) -> i32 {
+        WANTED.store(true, Relaxed);
         loop {
             // Fence snapshot for the push-back arm below: a standby popped
             // here holds a PRE-pop retained identity; it may only re-enter

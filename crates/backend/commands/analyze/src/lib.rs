@@ -4,6 +4,7 @@ mod array_typanalyze;
 mod dynahash_order;
 mod pgrc_fold;
 mod jsonb_typanalyze;
+mod scalar_sort;
 mod range_typanalyze;
 mod ts_typanalyze;
 pub mod sampling;
@@ -3120,39 +3121,14 @@ fn compute_scalar_stats<'mcx>(
         let mut tupno_link: PgVec<'_, i32> =
             mcx::vec_with_capacity_in(col_mcx, values_cnt as usize)?;
         tupno_link.extend(0..values_cnt);
-        // C's qsort_interruptible, NOT std sort: user btree comparators may
-        // be intransitive (contrib cube's cube_cmp over mixed-dimension
-        // values is) — C produces an arbitrary-but-safe order where std's
-        // driver panics with "does not correctly implement a total order".
-        // pg_qsort_arg (C's qsort_arg) carries the comparator's PgError out:
-        // the first failing comparison aborts the sort and is propagated,
-        // leaving `values` as a valid permutation of its input.
-        // analyze.c:2513: qsort_interruptible — CHECK_FOR_INTERRUPTS sits at
-        // the sort template's check points, so a cancel lands mid-sort.
-        ::pg_qsort::pg_qsort_arg_interruptible(
-            &mut values,
-            |a, b| -> PgResult<i32> {
-                Ok(match cmp(a.0, b.0)? {
-                    core::cmp::Ordering::Less => -1,
-                    core::cmp::Ordering::Greater => 1,
-                    core::cmp::Ordering::Equal => {
-                        let (ta, tb) = (a.1, b.1);
-                        if ta < tb {
-                            if tupno_link[ta as usize] < tb {
-                                tupno_link[ta as usize] = tb;
-                            }
-                            -1
-                        } else {
-                            if tupno_link[tb as usize] < ta {
-                                tupno_link[tb as usize] = ta;
-                            }
-                            1
-                        }
-                    }
-                })
-            },
-            postgres_seams::check_for_interrupts::call,
-        )?;
+        let interrupts = postgres_seams::check_for_interrupts::call;
+        let sorted = match fast {
+            Some(c) => scalar_sort::sort_total(col_mcx, c, &mut values, &mut tupno_link, interrupts)?,
+            None => false,
+        };
+        if !sorted {
+            scalar_sort::sort_by_cmp(&mut values, &mut tupno_link, cmp, interrupts)?;
+        }
 
         let mut corr_xysum = 0.0f64;
         let mut ndistinct = 0i32;

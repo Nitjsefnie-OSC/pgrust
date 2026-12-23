@@ -1,0 +1,201 @@
+//! The sort of a column's sample in compute_scalar_stats (analyze.c:2513): by value, equal values by sample position, with
+//! compare_scalars' tupnoLink left behind it: an item whose link points at itself ends its group of equal values.
+
+use core::cmp::Ordering;
+
+use ::datum::Datum;
+use ::mcx::{Mcx, PgVec};
+use ::tuplesort::{apply_cmp, SortComparator};
+use ::types_error::PgResult;
+
+/// A value and its sample position.
+pub(crate) type Item = (Datum, i32);
+
+/// C's qsort_interruptible over compare_scalars, NOT std's sort: a user's btree comparator may be intransitive (contrib
+/// cube's over mixed dimensions is), where C gives an arbitrary but safe order and std panics; the links are set as the
+/// comparisons meet, as C sets them. An error of `cmp` ends the sort and comes back, `values` a permutation of its input.
+pub(crate) fn sort_by_cmp(
+    values: &mut [Item],
+    link: &mut [i32],
+    mut cmp: impl FnMut(Datum, Datum) -> PgResult<Ordering>,
+    interrupts: fn() -> PgResult<()>,
+) -> PgResult<()> {
+    ::pg_qsort::pg_qsort_arg_interruptible(
+        values,
+        |a, b| -> PgResult<i32> {
+            Ok(match cmp(a.0, b.0)? {
+                Ordering::Less => -1,
+                Ordering::Greater => 1,
+                Ordering::Equal => {
+                    let (lo, hi) = (a.1.min(b.1), a.1.max(b.1));
+                    if link[lo as usize] < hi {
+                        link[lo as usize] = hi;
+                    }
+                    if a.1 < b.1 { -1 } else { 1 }
+                }
+            })
+        },
+        interrupts,
+    )
+}
+
+/// The same result for a comparator whose order is total and reached more cheaply than a comparison at a time: a type of
+/// one word sorts by a word of the same order, and a text column sorts by its bytes first, which brings equal values
+/// together, so the locale compares each distinct value only. `false`: not such a comparator, nothing done. `values[i]` is
+/// at sample position `i`, a text one uncompressed under its four-byte header.
+pub(crate) fn sort_total(
+    mcx: Mcx<'_>,
+    cmp: SortComparator,
+    values: &mut [Item],
+    link: &mut [i32],
+    interrupts: fn() -> PgResult<()>,
+) -> PgResult<bool> {
+    let n = values.len();
+    let mut sorted: PgVec<'_, Item> = mcx::vec_with_capacity_in(mcx, n)?;
+    // the second value of each neighbouring pair that is equal to the first links the first to it
+    let mut push = |v: Item, equal: bool| {
+        if let (true, Some(last)) = (equal, sorted.last()) {
+            link[last.1 as usize] = v.1;
+        }
+        sorted.push(v);
+    };
+    if let Some(word) = order_word(cmp) {
+        let mut words: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, n)?;
+        words.extend(values.iter().map(|v| (word(v.0), v.1)));
+        words.sort_unstable();
+        for (i, w) in words.iter().enumerate() {
+            push(values[w.1 as usize], i > 0 && words[i - 1].0 == w.0);
+        }
+    } else if matches!(cmp, SortComparator::TextC) || matches!(cmp, SortComparator::TextLocale(l) if l.deterministic) {
+        let bytes = |pos: i32| text_bytes(values[pos as usize].0);
+        let mut order: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, n)?;
+        order.extend(values.iter().map(|v| (prefix(text_bytes(v.0)), v.1)));
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| bytes(a.1).cmp(bytes(b.1))).then(a.1.cmp(&b.1)));
+        interrupts()?;
+        // each distinct value with its places in `order`
+        let mut runs: PgVec<'_, (Datum, u32, u32)> = PgVec::new_in(mcx);
+        for (i, o) in order.iter().enumerate() {
+            match runs.last_mut() {
+                Some(r) if order[r.1 as usize].0 == o.0 && text_bytes(r.0) == bytes(o.1) => r.2 += 1,
+                _ => {
+                    mcx::pgvec_reserve(&mut runs, 1)?;
+                    runs.push((values[o.1 as usize].0, i as u32, 1));
+                }
+            }
+        }
+        if !matches!(cmp, SortComparator::TextC) {
+            ::pg_qsort::pg_qsort_arg_interruptible(&mut runs, |a, b| Ok(apply_cmp(cmp, a.0, b.0)), interrupts)?;
+        }
+        for r in runs.iter() {
+            for (i, o) in order[r.1 as usize..(r.1 + r.2) as usize].iter().enumerate() {
+                push(values[o.1 as usize], i > 0);
+            }
+        }
+    } else {
+        return Ok(false);
+    }
+    values.copy_from_slice(&sorted);
+    Ok(true)
+}
+
+/// The value as a word whose unsigned order is the comparator's, equal words for equal values.
+fn order_word(cmp: SortComparator) -> Option<fn(Datum) -> u64> {
+    const SIGN: u64 = 1 << 63;
+    // float8_cmp_internal: every NaN equal and highest, -0 equal to 0
+    fn float(f: f64) -> u64 {
+        if f.is_nan() {
+            return u64::MAX;
+        }
+        let b = if f == 0.0 { 0 } else { f.to_bits() };
+        if b & SIGN != 0 { !b } else { b | SIGN }
+    }
+    Some(match cmp {
+        SortComparator::SignedI64 => |d| d.as_i64() as u64 ^ SIGN,
+        SortComparator::Int32 => |d| d.as_i32() as i64 as u64 ^ SIGN,
+        SortComparator::Int16 => |d| d.as_i16() as i64 as u64 ^ SIGN,
+        SortComparator::Uint32 => |d| d.as_u32() as u64,
+        SortComparator::Bool => |d| d.as_bool() as u64,
+        SortComparator::Float32 => |d| float(d.as_f32() as f64),
+        SortComparator::Float64 => |d| float(d.as_f64()),
+        _ => return None,
+    })
+}
+
+/// The payload of a text value under a four-byte header.
+fn text_bytes<'a>(d: Datum) -> &'a [u8] {
+    &crate::varlena_image(d)[4..]
+}
+
+/// The first eight bytes as a word in their order; a shorter value padded with zeros, which no text holds.
+fn prefix(s: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    let n = s.len().min(8);
+    b[..n].copy_from_slice(&s[..n]);
+    u64::from_be_bytes(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every comparator with a cheaper road, over 4,000 values of many and of few distinct ones: order and links are those
+    /// of the sort a comparison at a time.
+    #[test]
+    fn the_cheap_roads_sort_as_the_comparisons_do() {
+        let ctx = ::mcx::MemoryContext::new("scalar sort test");
+        let mcx = ctx.mcx();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut texts: Vec<Vec<u8>> = Vec::new();
+        for few in [false, true] {
+            for _ in 0..4_000 {
+                let r = next();
+                let s = if few { format!("model-{}", r % 40) } else { format!("{}{:x}", "ab".repeat((r % 9) as usize), r >> 40) };
+                let mut image = (((s.len() + 4) as u32) << 2).to_le_bytes().to_vec();
+                image.extend_from_slice(s.as_bytes());
+                texts.push(image);
+            }
+        }
+        let floats = [f64::NAN, -f64::NAN, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.5, -1.5, f64::MIN_POSITIVE, f64::MAX, f64::MIN];
+        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 8] = [
+            (SortComparator::SignedI64, &|r, i| Datum::from_i64(if i % 7 == 0 { i64::MIN } else { r as i64 })),
+            (SortComparator::Int32, &|r, _| Datum::from_i32(r as i32)),
+            (SortComparator::Int16, &|r, _| Datum::from_i16(r as i16)),
+            (SortComparator::Uint32, &|r, _| Datum::from_u32(r as u32)),
+            (SortComparator::Bool, &|r, _| Datum::from_bool(r % 2 == 1)),
+            (SortComparator::Float64, &|r, i| Datum::from_f64(if i % 2 == 0 { floats[r as usize % floats.len()] } else { r as i64 as f64 / 1e9 })),
+            (SortComparator::Float32, &|r, i| Datum::from_f32(if i % 2 == 0 { floats[r as usize % floats.len()] as f32 } else { r as i64 as f32 })),
+            (SortComparator::TextC, &|_, _| Datum::from_i32(0)),
+        ];
+        for (cmp, make) in cases {
+            for few in [false, true] {
+                let input: Vec<Item> = (0..4_000usize)
+                    .map(|i| {
+                        let d = match cmp {
+                            SortComparator::TextC => Datum::from_usize(texts[i + 4_000 * few as usize].as_ptr() as usize),
+                            _ => make(if few { next() % 50 } else { next() }, i),
+                        };
+                        (d, i as i32)
+                    })
+                    .collect();
+                let (mut a, mut b) = (input.clone(), input);
+                let mut la: Vec<i32> = (0..4_000).collect();
+                let mut lb = la.clone();
+                sort_by_cmp(&mut a, &mut la, |x, y| Ok(apply_cmp(cmp, x, y).cmp(&0)), || Ok(())).unwrap();
+                assert!(sort_total(mcx, cmp, &mut b, &mut lb, || Ok(())).unwrap());
+                let at = |v: &[Item]| v.iter().map(|i| i.1).collect::<Vec<_>>();
+                assert_eq!(at(&a), at(&b), "{cmp:?} few {few}");
+                // a link's target may differ inside a group; what is read of it is whether it ends the group
+                let ends = |l: &[i32]| l.iter().enumerate().map(|(i, &t)| i as i32 == t).collect::<Vec<_>>();
+                assert_eq!(ends(&la), ends(&lb), "{cmp:?} few {few}");
+            }
+        }
+        let mut one = [(Datum::from_i32(1), 0)];
+        assert!(!sort_total(mcx, SortComparator::Uuid, &mut one, &mut [0], || Ok(())).unwrap());
+    }
+}

@@ -114,7 +114,8 @@ impl SpillMech for Build {
     /// B3: the build may spill when all of these hold. Its probe is op `j` of `q`, an INNER, LEFT, SEMI or ANTI
     /// probe that is not lazy, deferred, catalog or swapped. Only filters, projections and joins the pair makes again
     /// (`replays`) follow the probe, into a sink or (B4b-1) a plain fold / full sort end (`end_takes_pair`); of a pipeline's
-    /// probes the one over the largest build spills (`alone`). No rerun set holds either pipeline or the slot. The program has no write or lock.
+    /// probes the one over the largest build spills (`alone`). No rerun set holds either pipeline or the slot. The
+    /// program locks no row and writes none but by an INSERT in another pipeline.
     fn build_bits(&self, px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Option<u8> {
         eligible(px, k, q, j).then_some(BITS)
     }
@@ -298,7 +299,18 @@ fn fits(px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Result<(), NoSpill> {
     if crate::lifetime::hashjoin::resident_in_rerun(gx, k, q, br.slot) {
         return Err(NoSpill::ResidentInRerun);
     }
-    if gx.pipelines().iter().any(|x| x.ops.iter().any(|o| matches!(o, Op::Lock(_)) || matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select))) {
+    // an INSERT rechecks no row, so one in another pipeline than the build's and the probe's, which `P'` makes again, sees
+    // the same rows spilled or not; an UPDATE, DELETE, MERGE or lock may run the join again for a changed row
+    let holds = |x: usize, o: &Op<'_>| match o {
+        Op::Lock(_) => true,
+        Op::Write(w) => match w.cmd {
+            gravity_program::Cmd::Select => false,
+            gravity_program::Cmd::Insert => x == k || x == q,
+            _ => true,
+        },
+        _ => false,
+    };
+    if gx.pipelines().iter().enumerate().any(|(x, p)| p.ops.iter().any(|o| holds(x, o))) {
         return Err(NoSpill::ProgramWrites);
     }
     match remade_set(gx, q, j) {

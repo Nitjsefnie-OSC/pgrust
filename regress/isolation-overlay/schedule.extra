@@ -473,3 +473,4 @@ test: hashjoin-chain-spill
 test: mergejoin-row-goal
 test: sort-early-row-goal
 test: mergejoin-empty-outer
+test: hashjoin-insert-spill

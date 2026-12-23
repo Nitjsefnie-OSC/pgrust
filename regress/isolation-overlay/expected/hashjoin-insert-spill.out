@@ -1,0 +1,86 @@
+Parsed test spec with 1 sessions
+
+starting permutation: groups sums again sums own sums sorted sums cte sums ret sums direct sums
+step groups: 
+ INSERT INTO is_o SELECT f.v, count(*), sum(p.cost) FROM is_r r LEFT JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln JOIN is_f f ON f.fid = r.fid GROUP BY f.v;
+
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                        |p                              |l   
+-------------------------+-------------------------------+----
+(560,240000,15415664.375)|(257142,192727929,16055303.625)|(0,)
+(1 row)
+
+step again: 
+ INSERT INTO is_o SELECT f.v, count(*), sum(p.cost) FROM is_r r JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln JOIN is_f f ON f.fid = r.fid GROUP BY f.v
+ ON CONFLICT (v) DO UPDATE SET c = is_o.c + excluded.c, cost = is_o.cost + excluded.cost;
+
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                       |p                              |l   
+------------------------+-------------------------------+----
+(560,445714,30831328.75)|(257142,192727929,16055303.625)|(0,)
+(1 row)
+
+step own: 
+ INSERT INTO is_p SELECT r.fid + 10000, r.ln, max(p.cost) FROM is_r r JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln GROUP BY r.fid, r.ln;
+
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                       |p                              |l   
+------------------------+-------------------------------+----
+(560,445714,30831328.75)|(514284,2956875858,32110607.25)|(0,)
+(1 row)
+
+step sorted: 
+ INSERT INTO is_l SELECT r.n FROM is_r r JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln ORDER BY r.n DESC, r.fid, r.ln LIMIT 90000;
+
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                       |p                              |l               
+------------------------+-------------------------------+----------------
+(560,445714,30831328.75)|(514284,2956875858,32110607.25)|(90000,74855574)
+(1 row)
+
+step cte: 
+ WITH l AS (INSERT INTO is_l SELECT count(*) FROM is_f RETURNING n)
+ INSERT INTO is_o SELECT 'n' || r.n, count(*) + min(l.n), sum(p.cost) FROM is_r r JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln CROSS JOIN l GROUP BY r.n;
+
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                          |p                              |l               
+---------------------------+-------------------------------+----------------
+(1569,1913656,46886632.375)|(514284,2956875858,32110607.25)|(90001,74856774)
+(1 row)
+
+step ret: 
+ WITH w AS (INSERT INTO is_l SELECT sum(r.n) FROM is_r r JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln GROUP BY r.fid RETURNING n)
+ SELECT count(*), sum(n) FROM w;
+
+count|      sum
+-----+---------
+ 1500|129503418
+(1 row)
+
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                          |p                              |l                
+---------------------------+-------------------------------+-----------------
+(1569,1913656,46886632.375)|(514284,2956875858,32110607.25)|(91501,204360192)
+(1 row)
+
+step direct: INSERT INTO is_l SELECT r.n FROM is_r r JOIN is_p p ON p.fid = r.fid AND p.ln = r.ln;
+step sums: 
+ SELECT (SELECT row(count(*), sum(c), sum(cost)) FROM is_o) o, (SELECT row(count(*), sum(fid), sum(cost)) FROM is_p) p, (SELECT row(count(*), sum(n)) FROM is_l) l;
+
+o                          |p                              |l                 
+---------------------------+-------------------------------+------------------
+(1569,1913656,46886632.375)|(514284,2956875858,32110607.25)|(348643,333863610)
+(1 row)
+

@@ -49,3 +49,9 @@ upstream.
   a relation in the query's order below a join only under a Gather Merge.
   This planner builds no Gather and offers that sort under a LIMIT, so the
   join stops after ten rows. The rows are PostgreSQL's.
+- `expected/memoize-unique-key.out`. A new spec, so nothing is replaced,
+  but the plan of its first step is not C PostgreSQL 18's. PostgreSQL
+  estimates several columns of one table at no more than a tenth of its
+  rows, even a whole primary key, and puts a Memoize that never hits over
+  the lookup. This planner counts every row of the key and leaves the
+  Memoize out. The rows are PostgreSQL's.

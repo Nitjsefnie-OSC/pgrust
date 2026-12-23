@@ -2026,6 +2026,7 @@ dependencies = [
  "lmgr_proc",
  "lwlock",
  "miscinit",
+ "pagepool",
  "postinit",
  "procsignal",
  "ps_status",

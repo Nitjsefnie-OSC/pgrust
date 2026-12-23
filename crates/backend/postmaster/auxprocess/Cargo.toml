@@ -18,6 +18,7 @@ init_small = { path = "../../utils/init/init_small" }
 ipc = { path = "../../storage/ipc/ipc" }
 lmgr_proc = { path = "../../storage/lmgr/lmgr_proc" }
 lwlock = { path = "../../storage/lmgr/lwlock" }
+pagepool = { path = "../../../_support/pagepool" }
 miscinit = { path = "../../utils/init/miscinit" }
 postinit = { path = "../../utils/init/postinit" }
 procsignal = { path = "../../storage/ipc/procsignal" }

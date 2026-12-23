@@ -2383,6 +2383,7 @@ pub mod rtpool {
 
         // Shared-memory identity is deferred to the first serve gate
         // (pool_identity_complete) — see the fn doc.
+        pagepool::thread_started();
         // unwind-ok: worker-containment
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
         match outcome {

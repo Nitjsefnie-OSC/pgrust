@@ -33,6 +33,7 @@ pub fn AuxiliaryProcessMainCommon() -> PgResult<()> {
     ipc::before_shmem_exit(ShutdownAuxiliaryProcess, datum::Datum::null())?;
 
     miscinit::SetProcessingMode(ProcessingMode::NormalProcessing);
+    pagepool::thread_started();
     Ok(())
 }
 

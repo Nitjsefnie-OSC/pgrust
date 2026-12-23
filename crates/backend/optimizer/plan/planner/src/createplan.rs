@@ -4746,7 +4746,7 @@ fn label_sort_with_costsize<'mcx>(
         total,
         rows,
         width,
-        0.0,
+        crate::costsize::collations_compare_cost(sort_plan.as_sort().expect("Sort plan").collations.iter().copied()),
         init_small::globals::work_mem(),
         limit_tuples,
     );
@@ -4792,7 +4792,7 @@ fn label_incrementalsort_with_costsize<'mcx>(
         total,
         rows,
         width,
-        0.0,
+        crate::costsize::pathkeys_compare_cost(run, pathkeys),
         init_small::globals::work_mem(),
         limit_tuples,
     )?;

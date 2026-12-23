@@ -2825,6 +2825,19 @@ fn tuplesort_merge_order(allowed_mem: i64) -> f64 {
     (allowed_mem / (2 * TAPE_BUFFER_OVERHEAD + MERGE_BUFFER_SIZE)).clamp(MINORDER, MAXORDER) as f64
 }
 
+/// The extra cost of one comparison in a sort by keys of these collations. Not in PostgreSQL, which costs every comparison
+/// as an integer's: glibc compares two file paths by a locale's rules in about 3,000 instructions, a cost unit of a plan
+/// is about 40,000. Charged once and at a third of that, since names are shorter and a sort often ends at its first key.
+pub fn collations_compare_cost(collations: impl IntoIterator<Item = types_core::Oid>) -> f64 {
+    let by_locale = |c: types_core::Oid| c != 0 && !pg_locale_seams::collation_collate_is_c::call(c).unwrap_or(false);
+    if collations.into_iter().any(by_locale) { 10.0 * gucs::cpu_operator_cost() } else { 0.0 }
+}
+
+/// `collations_compare_cost` of a sort by `pathkeys`.
+pub fn pathkeys_compare_cost(run: &PlannerRun<'_>, pathkeys: &[PathKey]) -> f64 {
+    collations_compare_cost(pathkeys.iter().filter_map(|k| k.pk_eclass).map(|ec| run.root.ec(ec).ec_collation))
+}
+
 fn cost_tuplesort(
     tuples: f64,
     width: i32,
@@ -3325,7 +3338,7 @@ pub fn cost_append(run: &mut PlannerRun<'_>, path_id: types_pathnodes::PathId) {
                         s.total_cost,
                         s.rows,
                         width,
-                        0.0,
+                        pathkeys_compare_cost(run, &pathkeys),
                         init_small::globals::work_mem(),
                         limit_tuples,
                     );
@@ -4242,7 +4255,7 @@ pub fn initial_cost_mergejoin(
                     o_total,
                     outer_path_rows,
                     width,
-                    0.0,
+                    pathkeys_compare_cost(run, outersortkeys),
                     work_mem,
                     -1.0,
                 )?;
@@ -4253,7 +4266,7 @@ pub fn initial_cost_mergejoin(
                     o_total,
                     outer_path_rows,
                     width,
-                    0.0,
+                    pathkeys_compare_cost(run, outersortkeys),
                     work_mem,
                     -1.0,
                 )
@@ -4289,7 +4302,7 @@ pub fn initial_cost_mergejoin(
             i_total,
             inner_path_rows,
             width,
-            0.0,
+            pathkeys_compare_cost(run, innersortkeys),
             work_mem,
             -1.0,
         );
@@ -4895,6 +4908,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_sort_by_a_locale_costs_more_than_one_by_bytes() {
+        pg_locale_seams::collation_collate_is_c::set(|c| Ok(c == types_core::catalog::C_COLLATION_OID));
+        let sort = |c: &[types_core::Oid]| cost_sort_shape(0, 0.0, 1e5, 100, collations_compare_cost(c.iter().copied()), 4096, -1.0).2;
+        assert_eq!(sort(&[0, types_core::catalog::C_COLLATION_OID]), sort(&[]));
+        assert!(sort(&[0, 100]) > sort(&[]));
+        assert_eq!(sort(&[100, 100]), sort(&[100]));
+    }
 
     // costsize.c:5003-5007: cost_qual_eval_walker applied to an un-planned
     // SubLink is elog(ERROR) "cannot handle unplanned sub-select" (XX000,

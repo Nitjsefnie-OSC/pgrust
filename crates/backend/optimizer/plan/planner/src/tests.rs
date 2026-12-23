@@ -41,6 +41,7 @@ pub(crate) fn install_fixtures() {
         // subquery_planner reads the parallel-worker seam unconditionally
         // (the Gravity width-ceiling line); the fixtures are never a worker.
         parallel_seams::is_parallel_worker::set(|| false);
+        pg_locale_seams::collation_collate_is_c::set(|_| Ok(true));
         miscinit_seams::get_user_id::set(|| 10);
         aclchk_seams::pg_class_aclmask::set(|_, _, mask, _| Ok(mask));
         backend_status_seams::pgstat_report_plan_id::set(|_, _| {});

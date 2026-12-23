@@ -79,6 +79,7 @@ fn the_shared_builtin_index_is_built_once_on_unbound_and_never_on_a_session() {
     set_home(true);
     // sharing off first: whatever the first registry build in the process sets up for good lands on the first session,
     // and the second is the plain session the shared ones are compared with
+    guc::store::set_share_builtin_index(false);
     let _ = session(4039);
     let (rose, warm) = session(4040);
     assert!(rose.abs() <= SLACK, "sharing off: nothing is built on UNBOUND: rose {rose}");

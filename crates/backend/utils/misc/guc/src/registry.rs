@@ -140,6 +140,12 @@ impl GucRegistry {
         self.builtins = Some(builtins);
     }
 
+    /// Room for the `n` built-in variables at once: grown a push at a time the values were copied from block to block.
+    pub fn reserve_builtins(&mut self, n: usize) -> PgResult<()> {
+        self.vars.try_reserve_exact(n).map_err(|_| oom())?;
+        self.nondef.try_grow(n).map_err(|_| oom())
+    }
+
     /// The built-in loop's define: with an adopted index the variable's slot is the one the index names (checked in debug
     /// builds) and only its value is built; without one, `define`.
     pub fn define_builtin(&mut self, var: GucVariable) -> PgResult<()> {

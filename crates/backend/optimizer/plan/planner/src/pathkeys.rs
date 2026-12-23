@@ -281,6 +281,30 @@ pub fn make_pathkey_from_sortop<'mcx>(
     .expect("create_it pathkey"))
 }
 
+/// The pathkey of `sortcl` under the C collation.
+pub(crate) fn make_byte_pathkey_for_sortclause<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    sortcl: &SortGroupClause,
+    tlist: &NodeList<'mcx>,
+) -> PgResult<PathKey> {
+    let expr = get_sortgroupclause_expr(sortcl, tlist);
+    let (opfamily, opcintype, _cmptype) = lsyscache::amop::get_ordering_op_properties(sortcl.sortop)?
+        .unwrap_or_else(|| panic!("operator {} is not a valid ordering operator", sortcl.sortop));
+    Ok(make_pathkey_from_sortinfo(
+        run,
+        expr,
+        opfamily,
+        opcintype,
+        types_core::catalog::C_COLLATION_OID,
+        sortcl.reverse_sort,
+        sortcl.nulls_first,
+        sortcl.tleSortGroupRef,
+        &crate::relnode::RELIDS_UNSET,
+        true,
+    )?
+    .expect("create_it pathkey"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_pathkey_from_sortinfo<'mcx>(
     run: &mut PlannerRun<'mcx>,

@@ -55,3 +55,9 @@ upstream.
   rows, even a whole primary key, and puts a Memoize that never hits over
   the lookup. This planner counts every row of the key and leaves the
   Memoize out. The rows are PostgreSQL's.
+- `expected/window-byte-partition.out`. A new spec, so nothing is replaced,
+  but the plans of its first and last pairs of steps are not C PostgreSQL
+  18's. PostgreSQL sorts the input of a window by the locale's rules even
+  where the sort only brings equal keys together. This planner sorts by
+  bytes there. The rows are PostgreSQL's. It needs a server with ICU and
+  the locale `en_US.utf8`.

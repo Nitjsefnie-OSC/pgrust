@@ -69,6 +69,7 @@ copyfuncs = { path = "../../../nodes/copyfuncs" }
 fmgr_core = { path = "../../../utils/fmgr/fmgr_core" }
 types_fmgr = { path = "../../../../_support/types/fmgr" }
 lsyscache = { path = "../../../utils/cache/lsyscache" }
+pg_locale_seams = { path = "../../../utils/adt/pg_locale_seams" }
 pg_depend = { path = "../../../catalog/pg_depend" }
 arrayfuncs = { path = "../../../utils/adt/arrayfuncs" }
 format_type = { path = "../../../utils/adt/format_type" }
@@ -134,7 +135,6 @@ pg_prng = { path = "../../../../common/pg_prng" }
 geqo_nondefault_operators = []
 
 [dev-dependencies]
-pg_locale_seams = { path = "../../../utils/adt/pg_locale_seams" }
 indexcmds_seams = { path = "../../../commands/indexcmds_seams" }
 regex_core = { path = "../../../regex/regex_core" }
 wchar = { path = "../../../../common/wchar" }

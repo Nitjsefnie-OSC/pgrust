@@ -587,6 +587,34 @@ pub(crate) fn make_pathkeys_for_window<'mcx>(
     Ok(window_pathkeys)
 }
 
+/// The window's pathkeys with every text key of its PARTITION BY in byte order, or None when no key changes. Not in
+/// PostgreSQL. A partition needs equal keys side by side, in any order, and under a deterministic collation equal means
+/// the same bytes, so the sort is spared the locale's comparisons.
+fn make_byte_pathkeys_for_window<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    wc_node: Node<'mcx>,
+    tlist: &NodeList<'mcx>,
+) -> PgResult<Option<PgVec<'mcx, PathKey>>> {
+    const TEXT_BTREE_FAM: u32 = 1994;
+    let mut pathkeys = make_pathkeys_for_window(run, wc_node, tlist)?;
+    let mut changed = false;
+    // make_pathkeys_for_window left one partition clause to a pathkey.
+    for (i, n) in wc_node.as_window_clause().expect("WindowClause").partitionClause.iter().enumerate() {
+        let coll = run.root.ec(pathkeys[i].pk_eclass.expect("canonical pathkey has an eclass")).ec_collation;
+        if pathkeys[i].pk_opfamily != TEXT_BTREE_FAM
+            || coll == types_core::InvalidOid
+            || pg_locale_seams::collation_collate_is_c::call(coll)?
+            || !lsyscache::get_collation_isdeterministic(coll)?
+        {
+            continue;
+        }
+        let sgc = n.as_sort_group_clause().expect("SortGroupClause");
+        pathkeys[i] = crate::pathkeys::make_byte_pathkey_for_sortclause(run, sgc, tlist)?;
+        changed = true;
+    }
+    Ok(changed.then_some(pathkeys))
+}
+
 #[cold]
 fn err_0a000(msg: &str, detail: &str) -> Box<types_error::PgError> {
     Box::new(
@@ -647,7 +675,15 @@ pub(crate) fn create_window_paths<'mcx>(
                 input_target,
                 output_target,
                 wflists,
+                false,
             )?;
+        }
+        // Beside the locale's order, which an ORDER BY or a later window may still want: the costs decide.
+        if path_id == cheapest && !is_sorted && presorted == 0 {
+            let (first, tlist) = (run.active_windows[0], run.processed_tlist());
+            if make_byte_pathkeys_for_window(run, first, tlist)?.is_some() {
+                create_one_window_path(run, window_rel, path_id, input_target, output_target, wflists, true)?;
+            }
         }
     }
     crate::pathnode::set_cheapest(run, window_rel)?;
@@ -661,6 +697,7 @@ fn create_one_window_path<'mcx>(
     input_target: PtId,
     output_target: PtId,
     wflists: &WindowFuncLists<'mcx>,
+    partition_by_bytes: bool,
 ) -> PgResult<()> {
     let mcx = run.mcx;
     let mut window_target = input_target;
@@ -669,7 +706,12 @@ fn create_one_window_path<'mcx>(
     let mut topqual: PgVec<'mcx, Node<'mcx>> = PgVec::new_in(mcx);
     for (i, &wc_node) in active.iter().enumerate() {
         let tlist = run.processed_tlist();
-        let window_pathkeys = make_pathkeys_for_window(run, wc_node, tlist)?;
+        let byte_pathkeys =
+            if partition_by_bytes { make_byte_pathkeys_for_window(run, wc_node, tlist)? } else { None };
+        let window_pathkeys = match byte_pathkeys {
+            Some(keys) => keys,
+            None => make_pathkeys_for_window(run, wc_node, tlist)?,
+        };
         let (is_sorted, presorted) = crate::pathkeys::pathkeys_count_contained_in(
             &window_pathkeys,
             &run.root.path(path_id).base().pathkeys,

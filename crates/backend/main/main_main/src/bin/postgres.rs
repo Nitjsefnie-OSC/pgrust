@@ -382,6 +382,13 @@ fn mempolicy_knob_u64(policy: &[u8], knob: &[u8]) -> Option<u64> {
 // before the options are set.
 #[cfg(not(target_family = "wasm"))]
 extern "C" fn tune_allocator() {
+    // Base pages until main reads the host's huge-page policy (`main_main::heap_thp_policy`, which sets the final state): on
+    // a THP=always host the allocator's sparse tables took ~28 MiB of huge pages for a few touched KiB before it.
+    // SAFETY: integer-argument prctl, before any thread exists.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong)
+    };
     // mimalloc v3 mi_option_e (libmimalloc-sys exports no constants for these).
     const ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
     const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;

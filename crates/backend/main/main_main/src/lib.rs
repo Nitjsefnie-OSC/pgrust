@@ -518,6 +518,11 @@ pub fn heap_thp_policy() -> HeapThp {
     #[cfg(target_os = "linux")]
     {
         let policy = linux_heap_thp();
+        // the binary's constructor turned huge pages off for the start: back on where they stay
+        if matches!(policy, HeapThp::HostMadvise | HeapThp::Kept) {
+            // SAFETY: integer-argument prctl; changes only this process's THP policy.
+            unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+        }
         // P6: not while PoolAlloc serves (the pool advises its own superpages; a block's advice would split them)
         if policy != HeapThp::Off && !pool_allocates() {
             let min_mb = std::env::var_os("PGRUST_HEAP_HUGE_MIN_MB").and_then(|v| v.to_str()?.trim().parse::<usize>().ok()).unwrap_or(4);

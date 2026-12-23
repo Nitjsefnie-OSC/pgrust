@@ -1,0 +1,63 @@
+Parsed test spec with 1 sessions
+
+starting permutation: bytes byterows ordered orderrows two tworows
+step bytes: EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM (SELECT id, row_number() OVER (PARTITION BY en ORDER BY id DESC) AS n FROM wb) w WHERE n = 1;
+QUERY PLAN                                                                              
+----------------------------------------------------------------------------------------
+Aggregate                                                                               
+  ->  Subquery Scan on w                                                                
+        Filter: (w.n = 1)                                                               
+        ->  WindowAgg                                                                   
+              Window: w1 AS (PARTITION BY wb.en ORDER BY wb.id ROWS UNBOUNDED PRECEDING)
+              Run Condition: (row_number() OVER w1 <= 1)                                
+              ->  Sort                                                                  
+                    Sort Key: wb.en COLLATE "C", wb.id DESC                             
+                    ->  Seq Scan on wb                                                  
+(9 rows)
+
+step byterows: SELECT count(*), sum(id) FROM (SELECT id, row_number() OVER (PARTITION BY en ORDER BY id DESC) AS n FROM wb) w WHERE n = 1;
+count|    sum
+-----+-------
+ 1251|6568998
+(1 row)
+
+step ordered: EXPLAIN (COSTS OFF) SELECT en, count(*) OVER (PARTITION BY en) FROM wb ORDER BY en;
+QUERY PLAN                        
+----------------------------------
+WindowAgg                         
+  Window: w1 AS (PARTITION BY en) 
+  ->  Sort                        
+        Sort Key: en COLLATE wb_en
+        ->  Seq Scan on wb        
+(5 rows)
+
+step orderrows: SELECT DISTINCT ON (en) en, count(*) OVER (PARTITION BY en) FROM wb ORDER BY en LIMIT 6;
+en   |count
+-----+-----
+a-b0 |    4
+ab0  |    4
+Ab1  |    4
+AB1  |    4
+a-b10|    4
+ab10 |    4
+(6 rows)
+
+step two: EXPLAIN (COSTS OFF) SELECT sum(n), sum(m) FROM (SELECT row_number() OVER (PARTITION BY en ORDER BY id) AS n, count(*) OVER (PARTITION BY en) AS m FROM wb) w;
+QUERY PLAN                                                                              
+----------------------------------------------------------------------------------------
+Aggregate                                                                               
+  ->  WindowAgg                                                                         
+        Window: w2 AS (PARTITION BY wb.en)                                              
+        ->  WindowAgg                                                                   
+              Window: w1 AS (PARTITION BY wb.en ORDER BY wb.id ROWS UNBOUNDED PRECEDING)
+              ->  Sort                                                                  
+                    Sort Key: wb.en COLLATE "C", wb.id                                  
+                    ->  Seq Scan on wb                                                  
+(8 rows)
+
+step tworows: SELECT sum(n), sum(m) FROM (SELECT row_number() OVER (PARTITION BY en ORDER BY id) AS n, count(*) OVER (PARTITION BY en) AS m FROM wb) w;
+   sum|    sum
+------+-------
+513000|1020000
+(1 row)
+

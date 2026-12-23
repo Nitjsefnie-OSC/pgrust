@@ -161,6 +161,10 @@ name = "d2869_depot_cap_lru"
 path = "tests/d2869_depot_cap_lru.rs"
 
 [[test]]
+name = "depot_makes_way"
+path = "tests/depot_makes_way.rs"
+
+[[test]]
 name = "d2894_floor_grow"
 path = "tests/d2894_floor_grow.rs"
 

@@ -1127,8 +1127,9 @@ pub(crate) fn reserved_region(bytes: usize, reserve: usize, w: Option<&mut u64>,
     // a parked reservation first (`take_reserved`: its share's pages resident), its settled hold given back before the
     // charge below; else a fresh one
     let mut parked = crate::park::REGIONS.take_reserved(bytes, reserve);
-    if let Some(b) = parked.as_mut() {
-        b.held = crate::mem::grant::Held::NONE;
+    match parked.as_mut() {
+        Some(b) => b.held = crate::mem::grant::Held::NONE,
+        None => crate::park::REGIONS.make_way(bytes),
     }
     let len = parked.as_ref().map_or(bytes, RegionBuf::len);
     let oom = || Error::OutOfMemory { bytes: len as u64, held: pool.held(), capacity: pool.capacity(), why: None };
@@ -1442,6 +1443,8 @@ fn road_region(bytes: usize, mut w: Option<&mut u64>, stmt: Option<&crate::mem::
             _ if !worker && buf.recharge(stmt, None) => return Some(buf),
             _ => crate::park::REGIONS.put(buf),
         }
+    } else {
+        crate::park::REGIONS.make_way(bytes);
     }
     let w_fits = w.as_deref().is_some_and(|c| *c >= bytes as u64);
     if mempolicy::admit::road(admitted, w_fits, fits_g(bytes as u64)) != Road::PastG {

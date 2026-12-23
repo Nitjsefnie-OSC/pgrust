@@ -392,6 +392,8 @@ pub use mempolicy::keep::REGION_DEPOT_BYTES;
 /// The smallest class (one page); a region asks for its class's size, so any parked region of the class serves it.
 pub const REGION_MIN: usize = 1 << REGION_MIN_SHIFT;
 const REGION_CLASSES: usize = 40 - REGION_MIN_SHIFT;
+/// The least fresh region parked ones make way for (`RegionDepot::make_way`).
+const MAKE_WAY_MIN: usize = 8 << 20;
 
 /// Each class oldest put first (a take removes in place, keeping the order), every region stamped with its put's clock.
 struct Classes {
@@ -403,6 +405,11 @@ impl Classes {
     /// The class whose front (its oldest) region was put least recently, if any region is parked.
     fn oldest(&self) -> Option<usize> {
         (0..REGION_CLASSES).filter_map(|k| self.q[k].front().map(|e| (e.0, k))).min().map(|(_, k)| k)
+    }
+
+    /// The least recently put region of at most `bytes`: its stamp, class and place there.
+    fn oldest_within(&self, bytes: usize) -> Option<(u64, usize, usize)> {
+        (0..REGION_CLASSES).filter_map(|k| self.q[k].iter().position(|e| e.1.len() <= bytes).map(|i| (self.q[k][i].0, k, i))).min()
     }
 
     fn entries(&self) -> usize {
@@ -458,6 +465,7 @@ impl RegionDepot {
             Some(buf) => Ok(buf),
             None => {
                 self.allocs.fetch_add(1, Ordering::Relaxed);
+                self.make_way(region_bytes(bytes));
                 crate::node::uninit_region(region_bytes(bytes), stmt, life)
             }
         }
@@ -593,6 +601,29 @@ impl RegionDepot {
         buf.unparked();
         self.takes.fetch_add(1, Ordering::Relaxed);
         Some(buf)
+    }
+
+    /// A fresh region of `bytes` is about to be mapped since no parked one fits: the least recently put regions drop first, up
+    /// to `bytes` of them in all, so the statement's resident memory stays as it is. They stayed parked beside it: two 64 MiB
+    /// reservations its first sorts had left (no plain ask takes those) were 109 MiB of a statement's 850 at its peak.
+    pub(crate) fn make_way(&self, bytes: usize) {
+        if bytes < MAKE_WAY_MIN {
+            return;
+        }
+        let mut left = bytes;
+        let mut doomed = Vec::new(); // alloc: Cold
+        {
+            let mut classes = self.classes.lock().unwrap_or_else(|p| p.into_inner());
+            // bounded("each turn takes a parked region out of the depot, which its byte cap bounds")
+            while let Some((_, k, i)) = classes.oldest_within(left) {
+                let Some((_, victim)) = classes.q[k].remove(i) else { break };
+                self.bytes.fetch_sub(victim.len(), Ordering::Relaxed);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                left -= victim.len();
+                doomed.push(victim); // alloc: Cold
+            }
+        }
+        drop(doomed);
     }
 
     /// A region whose life ended mid-statement: its charge handed to the pool (G's room back), then parked; dropped without capacity.

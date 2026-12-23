@@ -37,6 +37,7 @@ elog = { path = "../../utils/error/elog" }
 tablecmds_seams = { path = "../tablecmds_seams" }
 foreigncmds_seams = { path = "../foreigncmds_seams" }
 snapmgr = { path = "../../utils/time/snapmgr" }
+tuplesort = { path = "../../utils/sort/tuplesort" }
 statistics = { path = "../../statistics/statistics" }
 bufmgr_seams = { path = "../../storage/buffer/bufmgr_seams" }
 read_stream = { path = "../../storage/aio/read_stream" }

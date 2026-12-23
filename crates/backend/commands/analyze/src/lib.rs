@@ -3080,12 +3080,30 @@ fn compute_scalar_stats<'mcx>(
     if values_cnt > 0 {
         let entry = typcache::lookup_type_cache(stats.attrtypid, typcache::TYPECACHE_CMP_PROC_FINFO)?;
         let collation = stats.attrcollid;
+        // analyze.c:2443 PrepareSortSupportFromOrderingOp: the type's fast
+        // comparator, where it has one of its own; a type C would shim keeps
+        // the call below, whose errors come back as a Result.
+        let ssup = tuplesort::prepare_sort_support_from_ordering_op(
+            stats.extra.ltopr,
+            &tuplesort::SortSupportInit {
+                ssup_collation: collation,
+                ssup_nulls_first: false,
+                ssup_attno: 0,
+            },
+        )?;
+        let fast = match ssup.comparator {
+            tuplesort::SortComparator::Shim(_) | tuplesort::SortComparator::GistOpclass(_) => None,
+            c => Some(c),
+        };
         // Finfo copy: comparators may re-enter typcache (range_cmp fn_extra
         // fill), so the entry's RefCell must stay unborrowed across the call.
         let cmp_finfo = core::cell::RefCell::new(entry.cmp_proc_finfo().clone());
         // Armed with col_mcx: packed by-ref args (short numerics) expand there
         // and die at the per-column reset — C's col_context cadence.
         let cmp = |a: Datum, b: Datum| -> PgResult<core::cmp::Ordering> {
+            if let Some(c) = fast {
+                return Ok(tuplesort::apply_cmp(c, a, b).cmp(&0));
+            }
             let mut finfo = cmp_finfo.borrow_mut();
             // The btree comparison is an fmgr call and can raise mid-sort
             // (e.g. a CHECK_FOR_INTERRUPTS tripping on autovacuum terminate /

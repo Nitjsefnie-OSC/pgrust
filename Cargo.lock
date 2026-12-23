@@ -4222,6 +4222,7 @@ dependencies = [
  "transam_xlog_seams",
  "trigger_seams",
  "tupdesc",
+ "tuplesort",
  "typcache",
  "typcache_seams",
  "types_core",

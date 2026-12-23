@@ -3734,6 +3734,20 @@ fn add_unique_group_var<'mcx>(
     Ok(())
 }
 
+/// Whether the plain NOT NULL columns of `rel` among `nodes` hold every key column of one of its unique indexes.
+fn covers_unique_index<'mcx>(run: &PlannerRun<'mcx>, rel: RelId, nodes: impl Iterator<Item = Node<'mcx>>) -> bool {
+    let r = run.root.rel(rel);
+    let attnos: Vec<i32> = nodes
+        .filter_map(|n| strip_relabel(n).as_var().map(|v| i32::from(v.varattno)))
+        .filter(|&a| crate::relnode::relids_is_member(a, &r.notnullattnums))
+        .collect();
+    r.indexlist.iter().any(|index| {
+        index.unique
+            && (index.indpred.is_empty() || index.predOK.get())
+            && index.indexkeys[..index.nkeycolumns as usize].iter().all(|k| attnos.contains(k))
+    })
+}
+
 fn estimate_num_groups_core<'mcx>(
     run: &mut PlannerRun<'mcx>,
     group_exprs: &[(NodeId, Node<'mcx>)],
@@ -3865,6 +3879,9 @@ fn estimate_num_groups_core<'mcx>(
                 relvars = kept;
             }
         }
+        // Not in PostgreSQL, whose clamp below takes a primary key of several columns for a tenth of the table: a Memoize
+        // keyed on it then looks like nine hits in ten where every lookup misses.
+        let unique = covers_unique_index(run, rel_id, relvars.iter().map(|vi| vi.node));
         for vi in relvars {
             reldistinct *= vi.ndistinct;
             if relmaxndistinct < vi.ndistinct {
@@ -3883,7 +3900,9 @@ fn estimate_num_groups_core<'mcx>(
         };
         if rel_tuples > 0.0 {
             let mut clamp = rel_tuples;
-            if relvarcount > 1 {
+            if unique {
+                reldistinct = rel_tuples;
+            } else if relvarcount > 1 {
                 clamp *= 0.1;
                 if clamp < relmaxndistinct {
                     clamp = relmaxndistinct.min(rel_tuples);

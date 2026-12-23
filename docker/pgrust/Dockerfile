@@ -68,10 +68,13 @@ COPY --from=build /out/bin /usr/local/pgrust/bin
 COPY --chmod=0755 docker/pgrust/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN for b in postgres initdb psql pg_isready; do ln -s /usr/local/pgrust/bin/$b /usr/local/bin/$b; done \
  && /usr/local/bin/postgres --version
-# random_page_cost: the server's default of 4 is a spinning disk's; 2 suits an SSD or a cached database. A cluster takes it at
-# initdb, in its postgresql.conf.
-RUN sed -i 's/^#random_page_cost = 4\.0/random_page_cost = 2.0 /' /usr/local/pgrust/bin/share/postgresql.conf.sample \
- && grep -q '^random_page_cost = 2\.0' /usr/local/pgrust/bin/share/postgresql.conf.sample \
+# random_page_cost, cpu_index_tuple_cost: the server's defaults are a spinning disk's page and a row that costs the same however
+# it is read. On an SSD or a cached database a page costs little more in random order, while a row fetched through an index
+# takes this engine about five times the work of a row of a table scan: a few files' rows come through the index, whole tables
+# do not. A cluster takes both at initdb, in its postgresql.conf.
+RUN sed -i -e 's/^#random_page_cost = 4\.0/random_page_cost = 1.1 /' -e 's/^#cpu_index_tuple_cost = 0\.005/cpu_index_tuple_cost = 0.03  /' /usr/local/pgrust/bin/share/postgresql.conf.sample \
+ && grep -q '^random_page_cost = 1\.1' /usr/local/pgrust/bin/share/postgresql.conf.sample \
+ && grep -q '^cpu_index_tuple_cost = 0\.03' /usr/local/pgrust/bin/share/postgresql.conf.sample \
  && printf '\n# The start-up read of every system catalog into shared buffers (about 20 MiB on a small server); off, the first\n# statements read the pages they need.\npgrust.gravity_prewarm = off\n' >> /usr/local/pgrust/bin/share/postgresql.conf.sample
 
 # RUST_MIN_STACK: the deep-recursion headroom the README asks for on threads; the entrypoint raises

@@ -53,7 +53,7 @@ step explain	{
  EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
  SELECT r.n, f.v, g.v FROM cs_r r JOIN cs_p p ON p.fid = r.fid AND p.ln = r.ln
  JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.fid OFFSET 0) f ON true
- LEFT JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.did OFFSET 0) g ON true ORDER BY r.n DESC LIMIT 5;
+ LEFT JOIN LATERAL (SELECT v FROM cs_f WHERE fid = r.did OFFSET 0) g ON true ORDER BY r.n + p.ln DESC LIMIT 5;
 }
 teardown	{ ROLLBACK; }
 

@@ -1,6 +1,6 @@
 # The ten largest rows of a join: PostgreSQL sorts the driving table before the join only under a Gather Merge. This
 # planner builds no Gather and offers that sort under a row goal, so the join stops after ten rows. Without a LIMIT the
-# sort stays on top.
+# sort stays on top. ANALYZE reads every row: on a sample the order of the two lookups changes from run to run.
 
 setup
 {
@@ -11,6 +11,7 @@ setup
  INSERT INTO se_p SELECT i / 100, i % 100, i / 8.0 FROM generate_series(0, 199999) i;
  INSERT INTO se_m SELECT i, 'm' || i FROM generate_series(0, 3) i;
 }
+setup		{ SET default_statistics_target = 1000; }
 setup		{ VACUUM ANALYZE se_r; }
 setup		{ VACUUM ANALYZE se_p; }
 setup		{ VACUUM ANALYZE se_m; }

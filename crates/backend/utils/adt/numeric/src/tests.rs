@@ -436,8 +436,8 @@ fn sum_accum_integer_equals_limbs() {
     };
     let mut wide = 0;
     for round in 0..3000 {
-        // up to 30 integer and 30 fraction digits: sums that stay an integer and sums that leave it midway
-        let (ip, fp) = (1 + next(1 + round / 100), next(1 + round / 100));
+        // up to 50 integer and 50 fraction digits: sums that stay an integer and sums that leave it midway
+        let (ip, fp) = (1 + next(1 + round / 60), next(1 + round / 60));
         let vals: Vec<String> = (0..1 + next(12))
             .map(|_| {
                 let sign = if next(2) == 0 { "-" } else { "" };

@@ -1399,9 +1399,7 @@ fn numeric_agg_serialize_round_trip() {
         buf.append_bytes(&bytes).unwrap();
         let mut back = numeric_agg_state_deserialize(&mut buf, mcx, with_sum_x2).unwrap();
         assert_eq!(back.n, state.n);
-        assert_eq!(back.nan_count, 1);
-        assert_eq!(back.pinf_count, 1);
-        assert_eq!(back.ninf_count, 1);
+        assert_eq!(back.special_counts(), [1, 1, 1]);
         assert_eq!(back.max_scale, state.max_scale);
         assert_eq!(back.max_scale_count, state.max_scale_count);
         assert_eq!(serialize_numeric_state(&mut back, with_sum_x2), bytes);

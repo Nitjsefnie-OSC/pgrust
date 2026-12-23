@@ -19,8 +19,8 @@ pub struct NumericSumAccum {
     dscale: i32,
     num_uncarried: i32,
     have_carry_space: bool,
-    pos_digits: *mut i32,
-    neg_digits: *mut i32,
+    /// The positive inputs' `ndigits` limbs, then the negative ones', in one block.
+    digits: *mut i32,
 }
 
 const _: () = assert!(!core::mem::needs_drop::<NumericSumAccum>());
@@ -51,8 +51,7 @@ impl NumericSumAccum {
             dscale: 0,
             num_uncarried: 0,
             have_carry_space: false,
-            pos_digits: core::ptr::null_mut(),
-            neg_digits: core::ptr::null_mut(),
+            digits: core::ptr::null_mut(),
         }
     }
 
@@ -61,9 +60,9 @@ impl NumericSumAccum {
         if self.ndigits == 0 {
             return &mut [];
         }
-        // SAFETY: non-zero ndigits implies live same-arena buffers of that
+        // SAFETY: non-zero ndigits implies a live same-arena block of twice that
         // length (alloc_zeroed_digits in rescale); sole access path.
-        unsafe { core::slice::from_raw_parts_mut(self.pos_digits, self.ndigits as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.digits, self.ndigits as usize) }
     }
 
     #[inline]
@@ -72,7 +71,7 @@ impl NumericSumAccum {
             return &mut [];
         }
         // SAFETY: as `pos`.
-        unsafe { core::slice::from_raw_parts_mut(self.neg_digits, self.ndigits as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.digits.add(self.ndigits as usize), self.ndigits as usize) }
     }
 
     pub fn reset(&mut self) {
@@ -113,12 +112,8 @@ impl NumericSumAccum {
         debug_assert!(ndigits == 0 || (self.pos()[0] == 0 && self.neg()[0] == 0));
 
         let mut spilled = false;
-        for digits in [self.pos_digits, self.neg_digits] {
-            if ndigits == 0 {
-                break;
-            }
-            // SAFETY: as `pos` — live same-arena buffers of ndigits length.
-            let digits = unsafe { core::slice::from_raw_parts_mut(digits, ndigits) };
+        for sign in 0..2 {
+            let digits = if sign == 0 { self.pos() } else { self.neg() };
             let mut newdig = 0i32;
             let mut carry = 0i32;
             for i in (0..ndigits).rev() {
@@ -165,31 +160,25 @@ impl NumericSumAccum {
         if accum_ndigits != old_ndigits || accum_weight != old_weight {
             let weightdiff = (accum_weight - old_weight) as usize;
 
-            let new_pos = alloc_zeroed_digits(mcx, accum_ndigits as usize)?;
-            let new_neg = alloc_zeroed_digits(mcx, accum_ndigits as usize)?;
+            let new = alloc_zeroed_digits(mcx, 2 * accum_ndigits as usize)?;
             if old_ndigits > 0 {
-                // SAFETY: fresh buffers of accum_ndigits >= weightdiff +
-                // old_ndigits slots; the old pair was allocated from this
+                let old_n = old_ndigits as usize;
+                // SAFETY: a fresh block of twice accum_ndigits >= weightdiff +
+                // old_ndigits slots; the old block was allocated from this
                 // same context by alloc_zeroed_digits and is not read again.
                 unsafe {
+                    core::ptr::copy_nonoverlapping(self.digits, new.add(weightdiff), old_n);
                     core::ptr::copy_nonoverlapping(
-                        self.pos_digits,
-                        new_pos.add(weightdiff),
-                        old_ndigits as usize,
+                        self.digits.add(old_n),
+                        new.add(accum_ndigits as usize + weightdiff),
+                        old_n,
                     );
-                    core::ptr::copy_nonoverlapping(
-                        self.neg_digits,
-                        new_neg.add(weightdiff),
-                        old_ndigits as usize,
-                    );
-                    let old = core::alloc::Layout::array::<i32>(old_ndigits as usize)
+                    let old = core::alloc::Layout::array::<i32>(2 * old_n)
                         .expect("digit buffer layout");
-                    mcx.deallocate(core::ptr::NonNull::new_unchecked(self.pos_digits.cast()), old);
-                    mcx.deallocate(core::ptr::NonNull::new_unchecked(self.neg_digits.cast()), old);
+                    mcx.deallocate(core::ptr::NonNull::new_unchecked(self.digits.cast()), old);
                 }
             }
-            self.pos_digits = new_pos;
-            self.neg_digits = new_neg;
+            self.digits = new;
 
             self.weight = accum_weight;
             self.ndigits = accum_ndigits;
@@ -248,20 +237,12 @@ impl NumericSumAccum {
     /// C `accum_sum_copy`.
     pub fn copy_from(&mut self, mcx: Mcx<'_>, src: &mut NumericSumAccum) -> PgResult<()> {
         let n = src.ndigits as usize;
+        self.digits = core::ptr::null_mut();
         if n > 0 {
-            let pos = alloc_zeroed_digits(mcx, n)?;
-            let neg = alloc_zeroed_digits(mcx, n)?;
-            // SAFETY: fresh n-slot buffers; src buffers live per the arena
+            self.digits = alloc_zeroed_digits(mcx, 2 * n)?;
+            // SAFETY: a fresh 2n-slot block; src's block lives per the arena
             // contract.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.pos_digits, pos, n);
-                core::ptr::copy_nonoverlapping(src.neg_digits, neg, n);
-            }
-            self.pos_digits = pos;
-            self.neg_digits = neg;
-        } else {
-            self.pos_digits = core::ptr::null_mut();
-            self.neg_digits = core::ptr::null_mut();
+            unsafe { core::ptr::copy_nonoverlapping(src.digits, self.digits, 2 * n) };
         }
         self.num_uncarried = src.num_uncarried;
         self.ndigits = src.ndigits;
@@ -269,40 +250,6 @@ impl NumericSumAccum {
         self.dscale = src.dscale;
         self.have_carry_space = src.have_carry_space;
         Ok(())
-    }
-
-    /// Bytes of both digit buffers (pos + neg), 0 when empty.
-    pub fn digits_bytes(&self) -> usize {
-        2 * self.ndigits.max(0) as usize * core::mem::size_of::<i32>()
-    }
-
-    /// Field clone with the digit buffers copied to `dst` (pos first, then
-    /// neg) — the handed-table relocation of a state out of its arena.
-    ///
-    /// # Safety
-    /// `dst` is 4-aligned with [`Self::digits_bytes`] bytes writable, and the
-    /// source buffers are live per the arena contract.
-    pub unsafe fn relocated_into(&self, dst: *mut i32) -> NumericSumAccum {
-        let n = self.ndigits.max(0) as usize;
-        let (pos, neg) = if n > 0 {
-            // SAFETY: caller contract — dst holds 2n slots, sources live.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.pos_digits, dst, n);
-                core::ptr::copy_nonoverlapping(self.neg_digits, dst.add(n), n);
-            }
-            (dst, unsafe { dst.add(n) })
-        } else {
-            (core::ptr::null_mut(), core::ptr::null_mut())
-        };
-        NumericSumAccum {
-            ndigits: self.ndigits,
-            weight: self.weight,
-            dscale: self.dscale,
-            num_uncarried: self.num_uncarried,
-            have_carry_space: self.have_carry_space,
-            pos_digits: pos,
-            neg_digits: neg,
-        }
     }
 
     /// C `accum_sum_combine`.
@@ -313,68 +260,96 @@ impl NumericSumAccum {
     }
 }
 
+/// C's NumericAggState, 64 bytes where C's is 136: a grouped sum keeps one a
+/// group, and few read what `Rare` holds.
 pub struct NumericAggState {
-    pub calc_sum_x2: bool,
     pub n: i64,
     pub sum_x: NumericSumAccum,
-    pub sum_x2: NumericSumAccum,
-    pub max_scale: i32,
     pub max_scale_count: i64,
-    pub nan_count: i64,
-    pub pinf_count: i64,
-    pub ninf_count: i64,
+    pub max_scale: i32,
+    pub calc_sum_x2: bool,
+    /// In the state's own agg context, made at the first use; null: all zero.
+    rare: *mut Rare,
 }
 
-const _: () = assert!(!core::mem::needs_drop::<NumericAggState>());
+/// The sum of squares (`calc_sum_x2`: variance and stddev) and the NaN,
+/// +infinity and -infinity inputs' counts.
+#[derive(Default)]
+struct Rare {
+    sum_x2: NumericSumAccum,
+    nan_count: i64,
+    pinf_count: i64,
+    ninf_count: i64,
+}
+
+const _: () = assert!(!core::mem::needs_drop::<NumericAggState>() && !core::mem::needs_drop::<Rare>());
+const _: () = assert!(core::mem::size_of::<NumericAggState>() == 64);
 
 impl NumericAggState {
     pub fn new(calc_sum_x2: bool) -> NumericAggState {
         NumericAggState {
-            calc_sum_x2,
             n: 0,
             sum_x: NumericSumAccum::new(),
-            sum_x2: NumericSumAccum::new(),
-            max_scale: 0,
             max_scale_count: 0,
-            nan_count: 0,
-            pinf_count: 0,
-            ninf_count: 0,
+            max_scale: 0,
+            calc_sum_x2,
+            rare: core::ptr::null_mut(),
+        }
+    }
+
+    fn rare(&self) -> Option<&Rare> {
+        // SAFETY: null or `rare_mut`'s block, live as long as the state.
+        unsafe { self.rare.as_ref() }
+    }
+
+    fn rare_mut(&mut self, mcx: Mcx<'_>) -> PgResult<&mut Rare> {
+        if self.rare.is_null() {
+            let layout = core::alloc::Layout::new::<Rare>();
+            let p = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?.cast::<Rare>();
+            // SAFETY: a fresh allocation of the exact layout.
+            unsafe { p.write(Rare::default()) };
+            self.rare = p.as_ptr();
+        }
+        // SAFETY: as `rare`; reached through the state alone.
+        Ok(unsafe { &mut *self.rare })
+    }
+
+    /// The NaN, +infinity and -infinity inputs so far.
+    pub fn special_counts(&self) -> [i64; 3] {
+        self.rare().map_or([0; 3], |r| [r.nan_count, r.pinf_count, r.ninf_count])
+    }
+
+    fn add_special_counts(&mut self, mcx: Mcx<'_>, by: [i64; 3]) -> PgResult<()> {
+        if by != [0; 3] {
+            let r = self.rare_mut(mcx)?;
+            r.nan_count += by[0];
+            r.pinf_count += by[1];
+            r.ninf_count += by[2];
+        }
+        Ok(())
+    }
+
+    fn finalize_x2(&mut self, result: &mut NumericVar) {
+        // SAFETY: as `rare_mut`.
+        match unsafe { self.rare.as_mut() } {
+            Some(r) => r.sum_x2.finalize(result),
+            None => NumericSumAccum::new().finalize(result),
         }
     }
 
     pub fn total_count(&self) -> i64 {
-        self.n + self.nan_count + self.pinf_count + self.ninf_count
+        self.n + self.special_counts().iter().sum::<i64>()
     }
+}
 
-    /// Digit-buffer bytes a [`Self::relocated_into`] copy needs.
-    pub fn digits_bytes(&self) -> usize {
-        self.sum_x.digits_bytes() + self.sum_x2.digits_bytes()
-    }
-
-    /// Field clone with all digit buffers copied to `digits` (sum_x's pair
-    /// first) — the handed-table relocation of a state out of its arena.
-    ///
-    /// # Safety
-    /// `digits` is 4-aligned with [`Self::digits_bytes`] bytes writable, and
-    /// the source buffers are live per the arena contract.
-    pub unsafe fn relocated_into(&self, digits: *mut i32) -> NumericAggState {
-        // SAFETY: caller contract, split across the two accumulators.
-        let (sum_x, sum_x2) = unsafe {
-            let sum_x = self.sum_x.relocated_into(digits);
-            let x2_dst = digits.add(2 * self.sum_x.ndigits.max(0) as usize);
-            (sum_x, self.sum_x2.relocated_into(x2_dst))
-        };
-        NumericAggState {
-            calc_sum_x2: self.calc_sum_x2,
-            n: self.n,
-            sum_x,
-            sum_x2,
-            max_scale: self.max_scale,
-            max_scale_count: self.max_scale_count,
-            nan_count: self.nan_count,
-            pinf_count: self.pinf_count,
-            ninf_count: self.ninf_count,
-        }
+/// The three counts one special input `val` moves by `by`.
+fn special(val: Num<'_>, by: i64) -> [i64; 3] {
+    if val.is_pinf() {
+        [0, by, 0]
+    } else if val.is_ninf() {
+        [0, 0, by]
+    } else {
+        [by, 0, 0]
     }
 }
 
@@ -385,13 +360,7 @@ pub fn do_numeric_accum(
     newval: Num<'_>,
 ) -> PgResult<()> {
     if newval.is_special() {
-        if newval.is_pinf() {
-            state.pinf_count += 1;
-        } else if newval.is_ninf() {
-            state.ninf_count += 1;
-        } else {
-            state.nan_count += 1;
-        }
+        state.add_special_counts(mcx, special(newval, 1))?;
         return Ok(());
     }
 
@@ -410,7 +379,7 @@ pub fn do_numeric_accum(
         mul_var(x, x, &mut x2, x.dscale * 2);
         state.n += 1;
         state.sum_x.add(mcx, x)?;
-        state.sum_x2.add(mcx, x2.view())?;
+        state.rare_mut(mcx)?.sum_x2.add(mcx, x2.view())?;
     } else {
         state.n += 1;
         state.sum_x.add(mcx, x)?;
@@ -425,13 +394,7 @@ pub fn do_numeric_discard(
     newval: Num<'_>,
 ) -> PgResult<bool> {
     if newval.is_special() {
-        if newval.is_pinf() {
-            state.pinf_count -= 1;
-        } else if newval.is_ninf() {
-            state.ninf_count -= 1;
-        } else {
-            state.nan_count -= 1;
-        }
+        state.add_special_counts(mcx, special(newval, -1))?;
         return Ok(true);
     }
 
@@ -470,13 +433,13 @@ pub fn do_numeric_discard(
         if let Some(x2) = x2 {
             let mut v = x2.view();
             v.sign = NUMERIC_NEG;
-            state.sum_x2.add(mcx, v)?;
+            state.rare_mut(mcx)?.sum_x2.add(mcx, v)?;
         }
     } else {
         debug_assert_eq!(state.n, 0);
         state.sum_x.reset();
         if state.calc_sum_x2 {
-            state.sum_x2.reset();
+            state.rare_mut(mcx)?.sum_x2.reset();
         }
     }
 
@@ -521,14 +484,14 @@ pub fn numeric_agg_state_serialize(
     state.sum_x.finalize(&mut tmp);
     numericvar_serialize(buf, tmp.view())?;
     if with_sum_x2 {
-        state.sum_x2.finalize(&mut tmp);
+        state.finalize_x2(&mut tmp);
         numericvar_serialize(buf, tmp.view())?;
     }
     pqformat::pq_sendint32(buf, state.max_scale as u32)?;
     pqformat::pq_sendint64(buf, state.max_scale_count as u64)?;
-    pqformat::pq_sendint64(buf, state.nan_count as u64)?;
-    pqformat::pq_sendint64(buf, state.pinf_count as u64)?;
-    pqformat::pq_sendint64(buf, state.ninf_count as u64)?;
+    for count in state.special_counts() {
+        pqformat::pq_sendint64(buf, count as u64)?;
+    }
     Ok(())
 }
 
@@ -548,13 +511,15 @@ pub fn numeric_agg_state_deserialize(
     result.sum_x.add(mcx, tmp.view())?;
     if with_sum_x2 {
         numericvar_deserialize(buf, &mut tmp)?;
-        result.sum_x2.add(mcx, tmp.view())?;
+        result.rare_mut(mcx)?.sum_x2.add(mcx, tmp.view())?;
     }
     result.max_scale = pqformat::pq_getmsgint(buf, 4)? as i32;
     result.max_scale_count = pqformat::pq_getmsgint64(buf)?;
-    result.nan_count = pqformat::pq_getmsgint64(buf)?;
-    result.pinf_count = pqformat::pq_getmsgint64(buf)?;
-    result.ninf_count = pqformat::pq_getmsgint64(buf)?;
+    let mut counts = [0i64; 3];
+    for count in &mut counts {
+        *count = pqformat::pq_getmsgint64(buf)?;
+    }
+    result.add_special_counts(mcx, counts)?;
     pqformat::pq_getmsgend(buf)?;
     Ok(result)
 }
@@ -568,9 +533,7 @@ pub fn numeric_agg_combine(
     with_sum_x2: bool,
 ) -> PgResult<()> {
     state1.n += state2.n;
-    state1.nan_count += state2.nan_count;
-    state1.pinf_count += state2.pinf_count;
-    state1.ninf_count += state2.ninf_count;
+    state1.add_special_counts(mcx, state2.special_counts())?;
     if state2.n > 0 {
         if state2.max_scale > state1.max_scale {
             state1.max_scale = state2.max_scale;
@@ -580,7 +543,8 @@ pub fn numeric_agg_combine(
         }
         state1.sum_x.combine(mcx, &mut state2.sum_x)?;
         if with_sum_x2 {
-            state1.sum_x2.combine(mcx, &mut state2.sum_x2)?;
+            let sum_x2 = &mut state2.rare_mut(mcx)?.sum_x2;
+            state1.rare_mut(mcx)?.sum_x2.combine(mcx, sum_x2)?;
         }
     }
     Ok(())
@@ -595,14 +559,13 @@ pub fn numeric_agg_copy(
     with_sum_x2: bool,
 ) -> PgResult<()> {
     dst.n = src.n;
-    dst.nan_count = src.nan_count;
-    dst.pinf_count = src.pinf_count;
-    dst.ninf_count = src.ninf_count;
+    dst.add_special_counts(mcx, src.special_counts())?;
     dst.max_scale = src.max_scale;
     dst.max_scale_count = src.max_scale_count;
     dst.sum_x.copy_from(mcx, &mut src.sum_x)?;
     if with_sum_x2 {
-        dst.sum_x2.copy_from(mcx, &mut src.sum_x2)?;
+        let sum_x2 = &mut src.rare_mut(mcx)?.sum_x2;
+        dst.rare_mut(mcx)?.sum_x2.copy_from(mcx, sum_x2)?;
     }
     Ok(())
 }
@@ -623,13 +586,14 @@ pub fn numeric_sum(state: Option<&mut NumericAggState>) -> PgResult<Option<Numer
         return Ok(None);
     }
 
-    if state.nan_count > 0 || (state.pinf_count > 0 && state.ninf_count > 0) {
+    let [nan, pinf, ninf] = state.special_counts();
+    if nan > 0 || (pinf > 0 && ninf > 0) {
         return Ok(Some(NumericImage::nan()));
     }
-    if state.pinf_count > 0 {
+    if pinf > 0 {
         return Ok(Some(NumericImage::pinf()));
     }
-    if state.ninf_count > 0 {
+    if ninf > 0 {
         return Ok(Some(NumericImage::ninf()));
     }
 
@@ -645,13 +609,14 @@ pub fn numeric_avg(state: Option<&mut NumericAggState>) -> PgResult<Option<Numer
         return Ok(None);
     }
 
-    if state.nan_count > 0 || (state.pinf_count > 0 && state.ninf_count > 0) {
+    let [nan, pinf, ninf] = state.special_counts();
+    if nan > 0 || (pinf > 0 && ninf > 0) {
         return Ok(Some(NumericImage::nan()));
     }
-    if state.pinf_count > 0 {
+    if pinf > 0 {
         return Ok(Some(NumericImage::pinf()));
     }
-    if state.ninf_count > 0 {
+    if ninf > 0 {
         return Ok(Some(NumericImage::ninf()));
     }
 
@@ -726,14 +691,14 @@ pub fn numeric_stddev_internal(
     }
 
     // Any NaN or infinity input produces NaN output (C float8 analogy).
-    if state.nan_count > 0 || state.pinf_count > 0 || state.ninf_count > 0 {
+    if state.special_counts().iter().any(|&c| c > 0) {
         return Ok(Some(NumericImage::nan()));
     }
 
     let mut vsum_x = NumericVar::new();
     let mut vsum_x2 = NumericVar::new();
     state.sum_x.finalize(&mut vsum_x);
-    state.sum_x2.finalize(&mut vsum_x2);
+    state.finalize_x2(&mut vsum_x2);
     Ok(Some(stddev_from_sums(
         state.n, &vsum_x, vsum_x2, variance, sample,
     )?))

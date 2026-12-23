@@ -143,6 +143,9 @@ pub fn pipeline_kind_scope(program: &gravity_program::Program, p: usize) -> meml
     memledger::with_kind(pipeline_kind(program, p))
 }
 
+/// The least touched bytes of a dropped pool reservation whose pages go back to the OS at once.
+const GIVE_NOW_MIN: usize = 32 << 20;
+
 impl Drop for RegionBuf {
     fn drop(&mut self) {
         if self.len != 0 {
@@ -154,6 +157,11 @@ impl Drop for RegionBuf {
                 // pagepool P3: off its owner first, then the block back to the pool whole (warm; its dead runs live again
                 // there); never the reaper's
                 crate::mem::resident::unregister(self.res);
+                // a finished step's large reservation: the steps after it grow inside reservations of their own, laid
+                // before it ended, so its pages would stay beside theirs until the pool's decay
+                if self.is_reserved() && self.len + self.committed >= GIVE_NOW_MIN {
+                    dontneed(self.ptr.as_ptr(), self.len + self.committed);
+                }
                 drop(core::mem::replace(&mut self.charge, memledger::Charge::NONE));
                 // SAFETY: the pool block or span `pool_alloc` / `pool_reserved` took, given back once by its only owner
                 unsafe { pagepool::give(self.ptr, self.reserve) };
@@ -812,6 +820,7 @@ impl RegionBuf {
     /// stays the bytes committed.
     pub(crate) fn commit(&mut self, bytes: usize, held: crate::mem::grant::Held) -> bool {
         debug_assert!(self.len + self.committed + bytes <= self.reserve, "a commit within the reservation");
+        crate::park::REGIONS.make_way(bytes);
         let end = self.len + self.committed + bytes;
         if self.pool {
             // pagepool P3: what `give_back_committed` / `give_back_past` / `uncommit` gave dead, live before it is written

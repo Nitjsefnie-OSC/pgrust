@@ -392,7 +392,7 @@ pub use mempolicy::keep::REGION_DEPOT_BYTES;
 /// The smallest class (one page); a region asks for its class's size, so any parked region of the class serves it.
 pub const REGION_MIN: usize = 1 << REGION_MIN_SHIFT;
 const REGION_CLASSES: usize = 40 - REGION_MIN_SHIFT;
-/// The least fresh region parked ones make way for (`RegionDepot::make_way`).
+/// The least fresh region, or growth of one in place, parked ones make way for (`RegionDepot::make_way`).
 const MAKE_WAY_MIN: usize = 8 << 20;
 
 /// Each class oldest put first (a take removes in place, keeping the order), every region stamped with its put's clock.
@@ -603,7 +603,7 @@ impl RegionDepot {
         Some(buf)
     }
 
-    /// A fresh region of `bytes` is about to be mapped since no parked one fits: the least recently put regions drop first, up
+    /// A fresh region of `bytes` is about to be mapped since no parked one fits, or one grows by them in place: the least recently put regions drop first, up
     /// to `bytes` of them in all, so the statement's resident memory stays as it is. They stayed parked beside it: two 64 MiB
     /// reservations its first sorts had left (no plain ask takes those) were 109 MiB of a statement's 850 at its peak.
     pub(crate) fn make_way(&self, bytes: usize) {

@@ -455,6 +455,7 @@ fn run_producer_now(entry: &mut gravity_driver::Entry, exec: &mut Exec, binding:
             return entry.defer_failed(exec, binding, merge, p, e).or_else(|e| entry.defer_fed(exec, binding, &|q| plan.merge_for(q), p, e));
         }
         // M7 L3b: a site-less producer (the drain pipe under a fold) owns and finishes its one partial as the width-1 arm below does
+        plan.drained(program, p);
         return finish_single(entry, exec, binding, merge, p, slot);
     }
     let ran: gravity_driver::Result<()> = 'run: {
@@ -514,6 +515,7 @@ fn run_producer_now(entry: &mut gravity_driver::Entry, exec: &mut Exec, binding:
         return entry.defer_failed(exec, binding, merge, p, e).or_else(|e| entry.defer_fed(exec, binding, &|q| plan.merge_for(q), p, e));
     }
     // op 14, fed (V4R-89): a feeder's merge raising in its finish (an aggregate's combine) is held as its run's error
+    plan.drained(program, p);
     if let Some(slot) = pipe.produces() {
         if let Err(e) = finish_single(entry, exec, binding, merge, p, slot) {
             return entry.defer_fed(exec, binding, &|q| plan.merge_for(q), p, e);

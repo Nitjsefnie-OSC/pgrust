@@ -37,7 +37,7 @@ pub struct Cte;
 /// The object's words: the head, then the address of its state.
 pub(crate) const WORDS: usize = core::mem::size_of::<abi::Head>() / 8 + 1;
 /// The proto's `arg` bit (lowerv4 nest/cte.rs `DRAIN`): a data-modifying CTE, drained at the statement's end.
-const DRAIN: u64 = 1 << 32;
+pub(crate) const DRAIN: u64 = 1 << 32;
 
 pub(crate) struct CteRt {
     /// The pulled set in program order: the CTE's pipeline last.

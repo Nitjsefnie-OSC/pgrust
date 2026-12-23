@@ -1223,6 +1223,10 @@ impl Plan for RunnerPlan {
         self.v4.drain_at_end()
     }
 
+    fn drained(&self, program: &Program, pipeline: usize) {
+        self.v4.drained(program, pipeline)
+    }
+
     /// D2289: a rerun set's re-open to the v4 protocols (the hosted aggregate arena's reset).
     fn reopen(&self, members: &[u16]) -> gravity_driver::Result<()> {
         // D2736: a re-opened pulled pipeline evaluates its late key words again at its next pull (PG's rescan)

@@ -581,6 +581,8 @@ pub trait Plan {
     fn after_pipeline(&self, _pipeline: usize, _exec: &mut Exec) -> Result<()> {
         Ok(())
     }
+    /// `pipeline` read its last source row on the leader and its breaker is about to finish: what only it still read may go.
+    fn drained(&self, _program: &gravity_program::Program, _pipeline: usize) {}
     /// D899: `pipeline`'s late key words evaluated now, as (word, value, null byte): PostgreSQL's runtime keys, evaluated
     /// at their scan's first pull (`run_with_late` calls it as the pipeline starts, never for one the runner skips).
     fn late_words(&self, _pipeline: usize) -> Result<LateWords> {
@@ -1308,6 +1310,7 @@ unsafe fn run_arm_now<D: AsDerive + ?Sized>(entry: &mut Entry, exec: &mut Exec, 
                 // fit that table) scatters the partial whole and the seal finds the region empty
                 // D393b: an arm that continues its union's run folds only (end_claims scatters a spilling end's records)
                 let cont = exec.node().arm_continues(p);
+                plan.drained(&program, p);
                 let fin: Result<()> = 'fin: {
                     let Some(slot) = pipe.produces().filter(|_| !cont) else { break 'fin Ok(()) };
                     // D292: a slot no claim reached is opened before the merge touches it
@@ -1369,6 +1372,7 @@ unsafe fn run_arm_now<D: AsDerive + ?Sized>(entry: &mut Entry, exec: &mut Exec, 
             };
             if let Some(slot) = pipe.produces().filter(|_| !held && !exec.node().arm_continues(p)) { // finishes like the serial arm; a keyed site-less producer owns by index first (D109); an arm that continues its run folds only (D393b)
                 let merge = plan.merge_for(p);
+                plan.drained(&program, p);
                 if let Some(pbits) = entry.owner_bits_of(exec, p, merge) {
                     // SAFETY: this call's contract; the borrow ends with the owners (no nested run)
                     if !own_run_end(entry, exec, binding, unsafe { (*derive).as_derive() }, pool, plan, (p, legs), merge)? {

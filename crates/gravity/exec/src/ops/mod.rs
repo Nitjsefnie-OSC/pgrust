@@ -129,8 +129,9 @@ pub mod ask {
     pub const LATE: u16 = 1 << 9;
     pub const PRUNED: u16 = 1 << 10;
     pub const REOPEN: u16 = 1 << 11;
+    pub const DRAINED: u16 = 1 << 12;
     pub const NONE: u16 = 0;
-    pub const ALL: u16 = (1 << 12) - 1;
+    pub const ALL: u16 = (1 << 13) - 1;
 }
 
 /// memsig E-pub: a list of lives in one block on its maker's owner: exec's prepare makes it with `Prepare::charged_vec`,
@@ -202,6 +203,9 @@ pub trait Live {
     fn reopen(&self, _members: &[u16]) -> PgResult<()> {
         Ok(())
     }
+    /// A top-level pipeline's reads just ended (`State::drained`): a protocol holding the rows of a pipeline `done` answers
+    /// true for gives their memory back; no reader is left.
+    fn drained(&self, _done: &dyn Fn(usize) -> bool) {}
 }
 
 /// The milestone implementation of `kind`, if it has landed.
@@ -313,6 +317,34 @@ impl State {
     /// D2289: every protocol's re-open of the rerun set `members`, in declaration order; the first error stops.
     pub fn reopen(&self, members: &[u16]) -> PgResult<()> {
         self.asked(ask::REOPEN).try_for_each(|l| l.reopen(members))
+    }
+
+    /// Pipeline `p` read its last source row, its breaker not yet finished: every store no later pipeline reads is given
+    /// back (`Live::drained`), before the finish takes memory of its own. An on-demand pipeline's end says nothing: its
+    /// readers may run it, or another, again.
+    pub fn drained(&self, program: &Program, p: usize) {
+        if self.answered(ask::DRAINED) && self.runs_in(program, p) == Some(p) {
+            let done = |k: usize| self.read_until(program, k) == Some(p);
+            self.asked(ask::DRAINED).for_each(|l| l.drained(&done));
+        }
+    }
+
+    /// The last top-level pipeline whose run reads what pipeline `q` produces; `None`: no reader, or one whose runs are not
+    /// known (an InitPlan's, a lazy set's).
+    fn read_until(&self, program: &Program, q: usize) -> Option<usize> {
+        stack_depth_core::check_stack_depth_or_panic();
+        program.consumers_of(gravity_program::LifeId(q as u16)).map(|r| self.runs_in(program, r)).try_fold(None, |m, r| r.map(|r| m.max(Some(r)))).flatten()
+    }
+
+    /// The top-level pipeline during whose run pipeline `r` runs: itself, else its rerun set's owner's, its waiting probe's
+    /// (a lazy build), or its pulled set's last reader's. Each step goes to a later pipeline, so the walk ends.
+    fn runs_in(&self, program: &Program, r: usize) -> Option<usize> {
+        let host = self.rerun_owner(r).or_else(|| usize::try_from(program.pipelines[r].lazy_for).ok());
+        match host {
+            Some(h) => (h > r && h < program.pipelines.len()).then(|| self.runs_in(program, h)).flatten(),
+            None if self.deferred(r) => self.read_until(program, r),
+            None => Some(r),
+        }
     }
 
     /// M8 (RT-1): whether any protocol runs `pipeline` only on demand.
@@ -443,6 +475,53 @@ pub fn nested_members(program: &Program, sections: bool) -> Vec<bool> {
         if !grew {
             return nested;
         }
+    }
+}
+
+#[cfg(test)]
+mod drained_tests {
+    use super::*;
+    use gravity_abi::breaker::{Breaker, BreakerKind};
+    use gravity_program::{Arena, Code, End, Layout, Pipeline, SiteDesc, WritePlan};
+
+    /// An on-demand set: its members, and the owner of a rerun set.
+    struct Set(Vec<usize>, Option<usize>); // alloc: Cold
+    impl Live for Set {
+        fn answers(&self) -> u16 {
+            ask::DEFERRED | ask::RERUN_OWNER
+        }
+        fn deferred(&self, p: usize) -> bool {
+            self.0.contains(&p)
+        }
+        fn rerun_owner(&self, p: usize) -> Option<usize> {
+            self.1.filter(|_| self.0.contains(&p))
+        }
+    }
+
+    /// Pipeline 0's store read by 1 and by 2, 1 read by 3, 2 and 3 by 4, 4 by the sink; `lazy`: 1 is 3's lazy build.
+    fn until(sets: Vec<Set>, lazy: bool) -> Option<usize> { // alloc: Cold
+        let st = Arena::new(1 << 16);
+        let sites = [SiteDesc::range_source(st.handle(), 7, &[1])];
+        let layout = Layout { nsites: 1, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
+        let agg = |s| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, 64).in_slot(s));
+        let one = Pipeline { lazy_for: if lazy { 3 } else { -1 }, ..Pipeline::eligible(0, agg(1), 10).consuming(&[0]) };
+        let read = Pipeline::serial(-1, End::Sink, gravity_program::Reason::NoDrivingSite).consuming(&[4]);
+        let pipes = [Pipeline::eligible(0, agg(0), 10), one, Pipeline::eligible(0, agg(2), 10).consuming(&[0]), Pipeline::eligible(0, agg(3), 10).consuming(&[1]), Pipeline::eligible(0, agg(4), 10).consuming(&[2, 3]), read];
+        let p = gravity_program::Program::with_pipelines(layout, &sites, &[], WritePlan::SELECT, pipes.map(|p| (p, Code::hand(super::ctescan::raw::test_noop))));
+        let mut s = State::default();
+        s.asks.with_vec(|v| v.extend(sets.iter().map(|l| l.answers()))); // alloc: Cold
+        s.lives.with_vec(|v| v.extend(sets.into_iter().map(|l| Box::new(l) as Box<dyn Live>))); // alloc: Cold
+        s.read_until(&p, 0)
+    }
+
+    #[test]
+    fn a_store_is_read_until_the_last_top_level_pipeline_that_runs_a_reader() {
+        assert_eq!(until(vec![], false), Some(2), "both readers in program order"); // alloc: Cold
+        assert_eq!(until(vec![], true), Some(3), "a lazy build runs in its probe's wait"); // alloc: Cold
+        assert_eq!(until(vec![Set(vec![2], None)], false), Some(4), "a pulled reader runs in its own reader"); // alloc: Cold
+        assert_eq!(until(vec![Set(vec![1, 3], None)], false), Some(4), "a pulled set's member, through its last"); // alloc: Cold
+        assert_eq!(until(vec![Set(vec![1], Some(4))], false), Some(4), "a rerun member runs in its owner"); // alloc: Cold
+        assert_eq!(until(vec![Set(vec![2, 3, 4, 5], None)], false), None, "a set nothing reads: an InitPlan's"); // alloc: Cold
     }
 }
 

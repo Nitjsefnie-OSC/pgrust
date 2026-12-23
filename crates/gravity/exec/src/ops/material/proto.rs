@@ -5,7 +5,8 @@
 //!
 //! The cell (kernels host_abi/v4/m8.rs `SpoolCell`): the head, the region's first record, its capacity in records and one
 //! record's bytes (the proto's `arg`). It starts empty (no region, capacity 0) at every execution's prepare, so the first
-//! append grows it, and the object with its regions drops at the execution's end. A grow doubles the region (64 records
+//! append grows it; a CTE's store gives the region back after its last read (`cte_store`), and the object with what it still
+//! holds drops at the execution's end. A grow doubles the region (64 records
 //! first) and may move it: no pointer into the region outlives the next append, and every by-reference datum a record
 //! holds points into the copies, never into the region.
 //!
@@ -14,24 +15,45 @@
 //! G, counted as grown (D225). The only error is the pool's own out of memory with no file road. The producer is serial by M8-NEST's named reason (one
 //! filler; a second worker filling is an error by name). Created by M8-RUNTIME.
 //! The object behind the cell (its regions, the copies' arena, `Head::op`) and all of its unsafe code is ops/material/raw.rs.
-use gravity_program::protos::{Proto, ProtoKind};
+use gravity_program::protos::{Proto, ProtoKind, NONE};
+use gravity_program::{Cmd, LockKind, Program};
 use types_error::PgResult;
 
 use super::super::{Live, Prepare, Protocol};
-use super::raw::{new_obj, new_owned, seal, Draw, OwnedObj, SpoolObj};
+use super::raw::{give_back, new_obj, new_owned, seal, Draw, OwnedObj, SpoolObj};
 use crate::glue;
 
 pub struct Spool;
 
-/// The protocol's `Live`: the object, alive until the execution's end.
+/// The protocol's `Live`: the object, alive until the execution's end; its records until the last read of the CTE whose
+/// store it is (`cte_store`).
 struct SpoolLive {
-    _obj: Box<SpoolObj>,
+    obj: Box<SpoolObj>,
+    cte: Option<usize>,
 }
 
 impl Live for SpoolLive {
     fn answers(&self) -> u16 {
-        crate::ops::ask::NONE
+        crate::ops::ask::DRAINED
     }
+
+    fn drained(&self, done: &dyn Fn(usize) -> bool) {
+        if self.cte.is_some_and(done) {
+            give_back(&self.obj);
+        }
+    }
+}
+
+/// The CTE pipeline whose store Spool proto `p` is, when its readers' runs alone read it: a pulled CTE no rerun set fills
+/// again, in a program with no EvalPlanQual recheck (which reads the statement's store after its readers ran) and no
+/// data-modifying CTE (drained at the statement's end, whatever its plan reads).
+fn cte_store(program: &Program, p: &Proto) -> Option<usize> {
+    let protos = program.v4.as_deref().map_or(&[][..], |d| &d.protos[..]);
+    let ctes = || protos.iter().filter(|x| x.kind == ProtoKind::Cte);
+    let plain = matches!(program.write.cmd, Cmd::Select | Cmd::Insert) && program.write.lock == LockKind::None;
+    let pulled = p.peer == p.pipeline && ctes().any(|x| x.pipeline == p.pipeline && x.peer == NONE && gravity_program::protos::pulled(x));
+    let again = protos.iter().any(|x| x.kind == ProtoKind::Rerun && x.pipeline == p.pipeline);
+    (plain && pulled && !again && !ctes().any(|x| x.arg & crate::ops::ctescan::proto::DRAIN != 0)).then_some(p.pipeline as usize)
 }
 
 /// D3040: an owned spool's `Live`: the object, and its fill pipeline, after which the leader seals it. D4628 (road
@@ -63,13 +85,13 @@ impl Protocol for Spool {
     }
 
     fn prepare(&self, p: &Proto, cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
-        lay(p, cx.words, cx.nulls, cx.nparams, gravity_driver::hostimpl::arena::object_region, cx.width).map(Some)
+        lay(p, cx.words, cx.nulls, cx.nparams, gravity_driver::hostimpl::arena::object_region, cx.width, cte_store(cx.program, p)).map(Some)
     }
 }
 
 /// One Spool proto's cell laid in its handle word (the first of its words: the count and the readers' words follow,
-/// zeroed at bind); `width` the execution's (an owned spool's wide seal runs on that many threads).
-fn lay(p: &Proto, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, draw: Draw, width: u16) -> PgResult<Box<dyn Live>> {
+/// zeroed at bind); `width` the execution's (an owned spool's wide seal runs on that many threads); `cte`: `cte_store`'s.
+fn lay(p: &Proto, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, draw: Draw, width: u16, cte: Option<usize>) -> PgResult<Box<dyn Live>> {
     let base = p.words.base as usize;
     if p.words.n == 0 || base + p.words.n as usize > words.len().min(nulls.len()) {
         return Err(glue::internal("gravity: nest.spool's declaration is not its spool cell's (a handle word, then its count and readers' words)"));
@@ -87,7 +109,7 @@ fn lay(p: &Proto, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, draw
     }
     let obj = new_obj(rec, draw)?;
     words[base] = obj.handle();
-    Ok(Box::new(SpoolLive { _obj: obj })) // alloc: Exec
+    Ok(Box::new(SpoolLive { obj, cte })) // alloc: Exec
 }
 
 /// D3054 `nest.spool.chunks` (lowerv4 runs.gsets_spool): reader `pipeline`'s claims are record ranges of the owned spool
@@ -141,7 +163,7 @@ impl Live for ChunksLive {
 /// are untouched; the object lives as long as the returned box (the recheck).
 pub fn fresh(p: &Proto, words: &mut [u64], nulls: &mut [u8]) -> PgResult<Box<dyn Live>> {
     let mut n = 0;
-    let live = lay(p, words, nulls, &mut n, gravity_driver::hostimpl::arena::object_region, 1)?;
+    let live = lay(p, words, nulls, &mut n, gravity_driver::hostimpl::arena::object_region, 1, None)?;
     let base = p.words.base as usize;
     words[base + 1..base + p.words.n as usize].fill(0);
     Ok(live)
@@ -152,7 +174,7 @@ pub fn fresh(p: &Proto, words: &mut [u64], nulls: &mut [u8]) -> PgResult<Box<dyn
 pub fn prepare_bare(program: &gravity_program::Program, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, out: &mut crate::ops::LiveList) -> PgResult<()> {
     let protos = program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
     for p in protos.iter().filter(|p| p.kind == ProtoKind::Spool) {
-        let l = lay(p, words, nulls, nparams, super::raw::pool, 1)?;
+        let l = lay(p, words, nulls, nparams, super::raw::pool, 1, None)?;
         out.with_vec(|v| v.push(l)); // alloc: Exec charged out
     }
     Ok(())

@@ -185,6 +185,16 @@ pub(crate) fn restart(o: &SpoolObj) -> PgResult<()> {
     Ok(())
 }
 
+/// Spool `o`'s record region given back, no record read again. The copies stay: a reader's sort, table or window may hold a
+/// by-reference datum of a record, which points into them. A spool inside its own call keeps everything.
+pub(crate) fn give_back(o: &SpoolObj) {
+    let Ok(mut rt) = o.rt.try_borrow_mut() else { return };
+    let cell = o.handle() as *mut abi::SpoolCell;
+    // SAFETY: the live object's cell, written as `op` writes it: on the leader, outside every call that reads it
+    unsafe { ((*cell).base, (*cell).cap) = (0, 0) };
+    rt.region = None;
+}
+
 /// An empty spool of `rec`-byte records (8-aligned, at most `MAX_RECORD`), its regions drawn by `draw`.
 pub(crate) fn new_obj(rec: u64, draw: Draw) -> PgResult<Box<SpoolObj>> {
     if rec == 0 || rec % 8 != 0 || rec > MAX_RECORD {
@@ -598,6 +608,18 @@ mod tests {
             assert_eq!((o.cell.base as *const u64).read(), first, "the next fill's first copy is the first chunk's start");
             assert_eq!(read(&o, 0), datum(7));
         }
+    }
+
+    #[test]
+    fn a_store_given_back_drops_its_records_and_keeps_their_datums() {
+        let o = new_obj(16, pool).expect("a spool");
+        unsafe { (0..100u64).for_each(|n| append(&o, n, &datum(n))) };
+        let at = unsafe { (o.cell.base as *const u64).add(2 * 99).read() };
+        give_back(&o);
+        assert!(o.rt.borrow().region.is_none());
+        let c = unsafe { std::ptr::read_volatile(o.handle() as *const abi::SpoolCell as *const [u64; 5]) };
+        assert_eq!((c[2], c[3]), (0, 0), "the cell names no region");
+        assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, datum(99).len()) }, &datum(99)[..]);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! ejected when a new live landed beside it).
 use std::path::{Path, PathBuf};
 
-const BITS: [(&str, &str); 12] = [
+const BITS: [(&str, &str); 13] = [
     ("claims_for", "CLAIMS"),
     ("merge_for", "MERGE"),
     ("after_pipeline", "AFTER"),
@@ -19,6 +19,7 @@ const BITS: [(&str, &str); 12] = [
     ("late_words", "LATE"),
     ("pruned_whole", "PRUNED"),
     ("reopen", "REOPEN"),
+    ("drained", "DRAINED"),
 ];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

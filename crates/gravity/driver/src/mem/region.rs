@@ -146,6 +146,9 @@ pub fn pipeline_kind_scope(program: &gravity_program::Program, p: usize) -> meml
 impl Drop for RegionBuf {
     fn drop(&mut self) {
         if self.len != 0 {
+            if region_debug() & TRACE != 0 {
+                eprintln!("gravity: region: drop {} of {}", self.len, self.reserve); // alloc: Cold
+            }
             unguard(self.ptr.as_ptr(), self.len);
             if self.pool {
                 // pagepool P3: off its owner first, then the block back to the pool whole (warm; its dead runs live again

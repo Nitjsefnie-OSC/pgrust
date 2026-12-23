@@ -1,0 +1,32 @@
+Parsed test spec with 1 sessions
+
+starting permutation: unique rows repeats
+step unique: EXPLAIN (COSTS OFF) SELECT count(*), sum(p.y) FROM uk_r r LEFT JOIN uk_p p ON p.a = r.a AND p.b = r.b;
+QUERY PLAN                                         
+---------------------------------------------------
+Aggregate                                          
+  ->  Nested Loop Left Join                        
+        ->  Seq Scan on uk_r r                     
+        ->  Index Scan using uk_p_pkey on uk_p p   
+              Index Cond: ((a = r.a) AND (b = r.b))
+(5 rows)
+
+step rows: SELECT count(*), sum(p.y) FROM uk_r r LEFT JOIN uk_p p ON p.a = r.a AND p.b = r.b;
+count|       sum
+-----+----------
+60000|1799970000
+(1 row)
+
+step repeats: EXPLAIN (COSTS OFF) SELECT count(*), sum(p.y) FROM uk_r r LEFT JOIN uk_p p ON p.a = r.n AND p.b = r.n;
+QUERY PLAN                                               
+---------------------------------------------------------
+Aggregate                                                
+  ->  Nested Loop Left Join                              
+        ->  Seq Scan on uk_r r                           
+        ->  Memoize                                      
+              Cache Key: r.n                             
+              Cache Mode: logical                        
+              ->  Index Scan using uk_p_pkey on uk_p p   
+                    Index Cond: ((a = r.n) AND (b = r.n))
+(8 rows)
+

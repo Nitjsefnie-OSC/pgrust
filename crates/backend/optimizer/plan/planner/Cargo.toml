@@ -134,6 +134,7 @@ pg_prng = { path = "../../../../common/pg_prng" }
 geqo_nondefault_operators = []
 
 [dev-dependencies]
+pg_locale_seams = { path = "../../../utils/adt/pg_locale_seams" }
 indexcmds_seams = { path = "../../../commands/indexcmds_seams" }
 regex_core = { path = "../../../regex/regex_core" }
 wchar = { path = "../../../../common/wchar" }

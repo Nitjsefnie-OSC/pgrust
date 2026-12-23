@@ -2613,6 +2613,7 @@ pub fn create_sort_path<'mcx>(
     };
     let (sub_disabled, sub_total, sub_rows) = (sub.disabled_nodes, sub.total_cost, sub.rows);
     let width = sub.pathtarget_id.map_or(0, |pt| run.root.pathtarget(pt).width);
+    let compare = costsize::pathkeys_compare_cost(run, &path.pathkeys);
     let id = run
         .root
         .alloc_path(PathNode::SortPath(types_pathnodes::SortPath {
@@ -2627,7 +2628,7 @@ pub fn create_sort_path<'mcx>(
         sub_total,
         sub_rows,
         width,
-        0.0,
+        compare,
         init_small::globals::work_mem(),
         limit_tuples,
     );
@@ -2664,6 +2665,7 @@ pub fn create_incremental_sort_path<'mcx>(
         (sub.disabled_nodes, sub.startup_cost, sub.total_cost, sub.rows);
     let width = sub.pathtarget_id.map_or(0, |pt| run.root.pathtarget(pt).width);
     let keys = types_pathnodes::relids::pgvec_clone_shallow(run.mcx, &path.pathkeys);
+    let compare = costsize::pathkeys_compare_cost(run, &keys);
     let id = run.root.alloc_path(PathNode::IncrementalSortPath(
         types_pathnodes::IncrementalSortPath {
             spath: types_pathnodes::SortPath { path, subpath: Some(subpath_id), gravity_rewrite: None },
@@ -2680,7 +2682,7 @@ pub fn create_incremental_sort_path<'mcx>(
         sub_total,
         sub_rows,
         width,
-        0.0,
+        compare,
         init_small::globals::work_mem(),
         limit_tuples,
     )?;
@@ -3085,7 +3087,7 @@ pub fn create_unique_path<'mcx>(
             sub_total,
             rel_rows,
             sub_width,
-            0.0,
+            costsize::collations_compare_cost(group_exprs.iter().map(|&(_, e)| nodes_core::node_funcs::expr_collation(e))),
             init_small::globals::work_mem(),
             -1.0,
         );
@@ -3493,7 +3495,7 @@ pub fn create_merge_append_path<'mcx>(
                 s_total,
                 s_rows,
                 s_width,
-                0.0,
+                costsize::pathkeys_compare_cost(run, &pathkeys),
                 init_small::globals::work_mem(),
                 limit_tuples,
             );

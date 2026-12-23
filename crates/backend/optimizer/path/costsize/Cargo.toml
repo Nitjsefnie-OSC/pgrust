@@ -24,6 +24,7 @@ allpaths = { path = "../allpaths" }
 guc_tables = { path = "../../../utils/misc/guc_tables" }
 init_small = { path = "../../../utils/init/init_small" }
 lsyscache = { path = "../../../utils/cache/lsyscache" }
+pg_locale_seams = { path = "../../../utils/adt/pg_locale_seams" }
 pgrc_zonequal = { path = "../../util/pgrc_zonequal" }
 spccache = { path = "../../../utils/cache/spccache" }
 table = { path = "../../../access/table/table" }

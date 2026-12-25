@@ -7,7 +7,7 @@ p0 node=4 eligible rows=2000000 end=breaker(slot=0 Sort)
   source range rel=16390 rti=2 am=heap
     lanes Attr(2):byval8:w8:val Attr(14):byval8:w8:val Attr(17):byref8:vl:win/page Offset:byval2:w2:val
   project (1=v2.17, 2=v2.2, 3=v2.14)
-  sort keys=1+:Fp128@100,2+:I32 form=runs
+  sort keys=1+:Fp128@950#h,2+:I32 form=runs
   outs 1=vl:win/page 2=w8:val 3=w8:val
 p1 node=3 serial site=-1 reason=NoDrivingSite end=breaker(slot=1 Materialize)
   desc consumes=slot0@p0

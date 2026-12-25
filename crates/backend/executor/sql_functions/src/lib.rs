@@ -1369,21 +1369,27 @@ fn fc_fmgr_sql_validator(
             format!("SQL functions cannot return type {}", format_type::format_type_be(rettype)?),
         ));
     }
+    // CVE-2026-18447: output columns obey the pseudo-type rule too, except record and record[].
+    let arrays = syscache_seams::pg_proc_result_arrays::call(mcx, funcoid)?
+        .ok_or_else(|| lookup_failed(funcoid))?;
+    let all_types: &[Oid] = arrays.proallargtypes.as_deref().unwrap_or(&argtypes);
     let mut haspolyarg = false;
-    for &t in argtypes.iter() {
-        if lsyscache::typ::get_typtype(t)? == b'p' as i8 {
-            if is_polymorphic(t) {
-                haspolyarg = true;
-            } else {
-                return Err(efn(
-                    ERRCODE_INVALID_FUNCTION_DEFINITION,
-                    format!(
-                        "SQL functions cannot have arguments of type {}",
-                        format_type::format_type_be(t)?
-                    ),
-                ));
-            }
+    for (i, &t) in all_types.iter().enumerate() {
+        if lsyscache::typ::get_typtype(t)? != b'p' as i8 {
+            continue;
         }
+        if is_polymorphic(t) {
+            haspolyarg = true;
+            continue;
+        }
+        let mode = arrays.proargmodes.as_ref().map_or(b'i', |m| m[i] as u8);
+        if (t == RECORDOID || t == types_core::catalog::RECORDARRAYOID) && matches!(mode, b'o' | b't') {
+            continue;
+        }
+        return Err(efn(
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
+            format!("SQL functions cannot have arguments of type {}", format_type::format_type_be(t)?),
+        ));
     }
 
     if guc_tables::vars::check_function_bodies.read() {

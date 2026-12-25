@@ -20576,6 +20576,7 @@ dependencies = [
  "snapmgr",
  "sql_functions_seams",
  "stack_depth",
+ "syscache_seams",
  "tcop_dest",
  "tupdesc",
  "tuplestore",

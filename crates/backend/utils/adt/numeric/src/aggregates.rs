@@ -604,7 +604,7 @@ pub fn numeric_agg_state_serialize(
 }
 
 // C numeric.c:5375 numeric_avg_deserialize / 5489 numeric_deserialize. C
-// allocates with makeNumericAggStateCurrentContext(false) in both variants;
+// allocates with calcSumX2 set for the variant that carries the squares;
 // `mcx` is the context the caller stores the state in (digit buffers must
 // share it).
 pub fn numeric_agg_state_deserialize(
@@ -612,7 +612,7 @@ pub fn numeric_agg_state_deserialize(
     mcx: Mcx<'_>,
     with_sum_x2: bool,
 ) -> PgResult<NumericAggState> {
-    let mut result = NumericAggState::new(false);
+    let mut result = NumericAggState::new(with_sum_x2);
     let mut tmp = NumericVar::new();
     result.n = pqformat::pq_getmsgint64(buf)?;
     numericvar_deserialize(buf, &mut tmp)?;
@@ -907,7 +907,7 @@ pub fn int128_agg_state_deserialize(
     buf: &mut StringInfo<'_>,
     with_sum_x2: bool,
 ) -> PgResult<Int128AggState> {
-    let mut result = Int128AggState::new(false);
+    let mut result = Int128AggState::new(with_sum_x2);
     let mut tmp = NumericVar::new();
     result.n = pqformat::pq_getmsgint64(buf)?;
     numericvar_deserialize(buf, &mut tmp)?;

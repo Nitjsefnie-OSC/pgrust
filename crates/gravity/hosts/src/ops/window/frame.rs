@@ -20,6 +20,46 @@ struct Key {
     col: usize,
     f: FmgrInfo,
     coll: Oid,
+    same: Same,
+}
+
+/// What a key's `=` decides without its call.
+#[derive(Clone, Copy)]
+enum Same {
+    /// A builtin over by-value words: equal under these low bits is `=`, else not.
+    Word(u64),
+    /// Text, bpchar and numeric: equal images are `=`, whatever the collation; others take the call.
+    Image,
+    Call,
+}
+
+impl Same {
+    /// By the `=` function's pg_proc OID.
+    fn of(eq: Oid) -> Same {
+        match eq {
+            // booleq, chareq
+            60 | 61 => Same::Word(0xff),
+            // int2eq
+            63 => Same::Word(0xffff),
+            // int4eq, oideq, date_eq
+            65 | 184 | 1086 => Same::Word(0xffff_ffff),
+            // int8eq, timestamp_eq, timestamptz_eq
+            467 | 2052 | 1152 => Same::Word(u64::MAX),
+            // texteq, bpchareq, numeric_eq
+            67 | 1048 | 1718 => Same::Image,
+            _ => Same::Call,
+        }
+    }
+
+    /// Whether two non-NULL values are equal; `None`: only the call says.
+    #[inline]
+    fn decides(self, x: Datum, y: Datum) -> Option<bool> {
+        match self {
+            Same::Word(bits) => Some((x.as_u64() ^ y.as_u64()) & bits == 0),
+            Same::Image => crate::ops::window::raw::same_image(x, y).then_some(true),
+            Same::Call => None,
+        }
+    }
 }
 
 pub(crate) struct Frame {
@@ -71,7 +111,8 @@ fn keys(n: i32, cols: &[i16], ops: &[Oid], colls: &[Oid]) -> PgResult<Vec<Key>> 
         if col == 0 {
             return Err(bad("window.agg: a key column 0"));
         }
-        Ok(Key { col: col - 1, f: fmgr_core::fmgr_info(lsyscache::get_opcode(ops[i])?)?, coll: colls[i] })
+        let eq = lsyscache::get_opcode(ops[i])?;
+        Ok(Key { col: col - 1, f: fmgr_core::fmgr_info(eq)?, coll: colls[i], same: Same::of(eq) })
     }).collect()
 }
 
@@ -155,6 +196,11 @@ impl Rt {
             }
             let Frame { part: ps, ord: os, cmp, .. } = &mut self.f;
             let k = if part { &mut ps[i] } else { &mut os[i] };
+            match k.same.decides(x.value, y.value) {
+                Some(true) => continue,
+                Some(false) => return Ok(false),
+                None => {}
+            }
             // D1368: the result context armed (a record / array equality allocates), reset after the call
             let eq = types_fmgr::function_call2_coll_in(&mut k.f, k.coll, cmp.mcx(), x.value, y.value);
             cmp.reset();
@@ -190,6 +236,11 @@ impl Rt {
             }
             let Frame { part, cmp, .. } = &mut self.f;
             let k = &mut part[i];
+            match k.same.decides(x.value, Datum::from_u64(w)) {
+                Some(true) => continue,
+                Some(false) => return Ok(false),
+                None => {}
+            }
             let eq = types_fmgr::function_call2_coll_in(&mut k.f, k.coll, cmp.mcx(), x.value, Datum::from_u64(w));
             cmp.reset();
             if !eq?.as_bool() {
@@ -460,5 +511,34 @@ impl Rt {
             }
         }
         Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A word is equal under its type's width alone (int4's high half may be sign or zero extended), an image only where
+    /// its bytes are; a compressed or external image, and any other function's values, take the call.
+    #[test]
+    fn a_key_decides_only_what_its_equality_does() {
+        let d = Datum::from_u64;
+        assert_eq!(Same::of(65).decides(d(0xffff_ffff_ffff_fffe), d(0xffff_fffe)), Some(true));
+        assert_eq!(Same::of(467).decides(d(0xffff_ffff_ffff_fffe), d(0xffff_fffe)), Some(false));
+        assert_eq!(Same::of(63).decides(d(7), d(8)), Some(false));
+        assert!(Same::of(2972).decides(d(7), d(7)).is_none(), "record_eq raises on types without an equality");
+        // varlenas as the bytes in memory: 4-byte headers (length << 2), a short one (length << 1 | 1), a compressed one
+        let long = |b: &[u8]| [&(((b.len() + 4) as u32) << 2).to_le_bytes()[..], b].concat();
+        let (a, b, c) = (long(b"model-one"), long(b"model-one"), long(b"model-two"));
+        let mut short = vec![((10 << 1) | 1) as u8];
+        short.extend(b"model-one");
+        let mut packed = a.clone();
+        packed[0] |= 2;
+        let at = |v: &Vec<u8>| Datum::from_u64(v.as_ptr() as u64);
+        assert_eq!(Same::of(67).decides(at(&a), at(&b)), Some(true));
+        assert_eq!(Same::of(67).decides(at(&a), at(&c)), None, "a nondeterministic collation may tie them");
+        assert_eq!(Same::of(67).decides(at(&short), at(&short)), Some(true));
+        assert_eq!(Same::of(67).decides(at(&short), at(&a)), None);
+        assert_eq!(Same::of(1718).decides(at(&packed), at(&packed)), None);
     }
 }

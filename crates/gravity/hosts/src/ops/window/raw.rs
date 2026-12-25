@@ -321,6 +321,22 @@ pub(super) fn cell_at(at: *const u64, ncols: usize, c: usize) -> (u64, u8) {
     unsafe { (at.add(c).read(), (at.add(ncols) as *const u8).add(c).read()) }
 }
 
+/// Whether two varlenas are the same plain image (a short or an uncompressed header, then the bytes): never a compressed
+/// or an external one. Every caller passes two stored rows' (or a record's) non-NULL cells of one varlena type.
+pub(super) fn same_image(x: Datum, y: Datum) -> bool {
+    use types_tuple::varatt;
+    let (p, q) = (x.as_u64() as usize as *const u8, y.as_u64() as usize as *const u8);
+    // SAFETY: as above: both point at live varlena images, read for the size their headers give.
+    unsafe {
+        let plain = |p| varatt::varatt_is_4b_u(p) || varatt::varatt_is_1b(p) && !varatt::varatt_is_1b_e(p);
+        if !plain(p) || !plain(q) {
+            return false;
+        }
+        let n = varatt::varsize_any(p);
+        n == varatt::varsize_any(q) && core::slice::from_raw_parts(p, n) == core::slice::from_raw_parts(q, n)
+    }
+}
+
 /// Validity byte `i` of the result cells' validity words `valid` set to `v`; every caller passes `i` below the
 /// function count, so the byte lies inside the words (`nf.div_ceil(8)` of them).
 pub(super) fn set_valid(valid: &mut [u64], i: usize, v: u8) {

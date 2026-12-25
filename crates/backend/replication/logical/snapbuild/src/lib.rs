@@ -446,6 +446,7 @@ impl SnapBuild {
 
         rb.add_new_tuple_cids(
             xlrec.top_xid,
+            xid,
             lsn,
             xlrec.target_locator,
             xlrec.target_tid,

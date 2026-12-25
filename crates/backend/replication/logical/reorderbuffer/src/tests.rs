@@ -351,8 +351,8 @@ fn build_tuplecid_hash_and_resolve() {
 
     let locator = types_storage::RelFileLocator::new(1663, 5, 16384);
     let tid = types_tuple::ItemPointerData::new(3, 7);
-    rb.add_new_tuple_cids(1, 11, locator, tid, 2, InvalidCommandId, 0);
-    rb.add_new_tuple_cids(1, 12, locator, tid, 2, 5, 1);
+    rb.add_new_tuple_cids(1, 1, 11, locator, tid, 2, InvalidCommandId, 0);
+    rb.add_new_tuple_cids(1, 1, 12, locator, tid, 2, 5, 1);
 
     let top = rb.txn_by_xid(1, false, 0, false).0.unwrap();
     assert_eq!(rb.txn(top).ntuplecids, 2);
@@ -659,6 +659,7 @@ fn change_size_formula_matches_shapes() {
 
     let before = rb.size;
     rb.add_new_tuple_cids(
+        3,
         3,
         12,
         types_storage::RelFileLocator::new(1, 2, 3),
@@ -1484,6 +1485,7 @@ fn spill_tuplecid_and_speculative_forms_roundtrip() {
 
     rb.add_new_tuple_cids(
         xid,
+        xid,
         105,
         types_storage::RelFileLocator::new(1663, 5, 88888),
         types_tuple::ItemPointerData::default(),
@@ -1813,4 +1815,22 @@ fn spill_error_path_is_datadir_relative() {
         "{}",
         err.message()
     );
+}
+
+#[test]
+fn aborted_subxact_tuplecids_are_forgotten() {
+    let mut rb = rb();
+    rb.assign_child(1, 2, 10);
+    let locator = types_storage::RelFileLocator::new(1663, 5, 16384);
+    let tid = types_tuple::ItemPointerData::new(3, 7);
+    for (subxid, lsn) in [(1, 11), (2, 12), (3, 13)] {
+        rb.add_new_tuple_cids(1, subxid, lsn, locator, tid, 2, InvalidCommandId, 0);
+    }
+    let top = rb.txn_by_xid(1, false, 0, false).0.unwrap();
+
+    // 2 aborts with its subcommitted child 3; the toplevel's own stays.
+    rb.cleanup_aborted_tuple_cids(2, &[3]);
+    assert_eq!(rb.txn(top).ntuplecids, 1);
+    rb.cleanup_aborted_tuple_cids(1, &[]);
+    assert_eq!(rb.txn(top).ntuplecids, 1);
 }

@@ -1048,6 +1048,7 @@ fn DecodeAbort(
         )?;
     } else {
         let end = ctx.reader.v.EndRecPtr;
+        ctx.reorder.cleanup_aborted_tuple_cids(xid, &parsed.subxacts);
         for &subxid in &parsed.subxacts {
             ctx.reorder.abort(subxid, end, abort_time)?;
         }

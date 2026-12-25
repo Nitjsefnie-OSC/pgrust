@@ -258,7 +258,7 @@ impl ReorderBuffer {
         for cid in dl_iter(&self.changes, self.txn(txn).tuplecids, |c| c.node) {
             let change = self.change(cid);
             debug_assert_eq!(change.action, InternalTupleCid);
-            let ReorderBufferChangeData::TupleCid { locator, tid, cmin, cmax, combocid } =
+            let ReorderBufferChangeData::TupleCid { locator, tid, cmin, cmax, combocid, .. } =
                 &change.data
             else {
                 unreachable!("tuplecid change carries TupleCid data");

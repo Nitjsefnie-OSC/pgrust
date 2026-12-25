@@ -452,12 +452,13 @@ impl ReorderBuffer {
             ReorderBufferChangeData::CommandId(cmd) => {
                 put_u32(buf, *cmd);
             }
-            ReorderBufferChangeData::TupleCid { locator, tid, cmin, cmax, combocid } => {
+            ReorderBufferChangeData::TupleCid { locator, tid, cmin, cmax, combocid, subxid } => {
                 put_locator(buf, locator);
                 put_tid(buf, tid);
                 put_u32(buf, *cmin);
                 put_u32(buf, *cmax);
                 put_u32(buf, *combocid);
+                put_u32(buf, *subxid);
             }
         }
 
@@ -686,6 +687,7 @@ impl ReorderBuffer {
                     cmin: cur.u32()?,
                     cmax: cur.u32()?,
                     combocid: cur.u32()?,
+                    subxid: cur.u32()?,
                 }
             }
         };

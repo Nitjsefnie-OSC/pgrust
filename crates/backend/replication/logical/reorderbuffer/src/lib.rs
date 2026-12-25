@@ -149,6 +149,9 @@ pub enum ReorderBufferChangeData {
         cmin: CommandId,
         cmax: CommandId,
         combocid: CommandId,
+        // the (sub)transaction that wrote the tuple; the change itself is
+        // queued on the toplevel one
+        subxid: TransactionId,
     },
     Inval {
         invalidations: PgVec<'static, SharedInvalidationMessage>,
@@ -1073,6 +1076,7 @@ impl ReorderBuffer {
     pub fn add_new_tuple_cids(
         &mut self,
         xid: TransactionId,
+        subxid: TransactionId,
         lsn: XLogRecPtr,
         locator: RelFileLocator,
         tid: ItemPointerData,
@@ -1085,7 +1089,7 @@ impl ReorderBuffer {
 
         let mut change = ReorderBufferChange::new(
             InternalTupleCid,
-            ReorderBufferChangeData::TupleCid { locator, tid, cmin, cmax, combocid },
+            ReorderBufferChangeData::TupleCid { locator, tid, cmin, cmax, combocid, subxid },
         );
         change.lsn = lsn;
         change.txn = txn;
@@ -1094,6 +1098,40 @@ impl ReorderBuffer {
         dl_push_tail(&mut self.changes, &mut list, cid_id, |c| &mut c.node);
         self.txn_mut(txn).tuplecids = list;
         self.txn_mut(txn).ntuplecids += 1;
+    }
+
+    // ReorderBufferCleanupAbortedTupleCids: an aborted subtransaction's TIDs
+    // can be reused later in the same transaction, so its mappings go.
+    pub fn cleanup_aborted_tuple_cids(&mut self, xid: TransactionId, subxacts: &[TransactionId]) {
+        let mut known = None;
+        for &x in core::iter::once(&xid).chain(subxacts) {
+            known = self.txn_by_xid(x, false, InvalidXLogRecPtr, false).0;
+            if known.is_some() {
+                break;
+            }
+        }
+        // A toplevel transaction's list goes with the transaction.
+        let Some(txn) = known.filter(|&t| self.txn(t).is_known_subxact()) else {
+            return;
+        };
+        let top = self.txn(txn).toptxn;
+
+        let aborted: Vec<ChangeId> = dl_iter(&self.changes, self.txn(top).tuplecids, |c| c.node)
+            .filter(|&cid| {
+                matches!(
+                    &self.change(cid).data,
+                    ReorderBufferChangeData::TupleCid { subxid, .. }
+                        if *subxid == xid || subxacts.contains(subxid)
+                )
+            })
+            .collect();
+        for cid in aborted {
+            let mut list = self.txn(top).tuplecids;
+            dl_delete(&mut self.changes, &mut list, cid, |c| &mut c.node);
+            self.txn_mut(top).tuplecids = list;
+            self.txn_mut(top).ntuplecids -= 1;
+            self.free_change(cid, false);
+        }
     }
 
     fn queue_invalidations(

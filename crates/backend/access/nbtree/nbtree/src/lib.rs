@@ -8,6 +8,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(irrefutable_let_patterns)]
 
+mod batch;
 mod dedup;
 mod delete;
 mod fcframe;
@@ -30,6 +31,7 @@ mod wal;
 #[cfg(test)]
 mod tests;
 
+pub use batch::btinsert_batch;
 pub use insert::btinsert;
 pub use page::{bt_getrootheight, bt_initmetapage, bt_metaversion, bt_pageinit};
 pub use parallel::{bt_parallel_abort, btparallelrescan};

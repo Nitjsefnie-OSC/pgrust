@@ -1952,7 +1952,8 @@ fn find_computable_ec_member(
         if em.em_is_const {
             continue;
         }
-        if em.em_is_child && !crate::relnode::relids_is_subset(&em.em_relids, relids) {
+        // a child's PlaceHolderVars match a parent member's: equal() ignores phexpr and phrels
+        if !crate::relnode::relids_is_subset(&em.em_relids, relids) {
             continue;
         }
         let em_expr = *run.root.expr_node(em.em_expr);

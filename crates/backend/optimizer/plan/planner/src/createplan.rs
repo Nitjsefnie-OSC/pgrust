@@ -3791,8 +3791,8 @@ pub(crate) fn find_ec_member_matching_expr<'mcx>(
     None
 }
 
-struct SortColumns<'mcx> {
-    tlist: NodeList<'mcx>,
+pub(crate) struct SortColumns<'mcx> {
+    pub(crate) tlist: NodeList<'mcx>,
     sort_col_idx: mcx::PgVec<'mcx, i16>,
     sort_operators: mcx::PgVec<'mcx, u32>,
     collations: mcx::PgVec<'mcx, u32>,
@@ -3801,13 +3801,13 @@ struct SortColumns<'mcx> {
 
 // find_computable_ec_member (equivclass.c) over a plan tlist; the allpaths
 // variant is pathtarget-shaped. require_parallel_safe is always false here.
-fn find_computable_ec_member_tlist<'mcx>(
+pub(crate) fn find_computable_ec_member_tlist<'mcx>(
     run: &PlannerRun<'mcx>,
     ec: types_pathnodes::EcId,
     tlist: &NodeList<'mcx>,
     relids: &types_pathnodes::Relids<'mcx>,
 ) -> PgResult<Option<types_pathnodes::EmId>> {
-    use types_pathnodes::relids::{relids_is_subset, relids_members};
+    use types_pathnodes::relids::{relids_is_empty, relids_is_subset, relids_members};
     use vars::{PVC_INCLUDE_AGGREGATES, PVC_INCLUDE_PLACEHOLDERS, PVC_INCLUDE_WINDOWFUNCS};
     let mcx = run.mcx;
     let flags = PVC_INCLUDE_AGGREGATES | PVC_INCLUDE_WINDOWFUNCS | PVC_INCLUDE_PLACEHOLDERS;
@@ -3838,7 +3838,8 @@ fn find_computable_ec_member_tlist<'mcx>(
         if em.em_is_const {
             continue;
         }
-        if em.em_is_child && !relids_is_subset(&em.em_relids, relids) {
+        // a child's PlaceHolderVars match a parent member's: equal() ignores phexpr and phrels
+        if (em.em_is_child || !relids_is_empty(relids)) && !relids_is_subset(&em.em_relids, relids) {
             continue;
         }
         let em_expr = *run.root.expr_node(em.em_expr);
@@ -3880,7 +3881,7 @@ fn inject_projection_plan<'mcx>(
 // adjust_tlist_in_place=true); those callers read the adjusted tlist out of
 // SortColumns. A pathkey with no tlist match gets a resjunk entry appended,
 // injecting a Result when the lefttree can't project.
-fn prepare_sort_from_pathkeys<'mcx>(
+pub(crate) fn prepare_sort_from_pathkeys<'mcx>(
     run: &mut PlannerRun<'mcx>,
     lefttree: Option<Node<'mcx>>,
     input_tlist: &NodeList<'mcx>,
@@ -3950,6 +3951,7 @@ fn prepare_sort_from_pathkeys<'mcx>(
                 )?;
                 let pk_datatype = run.root.em(em_id).em_datatype;
                 let em_expr = *run.root.expr_node(run.root.em(em_id).em_expr);
+                let em_expr = replace_nestloop_params(run, em_expr)?;
                 if !adjust_tlist_in_place {
                     let lt = lefttree.expect("resjunk injection requires a lefttree");
                     if !crate::pathnode::is_projection_capable_pathtype(lt.node_tag() as u16) {
@@ -4350,6 +4352,34 @@ fn create_join_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> PgResu
     Ok(plan)
 }
 
+/// `relids` with the top parents of the child rels in it: a partitionwise join's Vars name the child, a
+/// PlaceHolderInfo's ph_eval_at the parent.
+fn with_top_parents<'mcx>(
+    run: &PlannerRun<'mcx>,
+    relids: &types_pathnodes::Relids<'mcx>,
+) -> types_pathnodes::Relids<'mcx> {
+    let mut all = crate::relnode::relids_copy(run.mcx, relids);
+    for rti in crate::relnode::relids_members(relids) {
+        if let Some(rel) = crate::relnode::find_base_rel_ignore_join(run, rti) {
+            all = crate::relnode::relids_union(run.mcx, &all, &run.root.rel(rel).top_parent_relids);
+        }
+    }
+    all
+}
+
+/// The rels a nestloop's parameters may come from beside its outer side: the path's required outer rels, with their top
+/// parents, and the outer joins the enclosing nestloops' outer sides have computed, which a required-outer set leaves out
+/// (create_lateral_join_info) and ph_eval_at may name.
+pub(crate) fn nestloop_required_outer<'mcx>(
+    run: &PlannerRun<'mcx>,
+    req_outer: &types_pathnodes::Relids<'mcx>,
+) -> types_pathnodes::Relids<'mcx> {
+    let mcx = run.mcx;
+    let computed =
+        crate::relnode::relids_intersect(mcx, &run.root.curOuterRels, &run.root.outer_join_rels);
+    crate::relnode::relids_union(mcx, &with_top_parents(run, req_outer), &computed)
+}
+
 fn create_nestloop_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> PgResult<Node<'mcx>> {
     let mcx = run.mcx;
     let (outer_path, inner_path, jointype, inner_unique, restrict, target_id, has_param) =
@@ -4386,10 +4416,8 @@ fn create_nestloop_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> Pg
     // The inner side sees the outer rels as nestloop-param sources.
     let save_outer_rels =
         crate::relnode::relids_copy(mcx, &run.root.curOuterRels);
-    let outerrelids = {
-        let r = run.root.path(outer_path).base().parent;
-        crate::relnode::relids_copy(mcx, &run.root.rel(r).relids)
-    };
+    let outerrelids =
+        with_top_parents(run, &run.root.rel(run.root.path(outer_path).base().parent).relids);
     run.root.curOuterRels =
         crate::relnode::relids_union(mcx, &run.root.curOuterRels, &outerrelids);
 
@@ -4413,8 +4441,10 @@ fn create_nestloop_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> Pg
         otherclauses = replace_nestloop_params_list(run, &otherclauses)?;
     }
 
-    let req_outer =
-        crate::relnode::relids_copy(mcx, crate::pathnode::path_req_outer(run.root.path(path_id).base()));
+    let req_outer = nestloop_required_outer(
+        run,
+        crate::pathnode::path_req_outer(run.root.path(path_id).base()),
+    );
     let nest_params =
         crate::paramassign::identify_current_nestloop_params(run, &outerrelids, &req_outer)?;
 

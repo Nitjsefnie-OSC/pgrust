@@ -20,6 +20,7 @@ mod plan_shapes;
 mod gravity_paths;
 mod pgrc_cost;
 mod amcost_pin;
+mod pg187;
 
 // (level, message) of every ereport_msg the planner emitted, tree-wide.
 pub(crate) fn logged() -> &'static std::sync::Mutex<Vec<(types_error::ErrorLevel, String)>> {

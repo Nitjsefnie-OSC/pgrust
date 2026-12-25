@@ -614,7 +614,7 @@ pub fn extract_subquery_tlist<'mcx>(
 }
 
 // find_var_for_subquery_tle (pathkeys.c).
-fn find_var_for_subquery_tle<'mcx>(
+pub(crate) fn find_var_for_subquery_tle<'mcx>(
     run: &PlannerRun<'mcx>,
     rel: types_pathnodes::RelId,
     tle: &SubTle<'mcx>,
@@ -623,7 +623,10 @@ fn find_var_for_subquery_tle<'mcx>(
     for &id in run.root.rel_reltarget(rel).exprs.iter() {
         let node = *run.root.expr_node(id);
         let Some(var) = node.as_var() else { continue };
-        debug_assert!(var.varno as u32 == run.root.rel(rel).relid);
+        // an appendrel child's targetlist may hold a lateral reference's Var
+        if var.varno as u32 != run.root.rel(rel).relid {
+            continue;
+        }
         if var.varattno as i32 == tle.resno {
             let copy = types_nodes::primnodes::Var {
                 varnullingrels: var.varnullingrels.clone_in(mcx)?,

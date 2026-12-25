@@ -503,6 +503,21 @@ pub fn contain_context_dependent_node(clause: Node<'_>) -> PgResult<bool> {
     ContainContextDependent { casetestexpr_ok: false }.visit(clause)
 }
 
+// CVE-2026-116327: a CaseTestExpr or internal Param may stand for a Var elsewhere in the query.
+struct ContainVarOrRepresentative;
+
+impl<'mcx> NodeWalker<'mcx> for ContainVarOrRepresentative {
+    fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+        match node.node_tag() {
+            NodeTag::T_Var => Ok(node.as_var().unwrap().varlevelsup == 0),
+            NodeTag::T_CurrentOfExpr | NodeTag::T_CaseTestExpr => Ok(true),
+            NodeTag::T_Param => Ok(node.as_param().unwrap().paramkind != ParamKind::PARAM_EXTERN),
+            NodeTag::T_PlaceHolderVar if node.as_place_holder_var().unwrap().phlevelsup == 0 => Ok(true),
+            _ => expression_tree_walker(node, self),
+        }
+    }
+}
+
 struct ContainLeakedVars;
 
 impl<'mcx> NodeWalker<'mcx> for ContainLeakedVars {
@@ -535,7 +550,7 @@ impl<'mcx> NodeWalker<'mcx> for ContainLeakedVars {
             | NodeTag::T_CoerceViaIO
             | NodeTag::T_ArrayCoerceExpr => {
                 if check_functions_in_node(node, &mut |f| Ok(!get_func_leakproof(f)?))?
-                    && var_seams::contain_var_clause::call(node)?
+                    && ContainVarOrRepresentative.visit(node)?
                 {
                     return Ok(true);
                 }
@@ -544,7 +559,7 @@ impl<'mcx> NodeWalker<'mcx> for ContainLeakedVars {
             // and store-leaky; rule rewriting can put an assignment in a qual.
             NodeTag::T_SubscriptingRef => {
                 if node.as_subscripting_ref().unwrap().refassgnexpr.is_some()
-                    && var_seams::contain_var_clause::call(node)?
+                    && ContainVarOrRepresentative.visit(node)?
                 {
                     return Ok(true);
                 }
@@ -556,8 +571,8 @@ impl<'mcx> NodeWalker<'mcx> for ContainLeakedVars {
                 for (i, opno) in rc.opnos.iter().enumerate() {
                     let funcid = lsyscache::operator::get_opcode(opno)?;
                     if !get_func_leakproof(funcid)?
-                        && (var_seams::contain_var_clause::call(rc.largs.nth(i))?
-                            || var_seams::contain_var_clause::call(rc.rargs.nth(i))?)
+                        && (ContainVarOrRepresentative.visit(rc.largs.nth(i))?
+                            || ContainVarOrRepresentative.visit(rc.rargs.nth(i))?)
                     {
                         return Ok(true);
                     }
@@ -567,7 +582,7 @@ impl<'mcx> NodeWalker<'mcx> for ContainLeakedVars {
                 let mm = node.as_min_max_expr().unwrap();
                 let cmp = typcache_seams::type_cache_cmp_proc::call(mm.minmaxtype)?;
                 let leakproof = OidIsValid(cmp) && get_func_leakproof(cmp)?;
-                if !leakproof && var_seams::contain_var_clause::call(node)? {
+                if !leakproof && ContainVarOrRepresentative.visit(node)? {
                     return Ok(true);
                 }
             }

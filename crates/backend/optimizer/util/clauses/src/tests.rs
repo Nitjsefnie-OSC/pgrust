@@ -472,6 +472,10 @@ fn pseudo_constant_and_leaked_vars() {
     let consts_only = minmax(mcx, true, &[int4_const(mcx, Some(1)), int4_const(mcx, Some(2))]);
     assert!(!contain_leaked_vars(consts_only).unwrap());
 
+    // A leaky function over a CaseTestExpr counts as over a Var (CVE-2026-116327).
+    let cte = Node::mk(mcx, types_nodes::primnodes::CaseTestExpr { typeId: 23, typeMod: -1, collation: 0 }).unwrap();
+    assert!(contain_leaked_vars(op_expr(mcx, 551, F_INT4PL, 23, &[cte, c])).unwrap());
+
     // SubscriptingRef: a fetch is leakproof, a store (a rule-rewritten
     // assignment landing in a qual) is not (clauses.c:1355-1365).
     let arr = Node::mk_var(mcx, 1, 2, 1007, -1, 0, 0).unwrap();

@@ -362,8 +362,12 @@ pub fn FetchUtilityStatementTargetList<'a, 'mcx>(
             if fstmt.ismove {
                 return Ok(PgVec::new_in(mcx));
             }
-            let sub =
-                portalmem::GetPortalByName(fstmt.portalname).expect("PortalIsValid(subportal)");
+            let Some(sub) = portalmem::GetPortalByName(fstmt.portalname) else {
+                return Err(Box::new(
+                    types_error::PgError::error(format!("cursor \"{}\" does not exist", fstmt.portalname.unwrap_or_default()))
+                        .with_sqlstate(types_error::ERRCODE_UNDEFINED_CURSOR),
+                ));
+            };
             let p = sub.borrow();
             let out = FetchPortalTargetList(mcx, &p);
             drop(p);

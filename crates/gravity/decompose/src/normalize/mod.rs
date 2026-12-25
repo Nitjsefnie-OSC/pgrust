@@ -77,16 +77,22 @@
 //!   hashed or sorted, a Group or a Unique) is `count(DISTINCT k)` over the grouping's input below its Sorts; over a
 //!   nullable key or several keys (DC-21) it is `count(DISTINCT ROW(k1, .., kn))`: a row is never NULL and record_eq
 //!   holds two NULL fields equal, so each group, the NULL one too, counts once.
+//! - `late_row`: the whole row of a subquery a write joins to (`wholerow{rowmarkId}`, the copy EvalPlanQual rechecks a
+//!   concurrently updated row with) is formed after the join and its filters, from the row's own columns, not for every
+//!   row the subquery hands the join: the same `record`, made for the rows the write writes.
 
 use datum::Datum;
+use types_core::catalog::RECORDOID;
 use types_core::{BOOLOID, DATEOID, INT2OID, INT4OID, INT8OID, TIMESTAMPOID, TIMESTAMPTZOID};
 use types_nodes::list::NodeList;
 use types_nodes::bitmapset::Bitmapset;
+use types_nodes::jointype::JoinType;
 use types_nodes::parsenodes::SortGroupClause;
 use types_nodes::plannodes::{Agg, Plan};
 use types_nodes::primnodes::{Aggref, BoolExpr, BoolExprType, CaseExpr, CaseWhen, CoercionForm, Const, FuncExpr, OpExpr, RowExpr, ScalarArrayOpExpr, TargetEntry, Var, OUTER_VAR};
 use types_nodes::{Node, NodeTag};
 use mcx::{CollectIn, GrowIn};
+use gravity_program::Cmd;
 
 // the LIKE twins' spelling rules are gravity_program::twin's (NEW-19); re-exported for this module's callers
 pub use gravity_program::twin::{textpos_test, twin_pattern};
@@ -96,11 +102,13 @@ use crate::admit::Refusal;
 use crate::catalog::Facts;
 use crate::graph::{Op, PipelineGraph};
 use crate::ledger::Kind;
+use crate::join::JoinDesc;
 use crate::ops::shared::agg::{AGG_HASHED, AGG_PLAIN, AGG_SORTED};
+use crate::ops::shared::record_row::RecordRow;
 use crate::walk::{Builder, STMT_NODE};
 
 /// Bumped by every rule change: normalize's output is what the content key hashes, so the rule set is part of the key.
-pub const NORMALIZE_VERSION: u32 = 14;
+pub const NORMALIZE_VERSION: u32 = 15;
 
 /// One plan node in canonical form, before the builder maps it (`Builder::plan`). Without a node allocator (plain
 /// `decompose`) nothing is rewritten. The new node keeps the old one's `plan_node_id`; PG's `PlannedStmt` is untouched,
@@ -332,7 +340,7 @@ fn row_agg<'p>(mcx: mcx::Mcx<'p>, m: RowCount<'p>) -> types_error::PgResult<Node
         fields.lappend(mcx, Node::mk(mcx, Var { varattno: at, varnullingrels: v.varnullingrels.clone_in(mcx)?, ..*v })?)?;
         names.lappend(mcx, Node::mk_string(mcx, ROW_NAMES[i])?)?;
     }
-    let row = Node::mk(mcx, RowExpr { args: fields, row_typeid: types_core::catalog::RECORDOID, row_format: CoercionForm::COERCE_IMPLICIT_CAST, colnames: names, location: -1 })?;
+    let row = Node::mk(mcx, RowExpr { args: fields, row_typeid: RECORDOID, row_format: CoercionForm::COERCE_IMPLICIT_CAST, colnames: names, location: -1 })?;
     let mut tlist = NodeList::with_capacity(mcx, m.outer.plan.targetlist.len())?;
     for t in m.outer.plan.targetlist.iter().filter_map(|t| t.as_target_entry()) {
         let a = t.expr.as_aggref().expect("distinct_count matched count(*)");
@@ -341,7 +349,7 @@ fn row_agg<'p>(mcx: mcx::Mcx<'p>, m: RowCount<'p>) -> types_error::PgResult<Node
         let count = Aggref {
             aggfnoid: F_COUNT_ANY,
             inputcollid: 0,
-            aggargtypes: types_nodes::list::OidList::make1(mcx, types_core::catalog::RECORDOID)?,
+            aggargtypes: types_nodes::list::OidList::make1(mcx, RECORDOID)?,
             aggdirectargs: NodeList::nil(),
             args: NodeList::make1(mcx, arg)?,
             aggorder: NodeList::nil(),
@@ -371,8 +379,60 @@ pub fn graph<'p>(g: &mut PipelineGraph<'p>, facts: &dyn Facts, alloc: Option<mcx
                 _ => scan = None,
             }
         }
+        late_row(mcx, &g.record_rows, &mut p.ops).map_err(|_| Refusal::shape(Kind::ModifyTable, STMT_NODE, "normalize: out of memory"))?;
     }
     Ok(())
+}
+
+/// `late_row` (module doc) over one pipeline's ops: `[.., Project(from), {Filter | a probe handing its outer row on}.., Project(to),
+/// Write]`, `to` passing on a `record` Var `from` forms of a subquery scan whose every column `from` passes on bare too.
+fn late_row<'p>(mcx: mcx::Mcx<'p>, rows: &[RecordRow<'p>], ops: &mut [Op<'p>]) -> types_error::PgResult<()> {
+    let Some(w) = ops.iter().position(|o| matches!(o, Op::Write(d) if matches!(d.cmd, Cmd::Update | Cmd::Delete))) else { return Ok(()) };
+    let Some(to) = w.checked_sub(1) else { return Ok(()) };
+    let Op::Project(tl) = ops[to] else { return Ok(()) };
+    let Some(from) = ops[..to].iter().rposition(|o| matches!(o, Op::Project(_))) else { return Ok(()) };
+    let Op::Project(fl) = ops[from] else { return Ok(()) };
+    for te in tl.iter().filter_map(|n| n.as_target_entry()).filter(|t| t.resjunk) {
+        let Some(at) = te.expr.as_var().filter(|v| v.varno == OUTER_VAR && v.varattno > 0 && v.varlevelsup == 0 && v.vartype == RECORDOID).map(|v| v.varattno) else { continue };
+        let Some(whole) = fl.iter().filter_map(|n| n.as_target_entry()).find(|t| t.resno == at).and_then(|t| t.expr.as_var()).filter(|v| v.varattno == 0 && v.varlevelsup == 0 && v.varno > 0) else { continue };
+        let Some(r) = rows.iter().find(|r| r.scanrelid as i32 == whole.varno && r.named == 0 && r.whole == 0 && r.node_id >= 0) else { continue };
+        let free = |n: Node<'p>| crate::expr::walk(n, &mut |x| !x.as_var().is_some_and(|v| v.varno == OUTER_VAR && v.varlevelsup == 0 && (v.varattno == at || v.varattno == 0)));
+        let between = ops[from + 1..to].iter().all(|o| match o {
+            Op::Filter(q) => free(*q),
+            Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, clauses, keys, qual, .. }) => clauses.iter().chain(keys.iter()).chain(qual.iter()).all(free),
+            _ => false,
+        });
+        if !between || !tl.iter().filter_map(|n| n.as_target_entry()).filter(|t| t.resno != te.resno).all(|t| free(t.expr)) {
+            continue;
+        }
+        let (mut args, mut names) = (NodeList::with_capacity(mcx, r.cols.len())?, NodeList::with_capacity(mcx, r.cols.len())?);
+        for c in r.cols.iter() {
+            let bare = fl.iter().filter_map(|n| n.as_target_entry()).find_map(|t| t.expr.as_var().filter(|v| v.varno == whole.varno && v.varattno == c.resno && v.varlevelsup == 0).map(|v| (t.resno, v)));
+            let Some((resno, v)) = bare else { break };
+            args.lappend(mcx, Node::mk(mcx, Var { varno: OUTER_VAR, varattno: resno, varnullingrels: v.varnullingrels.clone_in(mcx)?, ..*v })?)?;
+            names.lappend(mcx, Node::mk_string(mcx, c.name)?)?;
+        }
+        if args.len() != r.cols.len() {
+            continue;
+        }
+        let row = Node::mk(mcx, RowExpr { args, row_typeid: RECORDOID, row_format: CoercionForm::COERCE_IMPLICIT_CAST, colnames: names, location: -1 })?;
+        let none = Node::mk_const(mcx, RECORDOID, -1, 0, -1, Datum::null(), true, false)?;
+        (ops[from], ops[to]) = (Op::Project(with_entry(mcx, fl, at, none)?), Op::Project(with_entry(mcx, tl, te.resno, row)?));
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// `l` with entry `resno`'s expression `expr`.
+fn with_entry<'p>(mcx: mcx::Mcx<'p>, l: &'p NodeList<'p>, resno: i16, expr: Node<'p>) -> types_error::PgResult<&'p NodeList<'p>> {
+    let mut out = NodeList::with_capacity(mcx, l.len())?;
+    for n in l.iter() {
+        out.lappend(mcx, match n.as_target_entry().filter(|t| t.resno == resno) {
+            Some(t) => Node::mk(mcx, TargetEntry { expr, ..*t })?,
+            None => n,
+        })?;
+    }
+    Ok(Node::mk_list(mcx, out)?.as_list().expect("a list"))
 }
 
 /// One leading filter of a scan (`scan`: its range table index and relation) in canonical form: `scan_expr`, then

@@ -919,3 +919,22 @@ fn an_integer_identity_is_its_operand() {
     let n = Node::mk(m, OpExpr { opno: 686, opfuncid: 465, opresulttype: types_core::INT8OID, opretset: false, opcollid: 0, inputcollid: 0, args, location: -1 }).unwrap();
     assert_eq!(identity_class(n), None);
 }
+
+/// `late_row`: an UPDATE joined to a grouped subquery (`.. FROM (SELECT v, sum(cost) ..) x WHERE x.v = o.v`) forms the
+/// subquery's whole row, its COPY mark's junk column, above the join from the row's columns, and not below it.
+#[test]
+fn a_writes_copied_row_is_formed_above_the_join() {
+    let ctx = MemoryContext::new("normalize");
+    let fx = gravity_decompose::corpus::load(ctx.mcx(), include_str!("../../lowerv4/tests/hashjoin/update-resident.plan")).unwrap();
+    let arena = gravity_program::Arena::new(1 << 22);
+    let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the update maps");
+    let ops = g.pipelines.iter().find(|p| p.ops.iter().any(|o| matches!(o, gravity_decompose::Op::Write(_)))).expect("the write's pipeline").ops.iter();
+    let lists: Vec<&NodeList<'_>> = ops.filter_map(|o| if let gravity_decompose::Op::Project(l) = o { Some(*l) } else { None }).collect();
+    let [.., from, to] = lists[..] else { panic!("the subquery's list and the join's") };
+    let entry = |l: &'_ NodeList<'_>, f: &dyn Fn(Node<'_>) -> bool| l.iter().filter(|n| n.as_target_entry().is_some_and(|t| f(t.expr))).count();
+    assert_eq!(entry(from, &|e| e.as_var().is_some_and(|v| v.varattno == 0)), 0, "no whole row below the join");
+    let row = to.iter().find_map(|n| n.as_target_entry()?.expr.as_row_expr()).expect("the row above it");
+    let cols: Vec<i16> = row.args.iter().map(|a| a.as_var().unwrap().varattno).collect();
+    let names: Vec<&str> = row.colnames.iter().map(|c| c.as_string().unwrap().sval).collect();
+    assert_eq!((&cols[..], &names[..]), (&[1, 2][..], &["v", "cost"][..]));
+}

@@ -41,6 +41,16 @@ fn a_merge_over_a_cte_makes_no_run_of_it() {
     assert_eq!((readers(store).len(), readers(store)), (1, readers(run)), "the sorts that read the CTE's store");
 }
 
+/// A CTE whose own plan ends in a sort (tests/ctescan/merge-sorted-cte.plan) is merged as any arm: its row is no projection's.
+#[test]
+fn a_merge_takes_a_cte_that_ends_in_a_sort() {
+    let p = common::manifest_dir().join("tests/ctescan/merge-sorted-cte.plan");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    if let Err(e) = common::lower_fixture(&text).expect("the fixture decomposes") {
+        panic!("refused: {e:?}");
+    }
+}
+
 fn grown(plan: &str) {
     let p = common::manifest_dir().join(plan);
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));

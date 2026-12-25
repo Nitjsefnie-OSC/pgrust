@@ -166,12 +166,12 @@ pub(crate) fn builtin_keys(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
 }
 
 /// Arm `a` of `m` reads a CTE's store, which its reader can read in its place: no pruning, a reader no rerun set re-opens,
-/// and no other arm's or the reader's own slot. The store is the statement's (ops/ctescan/lower.rs), pulled by whoever
-/// reads past its rows.
+/// and no other arm's or the reader's own slot, its row a projection's (`ctescan::lower::cols`; not a sort's). The store is
+/// the statement's (ops/ctescan/lower.rs), pulled by whoever reads past its rows.
 pub(crate) fn cte_arm(gx: &Gx<'_, '_>, m: &Merge<'_>, a: usize) -> bool {
     let ps = gx.pipelines();
     let Source::Breaker { slot } = ps[a].source else { return false };
-    gx.life_of(a, slot).is_some_and(|l| crate::ops::ctescan::lower::is_cte(gx, l.0 as usize))
+    gx.life_of(a, slot).is_some_and(|l| crate::ops::ctescan::lower::is_cte(gx, l.0 as usize) && matches!(ps[l.0 as usize].ops.last(), Some(Op::Project(_))))
         && crate::ops::append::merge::prune_of(gx, m.reader).is_none()
         && !crate::rerun::sets::in_owner_set(gx, m.reader)
         && (a + 1..=m.reader).all(|q| ps[q].desc.produces() != Some(slot) && !ps[q].desc.consumes.contains(&slot))

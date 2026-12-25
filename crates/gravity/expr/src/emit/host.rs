@@ -47,7 +47,40 @@ pub fn cell_width(prog: &Program<'_>) -> usize {
 
 /// `cell_width` over a program's sites wherever its lists are (a template's: `EmitState::of`).
 fn sites_width(sites: &[Call]) -> usize {
-    sites.iter().map(|c| c.nargs as usize).max().unwrap_or(0)
+    sites.iter().map(|c| c.nargs as usize + if numeric_step(c) { KEEP_WORDS } else { 0 }).max().unwrap_or(0)
+}
+
+/// The words of a kept image, and the slot that holds one behind a `numeric_step` site's arguments: the integer it came
+/// from, whether one is kept, the image (`keep`, scalar.rs `kept`).
+const KEEP_IMG: usize = 4;
+pub const KEEP_WORDS: usize = 2 + KEEP_IMG;
+
+/// A cast of an integer to numeric: the step below which a kept value's input is one word.
+pub fn int_to_numeric(call: &Call) -> bool {
+    matches!(call.how, How::Shim { shim, .. } if matches!(shim.name, "int2_numeric" | "int4_numeric" | "int8_numeric"))
+}
+
+/// A numeric computed from its arguments alone (immutable, no setting read): what a kept value may be made of.
+pub fn numeric_step(call: &Call) -> bool {
+    int_to_numeric(call) || matches!(call.how, How::Shim { shim, .. } if matches!(shim.name, "numeric_add" | "numeric_sub" | "numeric_mul" | "numeric_div" | "numeric_mod" | "numeric_abs" | "numeric_ceil" | "numeric_floor" | "numeric_round" | "numeric_trunc" | "numeric_uminus"))
+}
+
+gravity_abi::host! {
+    /// Keeps the numeric at `image` in `slot` as the value of `key`; one longer than the slot leaves it empty.
+    /// # Safety — `slot` is the `KEEP_WORDS` words behind a live cell's arguments, `image` a numeric datum.
+    pub unsafe fn keep(slot: u64, key: u64, image: u64) {
+        use types_tuple::varatt;
+        let (slot, p) = (slot as *mut u64, image as *const u8);
+        *slot.add(1) = 0;
+        if !varatt::varatt_is_4b_u(p) && !(varatt::varatt_is_1b(p) && !varatt::varatt_is_1b_e(p)) {
+            return;
+        }
+        let len = varatt::varsize_any(p);
+        if len <= KEEP_IMG * 8 {
+            core::ptr::copy_nonoverlapping(p, slot.add(2).cast::<u8>(), len);
+            (*slot, *slot.add(1)) = (key, 1);
+        }
+    }
 }
 
 /// The null bytes of a cell `width` wide: after its argument words.
@@ -190,21 +223,42 @@ gravity_abi::host! {
     }
 }
 
+/// `f` over the payload of numeric datum `a` at an even address; `None`: not a plain image, or `f`'s.
+/// # Safety — `a` is a non-null numeric datum.
+#[inline(always)]
+unsafe fn digits_of<T>(a: u64, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    let p = payload(a as *const u8)?;
+    if p.as_ptr() as usize % 2 == 0 {
+        return f(p);
+    }
+    // a short header leaves the digits at any address: they are read as words, so from an aligned copy (126 bytes at most)
+    let mut words = [core::mem::MaybeUninit::<u64>::uninit(); 16];
+    let q = words.as_mut_ptr().cast::<u8>();
+    core::ptr::copy_nonoverlapping(p.as_ptr(), q, p.len());
+    f(core::slice::from_raw_parts(q, p.len()))
+}
+
 gravity_abi::host! {
     /// `numeric_float8`'s leaf (`leaf`): a finite value whose digits decide the double in one operation.
     /// # Safety — `a` is a non-null numeric datum; `out` a live word.
     pub unsafe fn numeric_f8(a: u64, out: u64) -> u64 {
-        let Some(mut p) = payload(a as *const u8) else { return STATUS_NULL as u64 };
-        // a short header leaves the digits at any address: they are read as words, so from an aligned copy (126 bytes at most)
-        let mut words = [core::mem::MaybeUninit::<u64>::uninit(); 16];
-        if p.as_ptr() as usize % 2 != 0 {
-            let q = words.as_mut_ptr().cast::<u8>();
-            core::ptr::copy_nonoverlapping(p.as_ptr(), q, p.len());
-            p = core::slice::from_raw_parts(q, p.len());
-        }
-        match adt_numeric::numeric_float8_exact(p) {
+        match digits_of(a, adt_numeric::numeric_float8_exact) {
             Some(v) => {
                 *(out as *mut f64) = v;
+                STATUS_OK as u64
+            }
+            None => STATUS_NULL as u64,
+        }
+    }
+}
+
+gravity_abi::host! {
+    /// How integer `v` compares with numeric `a` (-1, 0 or 1 in `out`), a miss as `leaf`'s (fuse.rs `int_cmp`).
+    /// # Safety — as `numeric_f8`.
+    pub unsafe fn int_numeric_cmp(v: u64, a: u64, out: u64) -> u64 {
+        match digits_of(a, |p| adt_numeric::numeric_cmp_int64(p, v as i64)) {
+            Some(o) => {
+                *(out as *mut i64) = o.reverse() as i64;
                 STATUS_OK as u64
             }
             None => STATUS_NULL as u64,

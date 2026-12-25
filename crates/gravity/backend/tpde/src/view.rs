@@ -2406,8 +2406,10 @@ impl<'s> FnView<'s> {
                     self.results[ii] = u32::MAX;
                 }
                 Op::Conv { op: ConvOp::Zext, to: Type::I64, a } => {
+                    let from = func.values[a.index()];
                     let a = self.rename[a.index()] as usize;
-                    if a >= nv || self.rename[r] as usize != r || uses[a] != 1 || def_inst[a] == u32::MAX || !matches!(func.values[a], Type::I8 | Type::I16 | Type::I32) {
+                    // `from` is wider than the load where a sign extension of it was renamed (`sext_copy`)
+                    if a >= nv || func.values[a] != from || self.rename[r] as usize != r || uses[a] != 1 || def_inst[a] == u32::MAX || !matches!(func.values[a], Type::I8 | Type::I16 | Type::I32) {
                         continue;
                     }
                     let li = def_inst[a];

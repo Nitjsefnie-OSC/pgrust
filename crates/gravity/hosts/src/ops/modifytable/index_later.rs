@@ -14,7 +14,6 @@ use types_rel::Relation;
 use types_relscan::IndexAmKind;
 use types_storage::lock::{NoLock, RowExclusiveLock};
 use types_tuple::itemptr::{ItemPointerData, ItemPointerGetBlockNumber, ItemPointerGetOffsetNumber};
-use types_tuple::HeapTupleData;
 
 use crate::ops::modifytable::trigger_stmt::{later, Held};
 use crate::scratch::NodeScratch;
@@ -86,14 +85,14 @@ impl Later {
     }
 
     /// The places of the rows waiting, in their order; none: they are not to be had, and their entries go.
-    pub(crate) fn place(&mut self, rows: &[HeapTupleData<'_>]) {
+    pub(crate) fn place(&mut self, rows: impl ExactSizeIterator<Item = ItemPointerData>) {
         let (n, waiting) = (self.columns.len() + 1, core::mem::take(&mut self.waiting));
         let first = self.len() - waiting;
-        if rows.is_empty() {
+        if rows.len() == 0 {
             return self.words.truncate(first * n);
         }
         debug_assert_eq!(rows.len(), waiting);
-        self.words[first * n..].iter_mut().skip(n - 1).step_by(n).zip(rows).for_each(|(w, t)| *w |= place(&t.t_self));
+        self.words[first * n..].iter_mut().skip(n - 1).step_by(n).zip(rows).for_each(|(w, t)| *w |= place(&t));
     }
 
     /// Every entry held into its index.
@@ -144,4 +143,29 @@ fn place(tid: &ItemPointerData) -> u64 {
 
 fn sort<const W: usize>(words: &mut [u64]) {
     words.as_chunks_mut::<W>().0.sort_unstable();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry's words order as its index does, NULLs, descending columns and signs with it, and a waiting row's place
+    /// lands in its own entry alone, beside its row and its NULL bits.
+    #[test]
+    fn an_entry_waits_for_its_place() {
+        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX), (!SIGN, 0)], words: Vec::new(), unique: true, waiting: 0 };
+        let (at, null) = (|b, o| ItemPointerData::new(b, o), [false, true]);
+        assert!(!l.push(&[Datum::from_i32(-1), Datum::from_i32(5)], &[false; 2], Some(&at(7, 3))));
+        assert!(!l.push(&[Datum::from_i32(4), Datum::null()], &null, None));
+        assert!(!l.push(&[Datum::from_i32(4), Datum::from_i32(9)], &[false; 2], None));
+        assert_eq!((l.len(), l.waiting), (3, 2));
+        l.place([at(u32::MAX - 1, 2047), at(8, 1)].into_iter());
+        let last: Vec<u64> = l.words.chunks(3).map(|e| e[2]).collect();
+        assert_eq!(last, [7 << 15 | 3 << 4, 1 << 47 | (u32::MAX as u64 - 1) << 15 | 2047 << 4 | 2, 2 << 47 | 8 << 15 | 1 << 4]);
+        assert!(l.words[0] < l.words[3] && l.words[3] == l.words[6] && l.words[4] < l.words[7]);
+        // rows that are not to be had take their entries with them
+        l.push(&[Datum::from_i32(1), Datum::from_i32(1)], &[false; 2], None);
+        l.place([].into_iter());
+        assert_eq!((l.len(), l.waiting), (3, 0));
+    }
 }

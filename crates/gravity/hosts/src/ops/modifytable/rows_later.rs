@@ -64,7 +64,11 @@ impl HeldRows {
         let mut formed = heaptuple::heap_form_tuple(cache_mcx(&self.images), &heap.rd_att, values, nulls)?;
         let queue = self.triggers.is_some() && self.checks.as_mut().is_none_or(|c| c.iter_mut().fold(false, |any, (a, seen)| !nulls[*a] && fresh(seen, values[*a].as_u64()) || any));
         if heapam::heap_wants_toast(heap, formed.as_tuple()) {
-            self.place(heap)?;
+            if !self.tuples.is_empty() {
+                drop(formed); // the rows' way into the heap resets the images' context
+                self.place(heap)?;
+                formed = heaptuple::heap_form_tuple(cache_mcx(&self.images), &heap.rd_att, values, nulls)?;
+            }
             heapam::heap_insert(heap, formed.as_tuple_mut(), self.cid, 0, None)?;
             let tid = formed.as_tuple().t_self;
             drop(formed);
@@ -113,7 +117,7 @@ impl HeldRows {
         }
         let r = heapam::heap_insert_many(heap, &mut tuples, self.cid);
         for l in &self.entries {
-            l.borrow_mut().place(if r.is_ok() { &tuples } else { &[] });
+            l.borrow_mut().place(tuples[..if r.is_ok() { tuples.len() } else { 0 }].iter().map(|t| t.t_self));
         }
         r?;
         for (t, _) in tuples.iter().zip(&queue).filter(|(_, &q)| q) {
@@ -124,5 +128,20 @@ impl HeldRows {
         (self.tuples, self.queue) = (tuples, queue);
         self.images.reset();
         self.entries.iter().filter(|l| l.borrow().is_full()).try_for_each(|l| l.borrow_mut().finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value is fresh once while its slot keeps it; a forgotten one is fresh again (one more check, never one less).
+    #[test]
+    fn a_value_asks_for_its_check_once() {
+        let mut seen = vec![None; SEEN];
+        assert_eq!((0..100).filter(|&v| fresh(&mut seen, v)).count(), 100);
+        assert!(!fresh(&mut seen, 99) && fresh(&mut seen, u64::MAX) && !fresh(&mut seen, u64::MAX));
+        let many: Vec<u64> = (0..100_000).collect();
+        many.iter().for_each(|&v| assert!(fresh(&mut seen, v) || v < 100));
     }
 }

@@ -720,8 +720,8 @@ impl SlotColumns {
             self.walk = h.base.tts_tupleDescriptor.as_ref().and_then(|d| ColumnWalk::new(&d.compact_attrs, cols));
         }
         // a prefix the qual deformed is reused
-        match (&self.walk, &h.tuple) {
-            (Some(w), Some(t)) if h.base.tts_nvalid == 0 => w.read(t, usize::MAX, put),
+        match (&mut self.walk, &h.tuple) {
+            (Some(w), Some(t)) if h.base.tts_nvalid == 0 => w.read_all(t, put),
             _ => false,
         }
     }

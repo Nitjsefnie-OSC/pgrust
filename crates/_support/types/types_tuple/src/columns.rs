@@ -26,6 +26,44 @@ pub struct ColumnWalk {
     steps: alloc::vec::Vec<Step>,
     /// The highest column read.
     last: usize,
+    /// The layouts of the tuples read last (`read_all`), by a hash of their present columns.
+    kept: [Kept; KEPT],
+}
+
+const KEPT: usize = 8;
+
+/// One place of `ColumnWalk::kept`: the present columns of the last tuple that asked for it, and their layout once two in
+/// a row had them.
+#[derive(Default)]
+struct Kept {
+    present: u64,
+    layout: Option<Layout>,
+}
+
+/// Where the columns read lie in a tuple whose present columns are known: legs of fixed-length columns, each at a constant
+/// offset from its leg's start, a varlena between one leg and the next.
+struct Layout {
+    legs: alloc::vec::Vec<Leg>,
+    reads: alloc::vec::Vec<Read>,
+    nulls: alloc::vec::Vec<u16>,
+}
+
+struct Leg {
+    /// The alignment of the leg's start.
+    align: u8,
+    /// The varlena behind the leg's fixed-length columns: its alignment and cell.
+    text: Option<(u8, u16)>,
+    /// The bytes of the fixed-length columns.
+    fixed: u32,
+    /// The end of the leg's cells in `Layout::reads`.
+    reads: u32,
+}
+
+struct Read {
+    at: u32,
+    len: i16,
+    byval: bool,
+    cell: u16,
 }
 
 impl ColumnWalk {
@@ -49,7 +87,7 @@ impl ColumnWalk {
                 _ => steps.push(Step { bits: 1 << i, len: a.attlen, align: a.attalignby, byval: a.attbyval, cell }),
             }
         }
-        Some(ColumnWalk { steps, last })
+        Some(ColumnWalk { steps, last, kept: Default::default() })
     }
 
     /// Gives `put` cell `k` = column `cols[k]` of `tuple`, for the columns up to `upto`, in column order. `tuple` is of the
@@ -63,13 +101,7 @@ impl ColumnWalk {
         }
         let (tp, data_len) = (tuple.getstruct(), tuple_data_len(tuple));
         let reach = if upto < 64 { (1 << upto) - 1 } else { u64::MAX };
-        let mut present = reach;
-        if tuple.has_nulls() {
-            let mut word = [0u8; 8];
-            // SAFETY: the null bitmap covers `natts` bits.
-            unsafe { core::ptr::copy_nonoverlapping(tuple.bits_ptr(), word.as_mut_ptr(), natts.div_ceil(8).min(8)) };
-            present &= u64::from_le_bytes(word);
-        }
+        let present = reach & present(tuple, natts);
         let mut off = 0usize;
         for s in &self.steps {
             let live = present & s.bits;
@@ -95,25 +127,128 @@ impl ColumnWalk {
                 off = end;
                 continue;
             }
-            if off >= data_len {
+            off = varlen(tp, off, data_len, s, &mut put);
+        }
+        true
+    }
+
+    /// `read` of all the columns. Tuples that lie one after the other mostly miss the same columns: their layout is worked
+    /// out once.
+    #[inline]
+    pub fn read_all(&mut self, tuple: &HeapTupleData<'_>, mut put: impl FnMut(usize, Datum, bool)) -> bool {
+        let natts = tuple.t_data().natts() as usize;
+        if natts < self.last {
+            return false;
+        }
+        let present = present(tuple, natts) & u64::MAX >> (64 - self.last);
+        let at = (present.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
+        let k = &mut self.kept[at];
+        let Some(l) = k.layout.as_ref().filter(|_| k.present == present) else {
+            k.layout = if k.present == present { Layout::new(&self.steps, present) } else { None };
+            self.kept[at].present = present;
+            return self.read(tuple, usize::MAX, put);
+        };
+        let (tp, data_len) = (tuple.getstruct(), tuple_data_len(tuple));
+        for &c in &l.nulls {
+            put(c as usize, Datum::null(), true);
+        }
+        let (mut off, mut reads) = (0usize, l.reads.iter());
+        let mut from = 0;
+        for leg in &l.legs {
+            let start = att_nominal_alignby(off, leg.align);
+            off = start + leg.fixed as usize;
+            if off > data_len {
                 deform_corrupt();
             }
-            // SAFETY: `off` is inside the image, before and (checked again) after the alignment; a string's end is looked
-            // for inside it only.
-            unsafe {
-                off = if s.len == -1 { att_pointer_alignby(off, s.align, -1, tp.add(off)) } else { att_nominal_alignby(off, s.align) };
-                if off >= data_len {
-                    deform_corrupt();
-                }
-                let rest = core::slice::from_raw_parts(tp.add(off), data_len - off);
-                if s.cell != UNREAD {
-                    put(s.cell as usize, Datum::from_usize(rest.as_ptr() as usize), false);
-                }
-                let len = if s.len == -1 { varsize_bounded(rest.as_ptr(), rest.len()) } else { rest.iter().position(|&b| b == 0).map(|n| n + 1) };
-                off += len.unwrap_or_else(|| deform_corrupt());
+            for r in reads.by_ref().take((leg.reads - from) as usize) {
+                // SAFETY: the column's bytes end at or before `off`, inside the image.
+                put(r.cell as usize, unsafe { fetch_att(tp.add(start + r.at as usize), r.byval, r.len as i32) }, false);
+            }
+            from = leg.reads;
+            if let Some((align, cell)) = leg.text {
+                off = varlen(tp, off, data_len, &Step { bits: 0, len: -1, align, byval: false, cell }, &mut put);
             }
         }
         true
+    }
+}
+
+impl Layout {
+    /// `None`: a tuple with a cstring, which `read` steps over.
+    #[cold]
+    fn new(steps: &[Step], present: u64) -> Option<Layout> {
+        let mut l = Layout { legs: alloc::vec::Vec::new(), reads: alloc::vec::Vec::new(), nulls: alloc::vec::Vec::new() };
+        let mut leg = Leg { align: 8, text: None, fixed: 0, reads: 0 };
+        for s in steps {
+            let live = (present & s.bits).count_ones();
+            if live == 0 {
+                if s.cell != UNREAD {
+                    l.nulls.push(s.cell);
+                }
+                continue;
+            }
+            if s.len == -1 {
+                leg.text = Some((s.align, s.cell));
+                l.legs.push(core::mem::replace(&mut leg, Leg { align: 1, text: None, fixed: 0, reads: l.reads.len() as u32 }));
+                continue;
+            }
+            if s.len < 0 {
+                return None;
+            }
+            if s.align > leg.align {
+                let next = Leg { align: s.align, text: None, fixed: 0, reads: leg.reads };
+                let done = core::mem::replace(&mut leg, next);
+                if done.fixed > 0 {
+                    l.legs.push(done);
+                }
+            }
+            let at = att_nominal_alignby(leg.fixed as usize, s.align) as u32;
+            if s.cell != UNREAD {
+                l.reads.push(Read { at, len: s.len, byval: s.byval, cell: s.cell });
+                leg.reads += 1;
+            }
+            leg.fixed = at + live * s.len as u32;
+        }
+        l.legs.push(leg);
+        Some(l)
+    }
+}
+
+/// The tuple's present columns, a bit each; every bit where it has no null bitmap.
+#[inline]
+fn present(tuple: &HeapTupleData<'_>, natts: usize) -> u64 {
+    if !tuple.has_nulls() {
+        return u64::MAX;
+    }
+    if natts > 56 {
+        // SAFETY: the null bitmap covers `natts` bits, eight bytes here.
+        return u64::from_le(unsafe { tuple.bits_ptr().cast::<u64>().read_unaligned() });
+    }
+    let mut word = [0u8; 8];
+    // SAFETY: the null bitmap covers `natts` bits.
+    unsafe { core::ptr::copy_nonoverlapping(tuple.bits_ptr(), word.as_mut_ptr(), natts.div_ceil(8)) };
+    u64::from_le_bytes(word)
+}
+
+/// Steps over the varlena or cstring `s` at `off`, its cell given to `put` if it is read: the offset behind it.
+#[inline(always)]
+fn varlen(tp: *const u8, off: usize, data_len: usize, s: &Step, put: &mut impl FnMut(usize, Datum, bool)) -> usize {
+    if off >= data_len {
+        deform_corrupt();
+    }
+    // SAFETY: `off` is inside the image, before and (checked again) after the alignment; a string's end is looked for
+    // inside it only.
+    unsafe {
+        let off = if s.len == -1 { att_pointer_alignby(off, s.align, -1, tp.add(off)) } else { att_nominal_alignby(off, s.align) };
+        if off >= data_len {
+            deform_corrupt();
+        }
+        let rest = core::slice::from_raw_parts(tp.add(off), data_len - off);
+        if s.cell != UNREAD {
+            put(s.cell as usize, Datum::from_usize(rest.as_ptr() as usize), false);
+        }
+        let len = if s.len == -1 { varsize_bounded(rest.as_ptr(), rest.len()) } else { rest.iter().position(|&b| b == 0).map(|n| n + 1) };
+        off + len.unwrap_or_else(|| deform_corrupt())
     }
 }
 
@@ -158,10 +293,11 @@ mod tests {
             (seed >> 33) % n
         };
         let kinds = [(4i16, true, 4u8), (4, true, 4), (4, true, 4), (2, true, 2), (8, true, 8), (1, true, 1), (16, false, 1), (12, false, 4), (-1, false, 4), (-1, false, 8), (-2, false, 1)];
-        let mut walks = 0;
+        let (mut walks, mut laid) = (0, 0);
+        // every other case without a cstring, whose tuples have no layout
         for case in 0..4000 {
             let natts = 6 + rnd(58) as usize;
-            let atts: Vec<_> = (0..natts).map(|_| kinds[rnd(kinds.len() as u64) as usize]).map(|k| att(k.0, k.1, k.2)).collect();
+            let atts: Vec<_> = (0..natts).map(|_| kinds[rnd(kinds.len() as u64 - case % 2) as usize]).map(|k| att(k.0, k.1, k.2)).collect();
             let (mut bitmap, nulls, mut data) = ([0u8; 8], rnd(3), Vec::new()); // nulls 0: no null bitmap
             for (i, a) in atts.iter().enumerate() {
                 if rnd(4) < nulls {
@@ -196,7 +332,7 @@ mod tests {
                 let j = rnd(cols.len() as u64) as usize;
                 cols.swap(i, j);
             }
-            let Some(walk) = ColumnWalk::new(&atts, &cols) else { continue };
+            let Some(mut walk) = ColumnWalk::new(&atts, &cols) else { continue };
             walks += 1;
             for upto in [usize::MAX, natts, 1 + rnd(natts as u64) as usize] {
                 let mut seen = 0;
@@ -207,8 +343,20 @@ mod tests {
                 }));
                 assert_eq!(seen, cols.iter().filter(|&&c| c as usize <= upto).count(), "case {case} upto {upto}");
             }
+            // the first two by `read`, the rest by the layout
+            for turn in 0..4 {
+                let mut seen = 0u64;
+                assert!(walk.read_all(&tuple, |k, v, null| {
+                    let c = cols[k] as usize - 1;
+                    assert!(null == isnull[c] && (null || v.as_u64() == values[c].as_u64()), "case {case} turn {turn} column {c}");
+                    assert!(seen & 1 << k == 0, "case {case} turn {turn} column {c} twice");
+                    seen |= 1 << k;
+                }));
+                assert_eq!(seen.count_ones() as usize, cols.len(), "case {case} turn {turn}");
+            }
+            laid += walk.kept.iter().filter(|k| k.layout.is_some()).count();
         }
-        assert!(walks > 2000, "{walks}");
+        assert!(walks > 2000 && laid > 1500, "{walks} {laid}");
     }
 
     #[test]
@@ -217,12 +365,13 @@ mod tests {
         for cols in [&[][..], &[-1, 9], &[9, 9], &[1, 2, 5], &[65], &[1601]] {
             assert!(ColumnWalk::new(&atts, cols).is_none(), "{cols:?}");
         }
-        let walk = ColumnWalk::new(&atts, &[9]).unwrap();
+        let mut walk = ColumnWalk::new(&atts, &[9]).unwrap();
         assert_eq!(walk.steps.len(), 2, "eight columns stepped over at once");
         let (img, len) = image(8, None, &[0; 32]);
         // SAFETY: the crafted image, alive for the test.
         let narrow = unsafe { HeapTupleData::from_raw_parts(img.as_ptr().cast(), len, ItemPointerData::invalid(), 0) };
         assert!(!walk.read(&narrow, usize::MAX, |_, _, _| panic!("read")), "a tuple from before ADD COLUMN");
+        assert!(!walk.read_all(&narrow, |_, _, _| panic!("read")), "a tuple from before ADD COLUMN");
     }
 
     #[test]
@@ -233,5 +382,22 @@ mod tests {
         // SAFETY: the crafted image is longer than the length given.
         let short = unsafe { HeapTupleData::from_raw_parts(img.as_ptr().cast(), len - 2, ItemPointerData::invalid(), 0) };
         ColumnWalk::new(&atts, &[9]).unwrap().read(&short, usize::MAX, |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_kept_layout_is_bounded_by_the_tuple() {
+        let atts: Vec<_> = (0..9).map(|_| att(4, true, 4)).collect();
+        let (img, len) = image(9, None, &[0; 36]);
+        // SAFETY: the crafted image, and one longer than the length given.
+        let [whole, short] = [len, len - 2].map(|n| unsafe { HeapTupleData::from_raw_parts(img.as_ptr().cast(), n, ItemPointerData::invalid(), 0) });
+        let mut walk = ColumnWalk::new(&atts, &[9]).unwrap();
+        for _ in 0..3 {
+            if std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| walk.read_all(&whole, |_, _, _| {}))).is_err() {
+                return;
+            }
+        }
+        assert!(walk.kept.iter().any(|k| k.layout.is_some()));
+        walk.read_all(&short, |_, _, _| {});
     }
 }

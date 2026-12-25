@@ -592,6 +592,34 @@ fn dead_slot(a: usize) -> &'static AtomicU8 {
     unsafe { &*((zones().dead + (a - zones().pool.lo) / RUN) as *const AtomicU8) }
 }
 
+/// Of eight slots read as one little-endian word, the place of the first that is DEAD, SEEN or RIPE (8: none is).
+#[inline]
+fn first_dead(w: u64) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    ((w & (ONES << 2) | w & ONES & !(w >> 1)).trailing_zeros() / 8) as usize
+}
+
+/// The first run of `i..hi`, counted from the pool zone's start, that is DEAD, SEEN or RIPE; `hi` without one. Nearly
+/// every slot of a pass is none, so they are read eight at a time.
+fn next_dead(mut i: usize, hi: usize) -> usize {
+    let slots = zones().dead;
+    while i < hi {
+        if (slots + i) % 8 == 0 && i + 8 <= hi && cfg!(not(miri)) {
+            // SAFETY: eight slots of the open meta zone, aligned; a stale one is met by the next pass, as with `dead_slot`
+            let k = first_dead(u64::from_le(unsafe { &*((slots + i) as *const AtomicU64) }.load(Relaxed)));
+            if k < 8 {
+                return i + k;
+            }
+            i += 8;
+        } else if matches!(dead_slot(zones().pool.lo + i * RUN).load(Relaxed), DEAD | SEEN | RIPE) {
+            return i;
+        } else {
+            i += 1;
+        }
+    }
+    hi
+}
+
 /// pppress card V: whether any run is dead now (the present sweep skips its per-run read of live spans otherwise).
 #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
 #[inline]
@@ -884,7 +912,11 @@ pub(crate) fn dead_pass(pass: DeadPass, want: usize, budget: usize, batch: usize
     let keep = crate::thp_partial() == crate::THP_KEEP;
     'scan: for (lo, hi) in [(from, total), (0, from)] {
         let mut i = lo;
-        while i < hi {
+        loop {
+            i = next_dead(i, hi);
+            if i >= hi {
+                break;
+            }
             let d = dead_slot(z.pool.lo + i * RUN);
             let st = d.load(Relaxed);
             if pass == DeadPass::Mark1 {
@@ -1058,4 +1090,27 @@ fn quarantine(a: usize) -> Option<usize> {
         unsafe { give_now(old) };
     }
     Some(run::bucket_bytes(bucket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every state in every place of a word, beside every other state in the seven places around it.
+    #[test]
+    fn the_first_dead_slot_of_a_word() {
+        for around in [LIVE, RELEASING, RELEASED] {
+            assert_eq!(first_dead(u64::from_le_bytes([around; 8])), 8);
+            for st in LIVE..=RIPE {
+                for at in 0..8 {
+                    let mut b = [around; 8];
+                    b[at] = st;
+                    let want = if matches!(st, DEAD | SEEN | RIPE) { at } else { 8 };
+                    assert_eq!(first_dead(u64::from_le_bytes(b)), want, "{b:?}");
+                    b[at..].fill(st);
+                    assert_eq!(first_dead(u64::from_le_bytes(b)), want, "{b:?}");
+                }
+            }
+        }
+    }
 }

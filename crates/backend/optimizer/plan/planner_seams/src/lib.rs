@@ -171,6 +171,14 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    pub fn hash_keys_are_distinct<'a, 'mcx>(
+        run: &'a PlannerRun<'mcx>,
+        inner: types_pathnodes::RelId,
+        hashclauses: &'a [RinfoId],
+    ) -> PgResult<bool>
+);
+
+seam_core::seam!(
     pub fn estimate_multivariate_bucketsize<'a, 'mcx>(
         run: &'a mut PlannerRun<'mcx>,
         inner: types_pathnodes::RelId,

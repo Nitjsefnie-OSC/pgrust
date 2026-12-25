@@ -3934,7 +3934,10 @@ pub fn final_cost_hashjoin(
     let mut innermcvfreq = 1.0f64;
     let inner_relids = run.root.rel(inner_parent).relids.clone();
     let hcls = types_pathnodes::relids::pgvec_clone_shallow(run.mcx, &path.path_hashclauses);
-    let otherclauses = if inner_is_unique_path {
+    // Ours: so is a CTE whose own GROUP BY or DISTINCT made its hash keys unique.
+    let otherclauses = if inner_is_unique_path
+        || planner_seams::hash_keys_are_distinct::call(run, inner_parent, &hcls)?
+    {
         innerbucketsize = 1.0 / virtualbuckets;
         innermcvfreq = 0.0;
         PgVec::new_in(run.mcx)

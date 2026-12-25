@@ -1,5 +1,6 @@
 //! window's premises (v5 landing 4, moved from props/ops.rs's window arm): each partition and order key's order kind,
 //! by its column's type. The props walk calls `window` for each Op::Window.
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::ops::window::WindowDesc;
 use types_nodes::list::NodeList;
 
@@ -20,5 +21,13 @@ impl<'p> Walk<'_, '_, 'p> {
             self.add(key_kind(key.kind, image, packed, Accessor::Order));
         }
         self.list(d.tlist);
+    }
+
+    /// One Op::Running: its partition keys by their hash arm, as a first-of-run step's.
+    pub(crate) fn running(&mut self, r: &RunningDesc<'p>) {
+        for key in r.part.keys.iter() {
+            self.add(key_kind(key.kind, self.image_of(key.typid), false, Accessor::Hash));
+        }
+        self.list(r.win.tlist);
     }
 }

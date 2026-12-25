@@ -93,6 +93,7 @@ impl<'p> Walk<'_, '_, 'p> {
             Op::Join(j @ JoinDesc::Memo { .. }) => self.memoize(j),
             Op::SetOp(d) => self.setop(d, input),
             Op::Window(d) => self.window(d, input),
+            Op::Running(r) => self.running(r),
             Op::SubPlan(s) => self.subplan(s),
             Op::Append(a) => self.append(a),
             Op::Write(w) => self.write(w),

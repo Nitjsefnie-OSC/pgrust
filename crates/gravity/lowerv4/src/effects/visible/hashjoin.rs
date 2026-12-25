@@ -2,6 +2,7 @@
 //! (build_class.rs's side class reads them), a raising CTE build's order, the outer keys' quiet test, the calls the side
 //! class does not see, a set function's quiet reading, a CTE InitPlan's loud facts, and the join.mult road's two tests
 //! (strategies/multiplicity.rs: whether the ops after an inner probe could tell a row's copies apart).
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::effects::Volatility;
 use gravity_decompose::catalog::IndexAm;
 use gravity_decompose::graph::Source;
@@ -326,10 +327,10 @@ fn own_side_with(gx: &Gx<'_, '_>, k: usize, uf: &dyn Fn(Node<'_>) -> bool, by: O
         // nothing (its join's keys and qual are the probe's, a filter after it its own op): the side is its source's
         Op::Join(JoinDesc::Drain { .. }) => w,
         // with#170 / #171: a window that raises on no input (effects.rs `window_quiet`) evaluates nothing that shows
-        Op::Window(d) if crate::effects::window_quiet(d, &|n| !uf(n) && rf(n)) => w,
+        Op::Window(d) | Op::Running(RunningDesc { win: d, .. }) if crate::effects::window_quiet(d, &|n| !uf(n) && rf(n)) => w,
         // D4145: a window that calls (`window_calls`: a VOLATILE argument or projection, an acting function, run condition or
         // offset, a user partition or order operator) makes the side a user function's, as a filter's call does
-        op @ Op::Window(_) if crate::effects::window_calls(op, uf) => w.max(Side::UserFn),
+        op @ (Op::Window(_) | Op::Running(_)) if crate::effects::window_calls(op, uf) => w.max(Side::UserFn),
         _ => w.max(if matches!(op, Op::Lock(_)) { Side::UserFn } else { Side::Raises }),
     })
 }

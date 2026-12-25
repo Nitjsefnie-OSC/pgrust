@@ -2490,6 +2490,7 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
     // facts.rs), the front key keys them, and the admission keeps them (`Admitted::roads`, asked again at each reuse)
     let roads = gravity_hosts::ops::scan::am_rows::Roads::choose(mcx, pstmt)?;
     let _roads = gravity_hosts::ops::scan::am_rows::RoadScope::enter(roads.clone());
+    let _windows = gravity_hosts::facts::windows::Scope::enter();
     // B2-31: a timestamptz constant converted in the session TimeZone during the admission moves the count
     let zone_reads = gravity_decompose::normalize::zone_reads();
     // D2845: mapped at the level's first admission; an address-space rail's refusal is this admission's, by name
@@ -2554,7 +2555,8 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
         // (`am_rows::shape_rows`), one relation per pass
         let (r, p) = gravity_expr::catalog::domains_pinned(|| {
             let mut r = admit_in(b, &pcx, arena, mcx, pstmt, params, unsalted, &mut *out);
-            while matches!(r, Ok(Err(_))) && gravity_hosts::ops::scan::am_rows::take_reshaped() {
+            // and a plan refused with a window step that keeps no partition is one with the buffer (`facts::windows`)
+            while matches!(r, Ok(Err(_))) && (gravity_hosts::ops::scan::am_rows::take_reshaped() || gravity_hosts::facts::windows::buffer()) {
                 r = admit_in(b, &pcx, arena, mcx, pstmt, params, unsalted, &mut *out);
             }
             r

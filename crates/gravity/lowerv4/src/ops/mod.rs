@@ -283,6 +283,7 @@ pub fn strategy_rows(r: Strategy) -> &'static [Mech] {
         strategy::SORT_NATURAL => const { &[crate::ops::sort::strategies::natural::ROWS.strategies[0].1] },
         strategy::SORT_RESIDENT => const { &[crate::ops::sort::strategies::resident::ROWS.strategies[0].1] },
         strategy::SPOOL_SEAL => const { &[crate::rerun::spool::seal::ROWS.strategies[0].1] },
+        strategy::WIN_RUNNING => const { &[crate::ops::window::running::ROWS.strategies[0].1] },
         strategy::WIN_PARTFILL => const { &[crate::face::partfill::ROWS.strategies[0].1] },
         strategy::SRF_LIMITCUT => const { &[crate::ops::srf::strategies::limit_cut::ROWS.strategies[0].1] },
         strategy::SRF_PARALLEL => const { &[crate::ops::srf::strategies::parallel::ROWS.strategies[0].1] },

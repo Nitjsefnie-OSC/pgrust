@@ -145,7 +145,7 @@ fn may_swap(gx: &Gx<'_, '_>, b: usize, q: usize, j: usize) -> bool {
 fn wants(gx: &Gx<'_, '_>, q: usize) -> (FpCols, u64) {
     let p = &gx.pipelines()[q];
     let Some(g) = gx.group_at(q).filter(|g| matches!(g.form, GroupForm::Hashed | GroupForm::Sorted | GroupForm::Distinct | GroupForm::Unique)) else { return (FpCols::NONE, 0) };
-    if p.ops.iter().any(|op| matches!(op, Op::GroupRun(_) | Op::FirstOfRun(_))) {
+    if p.ops.iter().any(|op| matches!(op, Op::GroupRun(_) | Op::FirstOfRun(_) | Op::Running(_))) {
         return (FpCols::NONE, 0);
     }
     let keys = g.keys.iter().filter(|k| k.kind == KeyKind::Fp128 && gx.facts.coll(k.coll).bytes_eq);

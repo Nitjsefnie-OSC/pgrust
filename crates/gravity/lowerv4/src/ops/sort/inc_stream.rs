@@ -151,7 +151,7 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
 /// FETCH stops pulling.
 fn cursor_reader(px: &Px<'_, '_>, r: usize) -> bool {
     let gx = px.gx;
-    gx.graph.partial && r == gx.graph.root as usize && gx.pipelines()[r].ops.iter().all(|o| matches!(o, Op::Project(_) | Op::FirstOfRun(_)))
+    gx.graph.partial && r == gx.graph.root as usize && gx.pipelines()[r].ops.iter().all(|o| matches!(o, Op::Project(_) | Op::FirstOfRun(_) | Op::Running(_)))
 }
 
 /// Reader `r`'s ops after its source are projections, the lock and projections up to the plan node above the lock's, in

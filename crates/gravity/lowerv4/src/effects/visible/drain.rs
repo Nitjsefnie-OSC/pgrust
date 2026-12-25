@@ -502,7 +502,7 @@ fn op_acts(gx: &Gx<'_, '_>, o: &Op<'_>, subs: &[i32], at: usize, depth: u8) -> b
             s.volatility == Volatility::Volatile || s.test.is_some_and(a) || s.args.iter().any(a) || form || members_act(gx, 0, s.plan_id, at, depth)
         }
         Op::Srf(s) => s.functions.iter().any(|f| a(f.node)),
-        Op::Window(_) => crate::effects::window_acts(o, &a, &user_op),
+        Op::Window(_) | Op::Running(_) => crate::effects::window_acts(o, &a, &user_op),
         Op::Write(_) => gx.a2a_write(at).is_none_or(|j| !core::ptr::addr_eq(o, &gx.pipelines()[at].ops[j])),
         Op::Lock(_) => gx.free_lock(at, at).is_none_or(|j| !core::ptr::addr_eq(o, &gx.pipelines()[at].ops[j])),
         // rows moved, nothing called

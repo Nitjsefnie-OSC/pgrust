@@ -782,7 +782,7 @@ fn advance_block_wraps_and_honors_scanlimits() {
         InvalidBlockNumber
     );
 
-    // setscanlimits: numblocks counts down to InvalidBlockNumber
+    // setscanlimits: the range's end ends the walk
     scan.rs_inited = false;
     scan.rs_base.rs_flags &= !SO_ALLOW_SYNC;
     heap_setscanlimits(&mut scan, 1, 2);
@@ -792,6 +792,10 @@ fn advance_block_wraps_and_honors_scanlimits() {
         heapgettup_advance_block(&mut scan, 2, ForwardScanDirection).unwrap(),
         InvalidBlockNumber
     );
+
+    // the block limit is no count of steps: turned around, the walk still reads the whole range
+    assert_eq!(heapgettup_advance_block(&mut scan, 2, BackwardScanDirection).unwrap(), 1);
+    assert_eq!(heapgettup_advance_block(&mut scan, 1, ForwardScanDirection).unwrap(), 2);
 
     // backward under setscanlimits starts at the range's last block
     scan.rs_inited = false;

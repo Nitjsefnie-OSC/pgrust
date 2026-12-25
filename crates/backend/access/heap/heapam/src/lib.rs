@@ -124,8 +124,7 @@ pub struct HeapScanDescData<'mcx> {
     // walk's later pages come from the stream; false again when the walk ends
     // or the scan is rescanned (bitmap.rs).
     pub rs_bitmap_streaming: bool,
-    // End of a heap_setscanlimits/heap_set_block_range window (exclusive);
-    // the stream's look-ahead moves rs_numblocks past the staged block.
+    // End of a heap_setscanlimits/heap_set_block_range window (exclusive).
     pub rs_range_end: BlockNumber,
 }
 
@@ -554,8 +553,7 @@ pub fn heap_end_claim_release(scan: &mut HeapScanDescData<'_>) {
 ///   their remainder is not a contiguous `[b0, end)` range, and the
 ///   C-parity pin-held posture stands for them.
 ///
-/// Remainder arithmetic: a limited walk ends at `rs_range_end` (the stream
-/// has already advanced `rs_numblocks` past the staged block); on an
+/// Remainder arithmetic: a limited walk ends at `rs_range_end`; on an
 /// unlimited 0-started walk, `b1 = rs_nblocks`. Idempotent across settle/resume cycles: resume sets
 /// `[b0, b1)` via `heap_set_block_range`, whose walk re-reports the same
 /// end at the next suspension.
@@ -821,23 +819,17 @@ pub fn heapgettup_advance_block(
         if block == scan.rs_startblock {
             return Ok(InvalidBlockNumber);
         }
-        if scan.rs_numblocks != InvalidBlockNumber {
-            scan.rs_numblocks -= 1;
-            if scan.rs_numblocks == 0 {
-                return Ok(InvalidBlockNumber);
-            }
+        if scan.rs_numblocks != InvalidBlockNumber
+            && block == (scan.rs_startblock + scan.rs_numblocks) % scan.rs_nblocks
+        {
+            return Ok(InvalidBlockNumber);
         }
         return Ok(block);
     }
 
+    // The start is the end of a backward scan, with a limit or without one.
     if block == scan.rs_startblock {
         return Ok(InvalidBlockNumber);
-    }
-    if scan.rs_numblocks != InvalidBlockNumber {
-        scan.rs_numblocks -= 1;
-        if scan.rs_numblocks == 0 {
-            return Ok(InvalidBlockNumber);
-        }
     }
     if block == 0 {
         block = scan.rs_nblocks;

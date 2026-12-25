@@ -852,7 +852,8 @@ pub fn parseCheckAggregates<'mcx>(
         if has_join_rtes {
             expr = vars::flatten_join_alias_vars(mcx, &qry.rtable, qry.jointree, None, expr)?;
         }
-        if expr.as_var().is_none() {
+        // an outer query's Var is a constant here (PostgreSQL 7d09a0a)
+        if expr.as_var().is_none_or(|v| v.varlevelsup != 0) {
             hnvg = true;
         } else if qry.groupingSets.is_nil() || gset_common.contains(&(tle.ressortgroupref as i32)) {
             common_vars.push(expr);
@@ -1448,9 +1449,11 @@ fn sgc_mutate<'mcx>(
     ctx: &mut SgcCtx<'_, '_, '_, 'mcx>,
     node: Node<'mcx>,
 ) -> PgResult<Option<Node<'mcx>>> {
-    // C order: Aggref/GroupingFunc level gates first, then the hnvg equal()
-    // match (outer query level only), then Const/Param, then the Var check.
+    // C order: Const/Param, Aggref/GroupingFunc level gates, the targetlist
+    // entry of a GROUP BY item without Vars of this query, then the hnvg
+    // equal() match (both at the outer query level only), then the Var check.
     match node.node_tag() {
+        NodeTag::T_Const | NodeTag::T_Param => return Ok(None),
         NodeTag::T_Aggref => {
             let agg = node.as_aggref().unwrap();
             let agglevelsup = agg.agglevelsup as i32;
@@ -1480,14 +1483,23 @@ fn sgc_mutate<'mcx>(
         _ => {}
     }
     if ctx.hnvg && ctx.sublevels_up == 0 {
+        // Such an item's value does not hang on the input rows, so an equal expression elsewhere need not mean it: it can
+        // be a constant the parser made, in a place where no Var may stand (PostgreSQL 036473a).
+        if let Some(te) = node.as_target_entry().filter(|te| te.ressortgroupref != 0) {
+            for (attnum0, (gexpr, sortgroupref)) in ctx.grp.iter().enumerate() {
+                if te.ressortgroupref == *sortgroupref && !vars::contain_vars_of_level(*gexpr, 0)? {
+                    let expr = build_grouped_var(ctx, attnum0 + 1, *sortgroupref)?;
+                    return Ok(Some(Node::mk(ctx.mcx, types_nodes::primnodes::TargetEntry { expr, ..*te })?));
+                }
+            }
+        }
         for (attnum0, (gexpr, sortgroupref)) in ctx.grp.iter().enumerate() {
-            if types_nodes::equal(*gexpr, node) {
+            if types_nodes::equal(*gexpr, node) && vars::contain_vars_of_level(node, 0)? {
                 return Ok(Some(build_grouped_var(ctx, attnum0 + 1, *sortgroupref)?));
             }
         }
     }
     match node.node_tag() {
-        NodeTag::T_Const | NodeTag::T_Param => Ok(None),
         NodeTag::T_Var => {
             let var = node.as_var().unwrap();
             if var.varlevelsup as i32 != ctx.sublevels_up {

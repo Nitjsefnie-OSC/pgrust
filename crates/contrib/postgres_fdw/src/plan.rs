@@ -2087,7 +2087,8 @@ fn add_foreign_ordered_paths<'mcx>(
     // standard_qp_callback()).
     let input_kind = run.root.rel(input_rel).reloptkind;
     if input_kind == RELOPT_BASEREL || input_kind == RELOPT_JOINREL {
-        debug_assert!(types_pathnodes::pathkeys_contained_in(
+        // All-redundant sort keys leave sort_pathkeys empty beside a set-op child's setop_pathkeys.
+        debug_assert!(run.root.sort_pathkeys.is_empty() || types_pathnodes::pathkeys_contained_in(
             &run.root.query_pathkeys,
             &run.root.sort_pathkeys
         ) && run.root.query_pathkeys.len() == run.root.sort_pathkeys.len());

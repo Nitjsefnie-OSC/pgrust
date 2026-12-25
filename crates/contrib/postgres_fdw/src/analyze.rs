@@ -211,7 +211,7 @@ fn postgres_acquire_sample_rows<'mcx>(
 
     // Error-out if explicitly required one of the TABLESAMPLE methods, but
     // the server does not support it (postgres_fdw.c:5171-5177).
-    if server_version_num < 95000
+    if server_version_num < 90500
         && matches!(method, SamplingMethod::System | SamplingMethod::Bernoulli)
     {
         return Err(Box::new(
@@ -237,7 +237,7 @@ fn postgres_acquire_sample_rows<'mcx>(
 
     // "auto": BERNOULLI where TABLESAMPLE exists, random() on old servers.
     if method == SamplingMethod::Auto {
-        method = if server_version_num < 95000 {
+        method = if server_version_num < 90500 {
             SamplingMethod::Random
         } else {
             SamplingMethod::Bernoulli

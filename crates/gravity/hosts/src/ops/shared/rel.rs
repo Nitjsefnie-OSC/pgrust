@@ -40,19 +40,6 @@ pub fn pos_of(rel: Oid, tid: &ItemPointerData) -> ScanPos {
     ScanPos::row(rel, ItemPointerGetBlockNumber(tid), ItemPointerGetOffsetNumber(tid))
 }
 
-/// D2947: `pos_of` of a row whose TID may be PostgreSQL's invalid one: a KNN walk's row from the reorder queue
-/// (IndexNextWithReorder's ExecForceStoreHeapTuple clears the slot's tts_tid, so the row's ctid reads (4294967295,0)
-/// there, and here). The words are read as they are, without `ItemPointerGetBlockNumber`'s validity assert.
-pub fn pos_of_any(rel: Oid, tid: &ItemPointerData) -> ScanPos {
-    ScanPos::row(rel, ItemPointerGetBlockNumberNoCheck(tid), ItemPointerGetOffsetNumberNoCheck(tid))
-}
-
-/// D2947: `pos` is the invalid TID a KNN walk's reordered row carries (`pos_of_any`), not a row and not the empty
-/// position (block 0) a mark stores for no row.
-pub fn invalid_tid(pos: ScanPos) -> bool {
-    pos.off == 0 && pos.block == types_core::InvalidBlockNumber
-}
-
 pub fn tid_of(pos: ScanPos) -> ItemPointerData {
     ItemPointerData::new(pos.block, pos.off)
 }

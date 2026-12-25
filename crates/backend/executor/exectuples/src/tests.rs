@@ -428,10 +428,20 @@ fn force_store_heap_into_virtual_and_minimal() {
     let desc = desc3(mcx);
     let txt = text_varlena("forced");
     let values = [Datum::from_i32(8), text_datum(&txt), Datum::from_i64(88)];
-    let tuple = heap_form_tuple(mcx, &desc, &values, &[false; 3]).unwrap();
+    let mut form = || {
+        let mut tuple = heap_form_tuple(mcx, &desc, &values, &[false; 3]).unwrap();
+        tuple.as_tuple_mut().t_self = types_tuple::ItemPointerData::new(7, 3);
+        tuple
+    };
+
+    let mut bslot = make_tuple_table_slot(mcx, TupleSlotKind::BufferHeapTuple, Some(desc.clone()));
+    exec_force_store_heap_tuple_owned(form(), &mut bslot, mcx).unwrap();
+    assert_eq!(bslot.base().tts_tid, types_tuple::ItemPointerData::new(7, 3));
+    exec_clear_tuple(&mut bslot, mcx);
 
     let mut vslot = make_tuple_table_slot(mcx, TupleSlotKind::Virtual, Some(desc.clone()));
-    exec_force_store_heap_tuple_owned(tuple, &mut vslot, mcx).unwrap();
+    exec_force_store_heap_tuple_owned(form(), &mut vslot, mcx).unwrap();
+    assert_eq!(vslot.base().tts_tid, types_tuple::ItemPointerData::new(7, 3));
     assert!(vslot.base().should_free());
     let mut n = false;
     let d = slot_getattr(&mut vslot, 2, &mut n);

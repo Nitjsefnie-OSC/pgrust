@@ -1133,6 +1133,7 @@ pub fn exec_force_store_heap_tuple<'mcx>(
             };
             b.base.base.tts_flags &= !TTS_FLAG_EMPTY;
             let (copy, image_mcx) = forget_heap(copy);
+            b.base.base.tts_tid = tuple.t_self;
             b.base.tuple = Some(copy);
             own_image(&mut b.base.base, image_mcx);
             Ok(())
@@ -1140,6 +1141,7 @@ pub fn exec_force_store_heap_tuple<'mcx>(
         _ => {
             exec_clear_tuple(slot, mcx);
             force_store_deformed(slot, TupleImage::from_heap(&tuple));
+            slot.base_mut().tts_tid = tuple.t_self;
             Ok(())
         }
     }
@@ -1163,6 +1165,7 @@ pub fn exec_force_store_heap_tuple_owned<'mcx>(
         _ => {
             exec_clear_tuple(slot, mcx);
             force_store_deformed(slot, TupleImage::from_heap(&tuple));
+            slot.base_mut().tts_tid = tuple.t_self;
             exec_materialize_slot(slot, mcx)
         }
     }

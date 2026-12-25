@@ -211,11 +211,6 @@ impl Locker for LockHost {
         if self.epq {
             return Ok(Outcome::Done);
         }
-        // D2947: a KNN walk's reordered row (its invalid TID, ctid (4294967295,0)): ExecLockRows locks that TID and
-        // table_tuple_lock answers TM_Invisible
-        if crate::ops::shared::rel::invalid_tid(pos) {
-            return Err(crate::stash(Box::new(PgError::error("attempted to lock invisible tuple".to_string())))); // alloc: Cold
-        }
         // lockrows D2604: an inactive family child's mark (the row's tableoid names another leaf; lowering stores the empty
         // position): ExecLockRows' ermActive false, curCtid invalid, nothing locked, the next mark tried
         if pos.off == 0 {

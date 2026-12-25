@@ -12,3 +12,16 @@ fn a_window_over_the_last_row_calls_no_buffer() {
         Err(e) => panic!("refused: {e:?}"),
     }
 }
+
+/// A CTE over such a window and an index scan is pulled many rows at a time, though its lag's argument may overflow.
+#[test]
+fn a_cte_over_a_running_window_is_not_pulled_by_the_row() {
+    let p = common::manifest_dir().join("tests/window/running_cte.plan");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    fires::set(true);
+    let l = common::lower_fixture(&text).expect("the fixture decomposes");
+    let fired = fires::drain();
+    fires::set(false);
+    let l = l.unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert!(fired.split(',').any(|f| f == "lower.cte.grow") && !common::pin_ir(&l).contains("m10_win"), "{fired}");
+}

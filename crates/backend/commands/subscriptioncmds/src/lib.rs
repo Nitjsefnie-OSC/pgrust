@@ -1066,13 +1066,17 @@ pub fn AlterSubscription<'mcx>(
                     .into());
                 }
 
-                values[(Anum_pg_subscription_subtwophasestate - 1) as usize] =
-                    Datum::from_char(if opts.twophase {
-                        LOGICALREP_TWOPHASE_STATE_PENDING
-                    } else {
-                        LOGICALREP_TWOPHASE_STATE_DISABLED
-                    } as i8);
-                replaces[(Anum_pg_subscription_subtwophasestate - 1) as usize] = true;
+                // An enabled state stays: the publisher's slot still has
+                // two_phase on and prepared transactions may exist here.
+                if !(opts.twophase && sub.twophasestate == LOGICALREP_TWOPHASE_STATE_ENABLED) {
+                    values[(Anum_pg_subscription_subtwophasestate - 1) as usize] =
+                        Datum::from_char(if opts.twophase {
+                            LOGICALREP_TWOPHASE_STATE_PENDING
+                        } else {
+                            LOGICALREP_TWOPHASE_STATE_DISABLED
+                        } as i8);
+                    replaces[(Anum_pg_subscription_subtwophasestate - 1) as usize] = true;
+                }
             }
 
             if is_set(opts.specified_opts, SUBOPT_FAILOVER) {

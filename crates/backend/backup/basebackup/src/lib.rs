@@ -886,8 +886,8 @@ fn perform_base_backup<'mcx>(
                     (ti.path.clone(), ti.oid)
                 };
                 let size = match path {
-                    None => sendDir(sink, state, &PgPath::from("."), 1, true, true, &mut manifest, None)?,
-                    Some(p) => sendTablespace(sink, state, &p, oid, true, &mut manifest, None)?,
+                    None => sendDir(sink, state, &PgPath::from("."), 1, true, true, &mut manifest, incr)?,
+                    Some(p) => sendTablespace(sink, state, &p, oid, true, &mut manifest, incr)?,
                 };
                 state.tablespaces[i].size = size;
                 state.bytes_total += size as u64;

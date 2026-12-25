@@ -38,7 +38,8 @@ use crate::fcframe::OrderProcFrame;
 use crate::itup::{
     bt_tuple_get_downlink, bt_tuple_get_heap_tid, bt_tuple_get_max_heap_tid, bt_tuple_get_natts,
     bt_tuple_get_nposting, bt_tuple_get_posting_n, bt_tuple_is_pivot, bt_tuple_is_posting,
-    index_getattr, index_tuple_size, ITup, INDEX_SIZE_MASK,
+    index_getattr, index_tuple_has_nulls, index_tuple_size, ITup, INDEX_SIZE_MASK,
+    INDEX_TUPLE_HEADER_SIZE,
 };
 use crate::page::{
     bt_getbuf, bt_getroot_read, bt_metaversion, bt_relandgetbuf, bt_relbuf, page_item, page_opaque,
@@ -96,10 +97,108 @@ pub struct BtScanInsert {
     // entries stay initialized for _bt_keep_natts/_bt_load (`initialized`).
     keysz: usize,
     initialized: usize,
+    /// The leading keys `bt_compare` compares as words at fixed offsets (`resolve_words`; none until then).
+    words: [WordKey; WORD_KEYS],
+    nwords: usize,
     scankeys: [MaybeUninit<ScanKeyData>; INDEX_MAX_KEYS as usize],
 }
 
+const WORD_KEYS: usize = 4;
+
+/// A leading key column of a fixed place and by-value type whose order proc compares integers.
+#[derive(Clone, Copy)]
+struct WordKey {
+    /// From the tuple's start, no null bitmap in it.
+    off: u16,
+    kind: WordKind,
+    desc: bool,
+    /// The key's argument, as `WordKind::load` widens a column.
+    arg: i64,
+}
+
+#[derive(Clone, Copy)]
+enum WordKind {
+    I16,
+    I32,
+    U32,
+    I64,
+}
+
+impl WordKind {
+    /// The kind an order proc over two arguments of one type compares.
+    fn of(proc: Oid) -> Option<Self> {
+        Some(match proc {
+            350 => Self::I16,               // btint2cmp
+            351 | 1092 => Self::I32,        // btint4cmp, date_cmp
+            356 => Self::U32,               // btoidcmp
+            842 | 1314 | 2045 => Self::I64, // btint8cmp, timestamptz_cmp, timestamp_cmp
+            _ => return None,
+        })
+    }
+
+    fn len(self) -> i16 {
+        match self {
+            Self::I16 => 2,
+            Self::I32 | Self::U32 => 4,
+            Self::I64 => 8,
+        }
+    }
+
+    /// # Safety: `p` points at a column of `len` bytes.
+    #[inline]
+    unsafe fn load(self, p: *const u8) -> i64 {
+        match self {
+            Self::I16 => p.cast::<i16>().read_unaligned() as i64,
+            Self::I32 => p.cast::<i32>().read_unaligned() as i64,
+            Self::U32 => p.cast::<u32>().read_unaligned() as i64,
+            Self::I64 => p.cast::<i64>().read_unaligned(),
+        }
+    }
+
+    fn arg(self, d: ::datum::Datum) -> i64 {
+        match self {
+            Self::I16 => d.as_i16() as i64,
+            Self::I32 => d.as_i32() as i64,
+            Self::U32 => d.as_u32() as i64,
+            Self::I64 => d.as_i64(),
+        }
+    }
+}
+
 impl BtScanInsert {
+    /// Finds the leading keys that compare as words, once the keys are complete: they do not change after.
+    pub(crate) fn resolve_words(&mut self, tupdesc: &TupleDescData<'_>) {
+        let (mut off, n) = (INDEX_TUPLE_HEADER_SIZE, self.keysz.min(WORD_KEYS));
+        self.nwords = 0;
+        for i in 0..n {
+            // SAFETY: [0, keysz) written by push
+            let k = unsafe { self.scankeys[i].assume_init_ref() };
+            let att = tupdesc.compact_attr(i);
+            let Some(kind) = WordKind::of(k.sk_func.fn_oid) else { return };
+            if k.sk_flags & SK_ISNULL != 0 || k.sk_attno as usize != i + 1 || !att.attbyval || att.attlen != kind.len() {
+                return;
+            }
+            off = off.next_multiple_of(att.attalignby as usize);
+            self.words[i] = WordKey { off: off as u16, kind, desc: k.sk_flags & SK_BT_DESC != 0, arg: kind.arg(k.sk_argument) };
+            self.nwords = i + 1;
+            off += att.attlen as usize;
+        }
+    }
+
+    /// The key of another tuple of the same index (batch.rs), as `bt_mkscankey_into` fills it.
+    ///
+    /// # Safety
+    /// `itup` is a live, untruncated leaf tuple of the index `tupdesc` describes.
+    pub(crate) unsafe fn refill(&mut self, itup: ITup, tupdesc: &TupleDescData<'_>) {
+        for (i, k) in self.keys_mut().iter_mut().enumerate() {
+            let mut is_null = false;
+            k.sk_argument = index_getattr(itup, i as i16 + 1, tupdesc, &mut is_null);
+            k.sk_flags = if is_null { k.sk_flags | SK_ISNULL } else { k.sk_flags & !SK_ISNULL };
+        }
+        self.scantid = bt_tuple_get_heap_tid(itup);
+        self.resolve_words(tupdesc);
+    }
+
     pub fn new() -> Self {
         BtScanInsert {
             heapkeyspace: true,
@@ -110,6 +209,8 @@ impl BtScanInsert {
             scantid: None,
             keysz: 0,
             initialized: 0,
+            words: [WordKey { off: 0, kind: WordKind::I64, desc: false, arg: 0 }; WORD_KEYS],
+            nwords: 0,
             scankeys: [const { MaybeUninit::uninit() }; INDEX_MAX_KEYS as usize],
         }
     }
@@ -292,7 +393,6 @@ pub fn bt_compare<R: BtReadRel + ?Sized>(
     offnum: OffsetNumber,
     frame: &mut OrderProcFrame,
 ) -> PgResult<i32> {
-    let tupdesc: &TupleDescData<'_> = rel.tupdesc();
     let opaque = page_opaque(page);
 
     debug_assert!(key.keysz as i32 <= rel.indnkeyatts());
@@ -302,9 +402,22 @@ pub fn bt_compare<R: BtReadRel + ?Sized>(
         return Ok(1);
     }
 
-    // SAFETY: caller passes an offnum within this page's line array.
-    let itup = page_item(page, unsafe { page.item_id_unchecked(offnum) });
-    // SAFETY: pinned+locked page item, offnum from page bounds (caller).
+    // SAFETY: caller passes an offnum within this page's line array; a pinned+locked page item.
+    unsafe { bt_compare_itup(rel, key, page_item(page, page.item_id_unchecked(offnum)), frame) }
+}
+
+/// `bt_compare` against a tuple by its address, no negative-infinity rule.
+///
+/// # Safety
+/// `itup` is a live tuple of this index.
+#[inline]
+pub(crate) unsafe fn bt_compare_itup<R: BtReadRel + ?Sized>(
+    rel: &R,
+    key: &mut BtScanInsert,
+    itup: ITup,
+    frame: &mut OrderProcFrame,
+) -> PgResult<i32> {
+    let tupdesc: &TupleDescData<'_> = rel.tupdesc();
     unsafe {
         let ntupatts = bt_tuple_get_natts(itup, rel.indnatts());
 
@@ -312,7 +425,16 @@ pub fn bt_compare<R: BtReadRel + ?Sized>(
         debug_assert!(key.heapkeyspace || ncmpkey == key.keysz as i32);
         debug_assert!(!bt_tuple_is_posting(itup) || key.allequalimage);
 
-        for scankey in &mut key.keys_mut()[..ncmpkey as usize] {
+        // the leading words, compared in place; a tuple with a NULL takes the walk below from its first key
+        let nwords = if index_tuple_has_nulls(itup) { 0 } else { key.nwords.min(ncmpkey as usize) };
+        for w in &key.words[..nwords] {
+            let at = w.kind.load(itup.add(w.off as usize));
+            if at != w.arg {
+                return Ok(if (w.arg > at) != w.desc { 1 } else { -1 });
+            }
+        }
+
+        for scankey in &mut key.keys_mut()[nwords..ncmpkey as usize] {
             let mut is_null = false;
             let datum = index_getattr(itup, scankey.sk_attno, tupdesc, &mut is_null);
 
@@ -827,6 +949,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
     }
 
     debug_assert!(ScanDirectionIsBackward(dir) == inskey.backward);
+    inskey.resolve_words(rel.tupdesc());
     let mut leaf = bt_search(rel, &mut inskey, &mut ctx.frame)?;
 
     if leaf.is_none() {

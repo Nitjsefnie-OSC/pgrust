@@ -771,6 +771,29 @@ pub(crate) fn WalSndWait(socket_events: u32, timeout: c_long, wait_event: u32) -
     };
     condition_variable::ConditionVariablePrepareToSleep(cv);
 
+    // WAL flushed, or a promotion or timeline switch, between XLogSendPhysical
+    // and joining the waitlist woke nobody: look again.
+    if wait_event == WAIT_EVENT_WAL_SENDER_MAIN
+        && matches!(crate::my_kind(), ReplicationKind::REPLICATION_KIND_PHYSICAL)
+        && caught_up()
+        && !streaming_done_sending()
+        && !crate::SEND_TIME_LINE_IS_HISTORIC.with(|c| c.get())
+        && !pqcomm::pq_is_send_pending()
+    {
+        let (flush_ptr, became_historic) = if am_cascading() {
+            let (ptr, flush_tli) = crate::GetStandbyFlushRecPtr();
+            let historic = !transam_xlog::RecoveryInProgress()
+                || crate::SEND_TIME_LINE.with(|c| c.get()) != flush_tli;
+            (ptr, historic)
+        } else {
+            (transam_xlog::GetFlushRecPtr(None), false)
+        };
+        if flush_ptr > sent_ptr() || became_historic {
+            condition_variable::ConditionVariableCancelSleep();
+            return Ok(());
+        }
+    }
+
     let events = pqcomm::pq_wait_event_set_wait_fe_be(timeout as i64, wait_event)?;
     if events & WL_POSTMASTER_DEATH != 0 {
         condition_variable::ConditionVariableCancelSleep();

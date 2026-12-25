@@ -597,7 +597,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
     pub fn with_sample(recipe: RangeRecipe, sample: S) -> HeapRangeSource<S> {
         let natts = recipe.natts;
         let want = recipe.want;
-        let columns = types_tuple::ColumnWalk::new(&recipe.atts, &recipe.attnos[..natts]);
+        let columns = types_tuple::ColumnWalk::new(&recipe.atts, &recipe.attnos[..natts]).filter(|w| w.sparse(&recipe.attnos[..natts]));
         HeapRangeSource {
             held: HeldCharge::new(),
             recipe,

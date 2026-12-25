@@ -274,6 +274,16 @@ pub fn bt_scan_entry(scan: &IndexScanDescData<'_>) -> Option<(::types_core::Bloc
     Some((pos.currPage, item.indexOffset, pos.lsn))
 }
 
+/// Steps over the next `n` entries of the current leaf in the scan's direction, as `n` calls of btgettuple would: the
+/// caller has read their rows by `bt_peek_same_block_tids`, which looks no further than this leaf.
+pub fn bt_step_over(scan: &mut IndexScanDescData<'_>, n: usize) {
+    let mut ctx = split_scan!(&mut *scan);
+    let pos = &mut ctx.so.currPos;
+    pos.itemIndex += if ::types_scan::sdir::ScanDirectionIsForward(pos.dir) { n as i32 } else { -(n as i32) };
+    assert!(pos.itemIndex >= pos.firstItem && pos.itemIndex <= pos.lastItem);
+    search::bt_returnitem(&mut ctx);
+}
+
 /// btgettuple over `rel` instead of the descriptor's index relation (which
 /// may be absent). The descriptor's keys and position state are used as
 /// btgettuple uses them. The caller must leave `kill_prior_tuple` false:

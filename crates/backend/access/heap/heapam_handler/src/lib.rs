@@ -15,11 +15,12 @@ use ::types_core::{BlockNumber, InvalidBlockNumber, OffsetNumber};
 use ::types_error::PgResult;
 use ::types_rel::Relation;
 use ::types_slot::SlotData;
-use ::types_snapshot::{IsMVCCSnapshot, SnapshotData};
-use ::types_storage::bufpage::MaxHeapTuplesPerPage;
+use ::types_snapshot::{IsMVCCSnapshot, SnapshotData, SNAPSHOT_MVCC};
+use ::types_storage::bufpage::{MaxHeapTuplesPerPage, PageRef};
 use ::types_tuple::{
     HeapTupleData, ItemPointerData, ItemPointerGetBlockNumber, ItemPointerGetBlockNumberNoCheck,
     ItemPointerGetOffsetNumber, ItemPointerGetOffsetNumberNoCheck, ItemPointerIsValid,
+    HEAP_XMAX_INVALID, HEAP_XMIN_COMMITTED,
 };
 
 #[cfg(test)]
@@ -198,6 +199,23 @@ pub fn heapam_index_fetch_tuple<'mcx>(
     }
 }
 
+/// Whether the tuple at `off` starts its HOT chain and is visible by what the page alone says: `heap_hot_search_buffer`
+/// would answer with this very tuple. `false`: it has to be asked. Outside a serializable transaction only (that one
+/// notes every tuple it reads). `all_visible`: the page's flag, where the snapshot may trust it.
+#[inline]
+fn visible_at(page: &PageRef<'_>, off: OffsetNumber, rel: ::types_core::Oid, snap: &SnapshotData<'_>, all_visible: bool) -> bool {
+    if off == 0 || off > page.max_offset_number() || !page.item_id(off).is_normal() {
+        return false;
+    }
+    // SAFETY: a normal line pointer of a pinned, share-locked page.
+    let (ptr, len) = unsafe { page.item_raw_unchecked(page.item_id(off)) };
+    // SAFETY: its tuple.
+    let tuple = unsafe { HeapTupleData::from_raw_parts(ptr, len, ItemPointerData::invalid(), rel) };
+    const LIVE: u16 = HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID;
+    let t = tuple.t_data();
+    !t.is_heap_only() && (all_visible || t.t_infomask & LIVE == LIVE && (t.xmin_frozen() || ::types_core::TransactionIdPrecedes(t.xmin_raw(), snap.xmin)))
+}
+
 /// One share-locked pass over `first_tid` + same-block followers; every
 /// per-TID check still runs, under the one lock.
 pub fn heapam_index_fetch_batch_fill<'mcx>(
@@ -244,9 +262,18 @@ pub fn heapam_index_fetch_batch_fill<'mcx>(
     batch.block = InvalidBlockNumber;
 
     let lock = pin.lock_share()?;
+    let page = pin.page();
+    let plain = snap.snapshot_type == SNAPSHOT_MVCC;
+    let all_visible = page.is_all_visible() && !snap.takenDuringRecovery;
     let mut n = 0usize;
     for tid in core::iter::once(first_tid).chain(rest.iter()) {
         debug_assert!(ItemPointerGetBlockNumber(tid) == blkno);
+        let off = ItemPointerGetOffsetNumber(tid);
+        if plain && visible_at(&page, off, xs_rel.rd_id, snap, all_visible) {
+            batch.entries[n].write(BatchEntry { index_off: off, resolved_off: off, found: true, all_dead: false });
+            n += 1;
+            continue;
+        }
         let res = heap_hot_search_buffer(*tid, xs_rel, pin, snap, true, true)?;
         batch.entries[n].write(BatchEntry {
             index_off: ItemPointerGetOffsetNumber(tid),
@@ -316,6 +343,43 @@ pub fn heapam_index_fetch_batch_next<'mcx>(
     let tuple = unsafe { HeapTupleData::from_raw_parts(ptr, len, self_tid, hscan.xs_rel.rd_id) };
     exectuples::exec_store_buffer_heap_tuple(slot, mcx, tuple, pin.buffer());
     BatchFetch::Stored
+}
+
+/// The batch's next rows, up to `max` that are visible one behind the other, each given to `row` as it lies on the page: no
+/// slot holds it, and it stays there as long as the scan keeps its pin (to the next fetch). Ends at the first row `row`
+/// refuses, which the batch still holds. Returns how many were taken.
+pub fn heapam_index_fetch_batch_rows(
+    hscan: &mut IndexFetchHeapData<'_>,
+    max: usize,
+    mut row: impl FnMut(&HeapTupleData<'_>) -> bool,
+) -> usize {
+    let (Some(batch), Some(pin)) = (hscan.xs_batch.as_mut(), hscan.xs_cbuf.as_ref()) else {
+        return 0;
+    };
+    if batch.block == InvalidBlockNumber {
+        return 0;
+    }
+    debug_assert!(pin.block_number() == batch.block);
+    let page = pin.page();
+    let left = &batch.entries[batch.cursor as usize..batch.n as usize];
+    let mut taken = 0;
+    for e in left.iter().take(max) {
+        // SAFETY: an entry before `n`: written by the fill pass.
+        let e = unsafe { e.assume_init() };
+        if !e.found {
+            break;
+        }
+        // SAFETY: normal at the locked fill pass and pinned since, as in `heapam_index_fetch_batch_next`.
+        let (ptr, len) = unsafe { page.item_raw_unchecked(page.item_id(e.resolved_off)) };
+        let tid = ItemPointerData::new(batch.block, e.resolved_off);
+        // SAFETY: that tuple's image, on the page pinned by `xs_cbuf`.
+        if !row(&unsafe { HeapTupleData::from_raw_parts(ptr, len, tid, hscan.xs_rel.rd_id) }) {
+            break;
+        }
+        taken += 1;
+    }
+    batch.cursor += taken as u16;
+    taken
 }
 
 pub fn heapam_fetch_row_version<'mcx>(

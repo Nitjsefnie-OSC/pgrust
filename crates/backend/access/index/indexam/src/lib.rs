@@ -742,6 +742,31 @@ pub fn index_fetch_heap<'mcx>(
     Ok(found)
 }
 
+/// The rows behind the one `index_fetch_heap` stored last, as far as they lie on its heap page and that fetch resolved them
+/// with it, up to `max`: each given to `row` as it lies there, valid until the scan's next fetch, and left to the next
+/// `index_getnext_tid` where `row` refuses it. Returns how many were taken: the scan stands at the last of them.
+pub fn index_rows_behind(
+    scan: &mut IndexScanDescData<'_>,
+    max: usize,
+    row: impl FnMut(&::types_tuple::HeapTupleData<'_>) -> bool,
+) -> usize {
+    if scan.xs_heap_continue || scan.kill_prior_tuple || !matches!(scan.opaque, IndexScanOpaque::Btree(_)) {
+        return 0;
+    }
+    let n = match scan.xs_heapfetch.as_mut() {
+        Some(IndexFetchTableData::Table(t)) => tableam::table_index_fetch_batch_rows(t, max, row),
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    };
+    if n > 0 {
+        nbtree::bt_step_over(scan, n);
+        if scan.index_rel().pgstat_enabled.get() {
+            scan.xs_pgstat.count(0, n as u64, n as u64);
+        }
+    }
+    n
+}
+
 #[inline]
 fn batch_outcome(scan: &mut IndexScanDescData<'_>, outcome: BatchFetch) -> Option<bool> {
     match outcome {

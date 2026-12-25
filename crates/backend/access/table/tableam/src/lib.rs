@@ -2834,6 +2834,18 @@ pub fn table_index_fetch_batch_next<'mcx>(
     }
 }
 
+/// `heapam_index_fetch_batch_rows` of a heap; no other table has a batch.
+pub fn table_index_fetch_batch_rows(
+    scan: &mut IndexFetchTableData<'_>,
+    max: usize,
+    row: impl FnMut(&::types_tuple::HeapTupleData<'_>) -> bool,
+) -> usize {
+    match scan {
+        IndexFetchTableData::Heap(h) => ::heapam_handler::heapam_index_fetch_batch_rows(h, max, row),
+        IndexFetchTableData::Pgrc(_) => 0,
+    }
+}
+
 pub fn table_index_fetch_tuple_check<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,

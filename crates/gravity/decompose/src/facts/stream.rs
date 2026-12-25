@@ -567,6 +567,9 @@ pub fn sorts_stream<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
 /// bounds by work_mem. A state of a by-value type is held in its slot (`by_ref_state`: an enum extreme's 4-byte oid), and
 /// a money sum's is a word: no context growth; a call the class table does not know is `ties_free`'s.
 fn hosted_state<'p>(b: &Builder<'p, '_>, r: &types_nodes::primnodes::Aggref<'_>) -> bool {
+    if super::order::value_listed(b, r) {
+        return false; // a percentile's values lie in its group's record, whose nodes have a temp file past the grant
+    }
     let Some(row) = crate::ops::agg::trans::table::row(r.aggfnoid) else { return false };
     let arg = r.args.iter().filter_map(|n| n.as_target_entry()).map(|t| t.expr).next();
     let column = arg.is_some_and(|e| e.as_var().is_some() || e.as_relabel_type().is_some_and(|x| x.arg.as_var().is_some()));

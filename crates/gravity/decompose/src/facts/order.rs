@@ -100,19 +100,24 @@ pub fn absorb_order_free<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
     if a.aggsplit != 0 {
         return false;
     }
-    let (mut calls, mut seen) = (true, true);
-    for l in [&a.plan.targetlist, &a.plan.qual] {
-        for n in l.iter() {
-            // a node the walk cannot see into (false) could hide a call: keep the Sort
-            seen &= crate::expr::walk(n, &mut |x: Node<'p>| {
-                if let Some(r) = x.as_aggref() {
-                    calls &= call_order_free(b, r);
-                }
-                true
-            });
+    a.plan.targetlist.iter().chain(a.plan.qual.iter()).all(|n| calls_order_free(b, n))
+}
+
+/// Every aggregate call within `x` is `call_order_free`; a node the walk cannot see into could hide one: false.
+fn calls_order_free<'p>(b: &Builder<'p, '_>, x: Node<'p>) -> bool {
+    crate::walk::stack_check(); // D3748
+    if let Some(r) = x.as_aggref() {
+        if !call_order_free(b, r) {
+            return false;
+        }
+        if value_listed(b, r) {
+            // its ORDER BY clause is no node the walk knows, and holds no call
+            return r.args.iter().chain(r.aggfilter).all(|k| calls_order_free(b, k));
         }
     }
-    calls && seen
+    let mut free = true;
+    let known = crate::expr::kids(x, &mut |k| free &= calls_order_free(b, k));
+    free && known
 }
 
 /// Whether `child`, a plan child (`lefttree` / `righttree`) of `parent` (the node whose mapping runs, `free` its own

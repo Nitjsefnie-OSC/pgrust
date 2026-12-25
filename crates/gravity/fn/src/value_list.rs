@@ -91,7 +91,7 @@ pub unsafe fn percentile_cont(s: &NumDyn, p: f64) -> PgResult<Option<f64>> {
     if s.n > NODE_MAX as u64 {
         return Ok(Some(cont_counted(s, p)));
     }
-    let mut all = Vec::with_capacity(s.n as usize); // alloc: per group, NODE_MAX values at most
+    let mut all = Vec::with_capacity(s.n as usize); // alloc: Exec
     each(s, |v| all.extend_from_slice(v));
     Ok(Some(cont(&mut all, p)))
 }
@@ -112,7 +112,7 @@ unsafe fn cont_counted(s: &NumDyn, p: f64) -> f64 {
     let last = (s.n - 1) as f64;
     let (lo, hi) = ((p * last).floor(), (p * last).ceil());
     let (mut rank, mut same, mut top) = (lo as u64, 0, 0u64); // `rank` among the values whose bits above `shift` are `top`
-    let mut counts = vec![0u64; 1 << 16]; // alloc: per group of more than NODE_MAX values
+    let mut counts = vec![0u64; 1 << 16]; // alloc: Exec
     for shift in [48u32, 32, 16, 0] {
         counts.fill(0);
         let above = |w: u64| w.checked_shr(shift + 16).unwrap_or(0);
@@ -150,7 +150,7 @@ mod tests {
     use super::*;
 
     fn node(need: usize) -> *mut u8 {
-        Vec::leak(vec![0u64; need.div_ceil(8)]).as_mut_ptr().cast()
+        Vec::leak(vec![0u64; need.div_ceil(8)]).as_mut_ptr().cast() // alloc: Cold
     }
 
     fn list(v: &[f64]) -> NumDyn {
@@ -200,7 +200,7 @@ mod tests {
         assert!(at(&s, 0.8).unwrap().unwrap().is_nan() && at(&s, 1.0).unwrap().unwrap().is_nan());
         assert_eq!(at(&NumDyn::default(), 0.5).unwrap(), None);
         for (p, text) in [(1.5, "1.5"), (-0.25, "-0.25"), (f64::NAN, "NaN")] {
-            assert_eq!(at(&NumDyn::default(), p).unwrap_err().message(), format!("percentile value {text} is not between 0 and 1"));
+            assert_eq!(at(&NumDyn::default(), p).unwrap_err().message(), format!("percentile value {text} is not between 0 and 1")); // alloc: Cold
         }
     }
 

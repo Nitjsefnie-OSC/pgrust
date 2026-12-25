@@ -934,7 +934,11 @@ fn pgoutput_stream_prepare_txn(
         xid,
         &gid,
     );
-    OutputPluginWrite(opc, true)
+    OutputPluginWrite(opc, true)?;
+
+    // The subscriber keeps the schema even if the prepared transaction rolls back.
+    cleanup_rel_sync_cache(xid, true);
+    Ok(())
 }
 
 // cleanup_rel_sync_cache (pgoutput.c:2352): drop the finished streamed xid

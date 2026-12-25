@@ -41,6 +41,20 @@ fn a_merge_over_a_cte_makes_no_run_of_it() {
     assert_eq!((readers(store).len(), readers(store)), (1, readers(run)), "the sorts that read the CTE's store");
 }
 
+/// EXPLAIN ANALYZE of that merge shows every node's rows, which the pull form does not count: the program that counts reads
+/// no CTE's store beside the scan's run.
+#[test]
+fn a_counted_merge_over_a_cte_keeps_its_runs() {
+    use gravity_abi::breaker::BreakerKind::{Materialize, Sort};
+    let text = std::fs::read_to_string(common::manifest_dir().join("tests/ctescan/merge.plan")).expect("the fixture");
+    let opts = gravity_lower::LowerOpts { instrument: true, ..Default::default() };
+    let l = common::lower_fixture_opts(&text, opts).expect("the fixture decomposes").unwrap_or_else(|e| panic!("refused: {e:?}"));
+    let ps = &l.descs.pipelines;
+    let slots = |kind| ps.iter().filter_map(|p| p.breaker()).filter(|b| b.kind == kind).map(|b| b.slot).collect::<Vec<_>>();
+    let (stores, runs) = (slots(Materialize), slots(Sort));
+    assert!(!ps.iter().any(|p| p.consumes.iter().any(|s| stores.contains(s)) && p.consumes.iter().any(|s| runs.contains(s))));
+}
+
 /// A CTE whose own plan ends in a sort (tests/ctescan/merge-sorted-cte.plan) is merged as any arm: its row is no projection's.
 #[test]
 fn a_merge_takes_a_cte_that_ends_in_a_sort() {

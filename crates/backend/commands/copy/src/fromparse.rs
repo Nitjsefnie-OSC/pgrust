@@ -961,11 +961,14 @@ impl<'mcx, 's> CopyFromState<'mcx, 's> {
             let done = self.copy_read_line(is_csv)?;
 
             if self.opts.header_line == crate::CopyHeaderChoice::Match {
+                // a column named like the DEFAULT marker is a name here (PostgreSQL 67a912d)
+                let default_print = self.opts.default_print.take();
                 let fldct = if is_csv {
                     self.copy_read_attributes_csv()?
                 } else {
                     self.copy_read_attributes_text()?
                 };
+                self.opts.default_print = default_print;
                 if fldct != self.attnumlist.len() {
                     return Err(Box::new(
                         PgError::error(format!(
@@ -1114,7 +1117,8 @@ impl<'mcx, 's> CopyFromState<'mcx, 's> {
                     // the next line's errors must not name this one's column (CVE-2026-116310)
                     self.cur_attidx = None;
                     self.cur_attval_off = None;
-                    break;
+                    // the caller skips the row: its omitted columns' defaults are not evaluated (PostgreSQL 725fd4a)
+                    return Ok(true);
                 }
             }
             self.cur_attidx = None;

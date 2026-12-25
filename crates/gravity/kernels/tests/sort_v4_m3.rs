@@ -424,7 +424,9 @@ fn a_var_run_with_no_arena_room_for_its_heads_puts_by_the_row_compare_the_same_b
     let base: [&[u8]; 10] = [b"pear", b"apple and more", b"", b"fig", b"apple", b"zucchini squash", b"apple and less", b"kiwi", b"apple and lesser", b"zucchini"];
     let words: Vec<Vec<u8>> = (0..SMALL_SORT_ROWS / base.len() + 1).flat_map(|k| base.iter().map(move |w| [b"apple an", *w, format!("#{k:02}").as_bytes()].concat())).collect();
     assert!(words.len() > SMALL_SORT_ROWS);
-    let tbl = vtbl();
+    // the "C" collation by its OID: a key without one is packed by its bytes (`RowCmp::bytes_key`) and takes no heads
+    let mut tbl = vtbl();
+    tbl[10] = 950;
     let put = |words: &[Vec<u8>], grow: unsafe extern "C" fn(*mut Ctx, u64) -> i64| -> (Vec<u8>, u64, bool) {
         let mut rig = Rig::new(programs::par_sort_with(Oids::T_A, 64, 0, &[1, 2]), vec![]);
         rig.prog.arena_grow = Some(grow);

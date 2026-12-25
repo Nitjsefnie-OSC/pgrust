@@ -83,8 +83,10 @@ pub(crate) fn sort_total(
                 }
             }
         }
-        if !matches!(cmp, SortComparator::TextC) {
-            ::pg_qsort::pg_qsort_arg_interruptible(&mut runs, |a, b| Ok(apply_cmp(cmp, a.0, b.0)), interrupts)?;
+        if let SortComparator::TextLocale(l) = cmp {
+            if !sort_by_weights(mcx, l, &mut runs, interrupts)? {
+                ::pg_qsort::pg_qsort_arg_interruptible(&mut runs, |a, b| Ok(apply_cmp(cmp, a.0, b.0)), interrupts)?;
+            }
         }
         for r in runs.iter() {
             for (i, o) in order[r.1 as usize..(r.1 + r.2) as usize].iter().enumerate() {
@@ -95,6 +97,106 @@ pub(crate) fn sort_total(
         return Ok(false);
     }
     values.copy_from_slice(&sorted);
+    Ok(true)
+}
+
+/// Bytes of first-level weights `sort_by_weights` keeps at most.
+const WEIGHTS_MAX: usize = 16 << 20;
+
+/// Distinct texts sorted by the first level of their sort images (strxfrm, up to its first separator), ties by the
+/// locale's comparison: a tenth of a strcoll a comparison. An ASCII text's weights are its characters', looked up; that
+/// and the image itself are guesses at the order (contractions; `PgLocale::pg_strxfrm_enabled`), so each pair of
+/// neighbours is then compared by the locale: all in order is the sorted order. `false`: a pair is not, or the weights
+/// pass `WEIGHTS_MAX`; the order of `runs` is then arbitrary.
+fn sort_by_weights(
+    mcx: Mcx<'_>,
+    locale: &'static ::pg_locale::PgLocale,
+    runs: &mut [(Datum, u32, u32)],
+    interrupts: fn() -> PgResult<()>,
+) -> PgResult<bool> {
+    const SEPARATOR: u8 = 1;
+    /// The most weight bytes a character's table entry has.
+    const CHAR: usize = 7;
+    // the table takes some 64 comparisons' time
+    if runs.len() < 64 {
+        return Ok(false);
+    }
+    let mut image: PgVec<'_, u8> = PgVec::new_in(mcx);
+    let mut first_level = |text: &[u8], out: &mut PgVec<'_, u8>| -> PgResult<usize> {
+        let mut room = (8 * text.len() + 16).max(image.len());
+        loop {
+            mcx::pgvec_reserve(&mut image, room)?;
+            image.resize(room, 0);
+            let len = locale.pg_strnxfrm(&mut image, text)?;
+            if len < room {
+                let n = image[..len].iter().position(|&b| b == SEPARATOR).unwrap_or(len);
+                mcx::pgvec_reserve(out, n)?;
+                out.extend_from_slice(&image[..n]);
+                return Ok(n);
+            }
+            room = len + 1;
+        }
+    };
+    // a character's weight bytes, their number last
+    let mut chars = [[0u8; CHAR + 1]; 128];
+    let mut one: PgVec<'_, u8> = PgVec::new_in(mcx);
+    for (c, w) in chars.iter_mut().enumerate().skip(1) {
+        one.clear();
+        let n = first_level(&[c as u8], &mut one)?;
+        if n > CHAR {
+            return Ok(false);
+        }
+        w[..n].copy_from_slice(&one);
+        w[CHAR] = n as u8;
+    }
+    let mut weights: PgVec<'_, u8> = PgVec::new_in(mcx);
+    // the first weights as a word, the place of all of them, the text's place in `runs`
+    let mut order: PgVec<'_, (u64, u32, u32, u32)> = mcx::vec_with_capacity_in(mcx, runs.len())?;
+    for (i, r) in runs.iter().enumerate() {
+        let (text, at) = (text_bytes(r.0), weights.len());
+        if at + (CHAR + 1) * text.len() > WEIGHTS_MAX {
+            return Ok(false);
+        }
+        if text.is_ascii() {
+            // each entry is written whole and the next one starts behind its weights
+            let mut end = at;
+            mcx::pgvec_reserve(&mut weights, (CHAR + 1) * text.len())?;
+            weights.resize(at + (CHAR + 1) * text.len(), 0);
+            for &c in text {
+                let w = &chars[c as usize];
+                weights[end..end + CHAR + 1].copy_from_slice(w);
+                end += w[CHAR] as usize;
+            }
+            weights.truncate(end);
+        } else {
+            first_level(text, &mut weights)?;
+        }
+        order.push((prefix(&weights[at..]), at as u32, (weights.len() - at) as u32, i as u32));
+        if i % 1024 == 0 {
+            interrupts()?;
+        }
+    }
+    let of = |o: &(u64, u32, u32, u32)| &weights[o.1 as usize..(o.1 + o.2) as usize];
+    let cmp = SortComparator::TextLocale(locale);
+    ::pg_qsort::pg_qsort_arg_interruptible(
+        &mut order,
+        |a, b| {
+            let c = a.0.cmp(&b.0).then_with(|| of(a).cmp(of(b))) as i32;
+            Ok(if c == 0 && a.3 != b.3 { apply_cmp(cmp, runs[a.3 as usize].0, runs[b.3 as usize].0) } else { c })
+        },
+        interrupts,
+    )?;
+    let mut sorted: PgVec<'_, (Datum, u32, u32)> = mcx::vec_with_capacity_in(mcx, runs.len())?;
+    sorted.extend(order.iter().map(|o| runs[o.3 as usize]));
+    for (i, w) in sorted.windows(2).enumerate() {
+        if apply_cmp(cmp, w[0].0, w[1].0) >= 0 {
+            return Ok(false);
+        }
+        if i % 1024 == 0 {
+            interrupts()?;
+        }
+    }
+    runs.copy_from_slice(&sorted);
     Ok(true)
 }
 
@@ -155,14 +257,21 @@ mod tests {
         for few in [false, true] {
             for _ in 0..4_000 {
                 let r = next();
-                let s = if few { format!("model-{}", r % 40) } else { format!("{}{:x}", "ab".repeat((r % 9) as usize), r >> 40) };
+                let s = match r % 3 {
+                    _ if few => format!("model-{}", r % 40),
+                    0 => format!("{}{:x}", "ab".repeat((r >> 8) as usize % 9), r >> 40),
+                    // paths: letters of both cases and accents, punctuation the locale looks at last
+                    _ => (0..(r >> 8) % 24).map(|i| ["a", "B", "b", "/", "-", "_", ".", " ", "\u{e9}", "e", "1", "Z"][(r >> (i % 11 * 5)) as usize % 12]).collect(),
+                };
                 let mut image = (((s.len() + 4) as u32) << 2).to_le_bytes().to_vec();
                 image.extend_from_slice(s.as_bytes());
                 texts.push(image);
             }
         }
         let floats = [f64::NAN, -f64::NAN, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.5, -1.5, f64::MIN_POSITIVE, f64::MAX, f64::MIN];
-        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 8] = [
+        let locale = ["en_US.UTF-8", "en_US.utf8"].iter().find_map(|n| ::pg_locale::libc_locale_for_tests(n).ok()).expect("en_US libc locale required");
+        let locale: &'static ::pg_locale::PgLocale = Box::leak(Box::new(locale));
+        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 9] = [
             (SortComparator::SignedI64, &|r, i| Datum::from_i64(if i % 7 == 0 { i64::MIN } else { r as i64 })),
             (SortComparator::Int32, &|r, _| Datum::from_i32(r as i32)),
             (SortComparator::Int16, &|r, _| Datum::from_i16(r as i16)),
@@ -171,13 +280,14 @@ mod tests {
             (SortComparator::Float64, &|r, i| Datum::from_f64(if i % 2 == 0 { floats[r as usize % floats.len()] } else { r as i64 as f64 / 1e9 })),
             (SortComparator::Float32, &|r, i| Datum::from_f32(if i % 2 == 0 { floats[r as usize % floats.len()] as f32 } else { r as i64 as f32 })),
             (SortComparator::TextC, &|_, _| Datum::from_i32(0)),
+            (SortComparator::TextLocale(locale), &|_, _| Datum::from_i32(0)),
         ];
         for (cmp, make) in cases {
             for few in [false, true] {
                 let input: Vec<Item> = (0..4_000usize)
                     .map(|i| {
                         let d = match cmp {
-                            SortComparator::TextC => Datum::from_usize(texts[i + 4_000 * few as usize].as_ptr() as usize),
+                            SortComparator::TextC | SortComparator::TextLocale(_) => Datum::from_usize(texts[i + 4_000 * few as usize].as_ptr() as usize),
                             _ => make(if few { next() % 50 } else { next() }, i),
                         };
                         (d, i as i32)
@@ -195,6 +305,12 @@ mod tests {
                 assert_eq!(ends(&la), ends(&lb), "{cmp:?} few {few}");
             }
         }
+        // the weights' guess holds for these texts, else the case above took the comparisons
+        let mut distinct = texts[..4_000].to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let mut runs: Vec<_> = distinct.iter().map(|t| (Datum::from_usize(t.as_ptr() as usize), 0, 1)).collect();
+        assert!(sort_by_weights(mcx, locale, &mut runs, || Ok(())).unwrap());
         let mut one = [(Datum::from_i32(1), 0)];
         assert!(!sort_total(mcx, SortComparator::Uuid, &mut one, &mut [0], || Ok(())).unwrap());
     }

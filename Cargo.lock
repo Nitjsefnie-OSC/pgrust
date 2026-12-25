@@ -4182,6 +4182,7 @@ dependencies = [
  "parser_small1",
  "pg_enum_seams",
  "pg_inherits",
+ "pg_locale",
  "pg_prng",
  "pg_qsort",
  "pg_rusage",

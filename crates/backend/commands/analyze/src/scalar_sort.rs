@@ -83,8 +83,10 @@ pub(crate) fn sort_total(
                 }
             }
         }
-        if !matches!(cmp, SortComparator::TextC) {
-            ::pg_qsort::pg_qsort_arg_interruptible(&mut runs, |a, b| Ok(apply_cmp(cmp, a.0, b.0)), interrupts)?;
+        if let SortComparator::TextLocale(l) = cmp {
+            if !sort_by_images(mcx, l, &mut runs, interrupts)? {
+                ::pg_qsort::pg_qsort_arg_interruptible(&mut runs, |a, b| Ok(apply_cmp(cmp, a.0, b.0)), interrupts)?;
+            }
         }
         for r in runs.iter() {
             for (i, o) in order[r.1 as usize..(r.1 + r.2) as usize].iter().enumerate() {
@@ -95,6 +97,63 @@ pub(crate) fn sort_total(
         return Ok(false);
     }
     values.copy_from_slice(&sorted);
+    Ok(true)
+}
+
+/// Bytes of sort images `sort_by_images` keeps at most.
+const IMAGES_MAX: usize = 16 << 20;
+
+/// Distinct texts sorted by their images (strxfrm) in place of a strcoll a comparison. libc's two do not agree in every
+/// locale (`PgLocale::pg_strxfrm_enabled`), so each pair of neighbours is then compared by the locale: all in order is the
+/// sorted order. `false`: a pair is not, or the images pass `IMAGES_MAX`; the order of `runs` is then arbitrary.
+fn sort_by_images(
+    mcx: Mcx<'_>,
+    locale: &'static ::pg_locale::PgLocale,
+    runs: &mut [(Datum, u32, u32)],
+    interrupts: fn() -> PgResult<()>,
+) -> PgResult<bool> {
+    if runs.len() < 8 {
+        return Ok(false);
+    }
+    let mut images: PgVec<'_, u8> = PgVec::new_in(mcx);
+    // the image's place and the text's in `runs`
+    let mut order: PgVec<'_, (u64, u32, u32, u32)> = mcx::vec_with_capacity_in(mcx, runs.len())?;
+    for (i, r) in runs.iter().enumerate() {
+        let (text, at) = (text_bytes(r.0), images.len());
+        let mut room = 4 * text.len() + 16;
+        let len = loop {
+            if at + room > IMAGES_MAX {
+                return Ok(false);
+            }
+            mcx::pgvec_reserve(&mut images, room)?;
+            images.resize(at + room, 0);
+            let len = locale.pg_strnxfrm(&mut images[at..], text)?;
+            if len < room {
+                break len;
+            }
+            room = len + 1;
+        };
+        images.truncate(at + len);
+        order.push((prefix(&images[at..]), at as u32, len as u32, i as u32));
+        if i % 1024 == 0 {
+            interrupts()?;
+        }
+    }
+    let image = |o: &(u64, u32, u32, u32)| &images[o.1 as usize..(o.1 + o.2) as usize];
+    order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| image(a).cmp(image(b))));
+    interrupts()?;
+    let mut sorted: PgVec<'_, (Datum, u32, u32)> = mcx::vec_with_capacity_in(mcx, runs.len())?;
+    sorted.extend(order.iter().map(|o| runs[o.3 as usize]));
+    let cmp = SortComparator::TextLocale(locale);
+    for (i, w) in sorted.windows(2).enumerate() {
+        if apply_cmp(cmp, w[0].0, w[1].0) >= 0 {
+            return Ok(false);
+        }
+        if i % 1024 == 0 {
+            interrupts()?;
+        }
+    }
+    runs.copy_from_slice(&sorted);
     Ok(true)
 }
 
@@ -155,14 +214,21 @@ mod tests {
         for few in [false, true] {
             for _ in 0..4_000 {
                 let r = next();
-                let s = if few { format!("model-{}", r % 40) } else { format!("{}{:x}", "ab".repeat((r % 9) as usize), r >> 40) };
+                let s = match r % 3 {
+                    _ if few => format!("model-{}", r % 40),
+                    0 => format!("{}{:x}", "ab".repeat((r >> 8) as usize % 9), r >> 40),
+                    // paths: letters of both cases and accents, punctuation the locale looks at last
+                    _ => (0..(r >> 8) % 24).map(|i| ["a", "B", "b", "/", "-", "_", ".", " ", "\u{e9}", "e", "1", "Z"][(r >> (i % 11 * 5)) as usize % 12]).collect(),
+                };
                 let mut image = (((s.len() + 4) as u32) << 2).to_le_bytes().to_vec();
                 image.extend_from_slice(s.as_bytes());
                 texts.push(image);
             }
         }
         let floats = [f64::NAN, -f64::NAN, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.5, -1.5, f64::MIN_POSITIVE, f64::MAX, f64::MIN];
-        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 8] = [
+        let locale = ["en_US.UTF-8", "en_US.utf8"].iter().find_map(|n| ::pg_locale::libc_locale_for_tests(n).ok()).expect("en_US libc locale required");
+        let locale: &'static ::pg_locale::PgLocale = Box::leak(Box::new(locale));
+        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 9] = [
             (SortComparator::SignedI64, &|r, i| Datum::from_i64(if i % 7 == 0 { i64::MIN } else { r as i64 })),
             (SortComparator::Int32, &|r, _| Datum::from_i32(r as i32)),
             (SortComparator::Int16, &|r, _| Datum::from_i16(r as i16)),
@@ -171,13 +237,14 @@ mod tests {
             (SortComparator::Float64, &|r, i| Datum::from_f64(if i % 2 == 0 { floats[r as usize % floats.len()] } else { r as i64 as f64 / 1e9 })),
             (SortComparator::Float32, &|r, i| Datum::from_f32(if i % 2 == 0 { floats[r as usize % floats.len()] as f32 } else { r as i64 as f32 })),
             (SortComparator::TextC, &|_, _| Datum::from_i32(0)),
+            (SortComparator::TextLocale(locale), &|_, _| Datum::from_i32(0)),
         ];
         for (cmp, make) in cases {
             for few in [false, true] {
                 let input: Vec<Item> = (0..4_000usize)
                     .map(|i| {
                         let d = match cmp {
-                            SortComparator::TextC => Datum::from_usize(texts[i + 4_000 * few as usize].as_ptr() as usize),
+                            SortComparator::TextC | SortComparator::TextLocale(_) => Datum::from_usize(texts[i + 4_000 * few as usize].as_ptr() as usize),
                             _ => make(if few { next() % 50 } else { next() }, i),
                         };
                         (d, i as i32)

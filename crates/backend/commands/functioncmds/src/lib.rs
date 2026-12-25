@@ -632,8 +632,8 @@ fn compute_return_type<'mcx>(
         )?;
     } else {
         let typnam = commands_define::TypeNameToString(mcx, returnType)?;
-        // Only a plain name in a C-coded function asks for a shell type: not %TYPE, type[] or a typmod.
-        if returnType.pct_type || !returnType.arrayBounds.is_nil() || !returnType.typmods.is_nil()
+        // Only a plain name in a C-coded function asks for a shell type: not %TYPE, type[], a typmod or SETOF.
+        if returnType.pct_type || !returnType.arrayBounds.is_nil() || !returnType.typmods.is_nil() || returnType.setof
             || (languageOid != INTERNALlanguageId && languageOid != ClanguageId)
         {
             return Err(err(
@@ -692,6 +692,8 @@ pub struct ParameterList<'mcx> {
     pub all_types: mcx::PgVec<'mcx, Oid>,
     pub param_modes: mcx::PgVec<'mcx, i8>,
     pub names: mcx::PgVec<'mcx, &'mcx str>,
+    /// The input parameters' names, one for each of `in_types` ("" for none).
+    pub in_names: mcx::PgVec<'mcx, &'mcx str>,
     pub have_names: bool,
     pub have_out_or_variadic: bool,
     pub variadic_arg_type: Oid,
@@ -715,6 +717,7 @@ pub fn interpret_function_parameter_list<'mcx>(
     let mut all_types: mcx::PgVec<'mcx, Oid> = mcx::vec_with_capacity_in(mcx, n)?;
     let mut param_modes: mcx::PgVec<'mcx, i8> = mcx::vec_with_capacity_in(mcx, n)?;
     let mut names: mcx::PgVec<'mcx, &'mcx str> = mcx::vec_with_capacity_in(mcx, n)?;
+    let mut in_names: mcx::PgVec<'mcx, &'mcx str> = mcx::vec_with_capacity_in(mcx, n)?;
     let mut have_names = false;
     let mut out_count = 0usize;
     let mut var_count = 0usize;
@@ -758,6 +761,7 @@ pub fn interpret_function_parameter_list<'mcx>(
                 ));
             }
             in_types.push(toid);
+            in_names.push(fp.name.unwrap_or(""));
         }
 
         if fpmode != FUNC_PARAM_IN && fpmode != FUNC_PARAM_VARIADIC {
@@ -915,6 +919,7 @@ pub fn interpret_function_parameter_list<'mcx>(
         all_types,
         param_modes,
         names,
+        in_names,
         have_names,
         have_out_or_variadic,
         variadic_arg_type,
@@ -1031,8 +1036,7 @@ fn interpret_sql_body<'mcx>(
             ));
         }
     }
-    // C indexes the all-parameter name list by input-parameter position.
-    let argnames = &inParameterNames[..parameterTypes.len()];
+    debug_assert_eq!(parameterTypes.len(), inParameterNames.len());
 
     let transform = |stmt: Node<'mcx>| -> PgResult<types_nodes::parsenodes::Query<'mcx>> {
         let q = analyze_seams::transform_stmt_sql_fn::call(
@@ -1041,7 +1045,7 @@ fn interpret_sql_body<'mcx>(
             queryString,
             funcname,
             parameterTypes,
-            argnames,
+            inParameterNames,
         )?;
         if q.commandType == types_nodes::nodes_enums::CmdType::CMD_UTILITY {
             let tag = utility_seams::create_command_tag::call(
@@ -1272,7 +1276,7 @@ pub fn CreateFunction<'mcx>(
         attrs.as_clause,
         stmt.sql_body,
         &params.in_types,
-        &params.names,
+        &params.in_names,
         source_text,
     )?;
 

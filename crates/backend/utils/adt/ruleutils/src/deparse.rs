@@ -1548,8 +1548,8 @@ fn get_parameter<'mcx>(param: &Param, ctx: &mut DeparseContext<'mcx>) -> PgResul
     if param.paramkind == ParamKind::PARAM_EXTERN && !ctx.namespaces.is_empty() {
         let dpns = ctx.namespaces.last().unwrap().clone();
         if let Some(argnames) = &dpns.argnames {
-            if param.paramid > 0 && param.paramid as usize <= argnames.len() {
-                let argname = &argnames[param.paramid as usize - 1];
+            let argname = argnames.get((param.paramid as usize).wrapping_sub(1));
+            if let Some(argname) = argname.filter(|n| !n.is_empty()) {
                 let should_qualify = ctx.namespaces.iter().any(|d| !d.rtable_names.is_empty());
                 if should_qualify {
                     let funcname = dpns.funcname.as_deref().expect("function dpns has a name");

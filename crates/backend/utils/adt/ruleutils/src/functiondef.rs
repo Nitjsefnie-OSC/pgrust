@@ -465,7 +465,10 @@ fn print_function_sqlbody(mcx: Mcx<'_>, buf: &mut String, proc: &PgProcRow) -> P
     let info = func_arg_info(proc)?;
     let mut dpns = crate::query::DeparseNamespace::empty(Vec::new());
     dpns.funcname = Some(proc.proname.clone());
-    dpns.argnames = Some(info.argnames.clone().unwrap_or_default());
+    // a Param counts the input arguments alone (PostgreSQL 64e8d6f)
+    let names = info.argnames.unwrap_or_default().into_iter().enumerate();
+    let inputs = names.filter(|&(i, _)| is_input_argument(i, info.argmodes.as_ref()));
+    dpns.argnames = Some(inputs.map(|(_, n)| n).collect());
     let src = proc.prosqlbody.as_deref().expect("caller checked prosqlbody");
     let n = readfuncs::stringToNode(mcx, src)?;
     let dpns = std::rc::Rc::new(dpns);

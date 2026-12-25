@@ -277,6 +277,14 @@ fn install() -> std::sync::MutexGuard<'static, ()> {
             NEXT_LSN.set(lsn);
             Ok(lsn)
         });
+        xloginsert_seams::log_newpage_buffer::set(|_buf, page_std| {
+            assert!(page_std && init_small::globals::CritSectionCount() > 0);
+            WAL.with(|w| w.borrow_mut().push(WAL_FPI));
+            WAL_CRIT.with(|w| w.borrow_mut().push(init_small::globals::CritSectionCount()));
+            let lsn = NEXT_LSN.get() + 8;
+            NEXT_LSN.set(lsn);
+            Ok(lsn)
+        });
         // toast_compress_datum stand-in (index_form_tuple's TOAST_INDEX_HACK
         // arm): a run of one byte "compresses" to a 16-byte image with a
         // compressed 4B header; anything else is incompressible (None), the
@@ -329,6 +337,9 @@ fn install() -> std::sync::MutexGuard<'static, ()> {
     });
     serial
 }
+
+/// A page image in `WAL`.
+const WAL_FPI: u8 = 0xFF;
 
 fn wal_infos() -> Vec<u8> {
     WAL.with(|w| w.borrow().clone())
@@ -492,6 +503,7 @@ fn index_rel_shape<'m>(
 ) -> Relation<'m> {
     let mut relname = ::types_tuple::NameData::default();
     relname.namestrcpy("t_idx");
+    let natts = tupdesc.natts as i16;
     let mut indkey = PgVec::new_in(mcx);
     indkey.push(1);
     let one = |v: Oid| {
@@ -546,8 +558,8 @@ fn index_rel_shape<'m>(
         rd_index: Some(FormData_pg_index {
             indexrelid: 5000,
             indrelid: 4999,
-            indnatts: 1,
-            indnkeyatts: 1,
+            indnatts: natts,
+            indnkeyatts: natts,
             indisunique: unique,
             indnullsnotdistinct: false,
             indisprimary: false,
@@ -3535,4 +3547,152 @@ fn vacuum_needs_cleanup_reads_the_index_size_only_with_deleted_pages() {
     assert!(crate::pagedel::bt_vacuum_needs_cleanup(&rel).unwrap());
     assert_eq!(NBLOCKS_CALLS.with(Cell::get), before + 1);
     assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
+}
+
+fn cmp_i16(_f: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
+    Ok(Datum::from_i32(fcinfo.arg(0).as_i16().cmp(&fcinfo.arg(1).as_i16()) as i32))
+}
+
+fn cmp_i64(_f: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
+    Ok(Datum::from_i32(fcinfo.arg(0).as_i64().cmp(&fcinfo.arg(1).as_i64()) as i32))
+}
+
+/// Keys of (int2, int4 DESC, timestamptz, oid) against a page of tuples, NULLs among them, for every key count: the
+/// words compare as the order procs do.
+#[test]
+fn words_compare_as_the_order_procs() {
+    let _serial = install();
+    let cx = MemoryContext::new("t");
+    let mcx = cx.mcx();
+    let cols: [(i16, u8, Oid, ::types_fmgr::PGFunction); 4] = [(2, 2, 350, cmp_i16), (4, 4, 351, test_int4cmp), (8, 8, 1314, cmp_i64), (4, 4, 356, cmp_i64)];
+    let mut td = int4_tupdesc(mcx);
+    let att = td.compact_attrs[0].clone();
+    td.compact_attrs.clear();
+    for (attlen, attalignby, ..) in cols {
+        td.compact_attrs.push(CompactAttribute { attcacheoff: Cell::new(-1), attlen, attalignby, ..att.clone() });
+    }
+    td.natts = 4;
+    let rel = index_rel_shape(mcx, false, 23, 1976, 0, td);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let mut row = || {
+        let ints = [0i64, 1, -1, 2, i64::MIN, i64::MAX, 1 << 15, 1 << 31];
+        let v: [Datum; 4] = core::array::from_fn(|c| {
+            let v = ints[next(8) as usize];
+            match c {
+                0 => Datum::from_i16(v as i16),
+                1 => Datum::from_i32(v as i32),
+                2 => Datum::from_i64(v),
+                _ => Datum::from_u32(v as u32),
+            }
+        });
+        let nulls: [bool; 4] = core::array::from_fn(|_| next(8) == 0);
+        (v, nulls, tid(next(3) as u32, 1 + next(3) as u16))
+    };
+    let mut page = new_page(BTP_LEAF | BTP_ROOT, 0, P_NONE, P_NONE);
+    let n = 200;
+    for i in 0..n {
+        let (v, nulls, at) = row();
+        let itup = crate::itup::index_form_tuple(mcx, &rel.rd_att, &v, &nulls).unwrap();
+        // SAFETY: a live image of the size it names; the page has room for 200 of at most 48 bytes
+        unsafe {
+            let len = crate::itup::index_tuple_size(itup.as_ptr());
+            let off = 1024 + 24 * i * 2;
+            assert!(len <= 48 && off + len < BLCKSZ - 16);
+            core::ptr::copy_nonoverlapping(itup.as_ptr(), page.0.as_mut_ptr().add(off), len);
+            page.0.as_mut_ptr().add(off).cast::<ItemPointerData>().write_unaligned(at);
+            let mut iid = ::types_storage::bufpage::ItemIdData::new(0, 0, 0);
+            iid.set_normal(off as u16, len as u16);
+            page.0.as_mut_ptr().add(SizeOfPageHeaderData + 4 * i).cast::<::types_storage::bufpage::ItemIdData>().write_unaligned(iid);
+        }
+    }
+    put_u16(&mut page, 12, (SizeOfPageHeaderData + 4 * n) as u16);
+    let page = leak_page(page);
+    // SAFETY: a leaked page of BLCKSZ bytes
+    let page = unsafe { ::types_storage::bufpage::PageRef::from_raw(page.cast()) };
+    let mut frame = crate::fcframe::OrderProcFrame::new();
+    let mut seen = [0; 3];
+    for turn in 0..400 {
+        let (v, nulls, at) = row();
+        let keysz = 1 + turn % 4;
+        let build = || {
+            let mut key = crate::search::BtScanInsert::new();
+            for c in 0..keysz {
+                let mut k = ScanKeyData::empty();
+                k.sk_attno = c as i16 + 1;
+                k.sk_flags = if nulls[c] { ::types_scan::scankey::SK_ISNULL } else { 0 } | if c == 1 { ::types_scan::scankey::SK_BT_DESC } else { 0 };
+                k.sk_func = FmgrInfo::new(cols[c].3, cols[c].2, 2, true, false);
+                k.sk_argument = v[c];
+                key.push(k);
+            }
+            key.scantid = (keysz == 4).then_some(at);
+            key
+        };
+        let (mut plain, mut words) = (build(), build());
+        words.resolve_words(&rel.rd_att);
+        for off in 1..=n as OffsetNumber {
+            let want = crate::search::bt_compare(&rel, &mut plain, &page, off, &mut frame).unwrap();
+            assert_eq!(crate::search::bt_compare(&rel, &mut words, &page, off, &mut frame).unwrap(), want, "turn {turn} tuple {off}");
+            seen[(want.signum() + 1) as usize] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+}
+
+/// Batches of sorted, of unsorted and of repeated entries, over keys met once and keys met often, their TIDs inside posting
+/// lists of earlier batches: the index holds every entry in its order, as if each had come alone.
+#[test]
+#[cfg_attr(miri, ignore)] // bulk-insert loop: not Miri-feasible
+fn batches_leave_the_index_single_inserts_would() {
+    let _serial = install();
+    let cx = MemoryContext::new("t");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+    for (keys, sorted) in [(1_000_000u64, true), (1_000_000, false), (30, true), (30, false), (1, true)] {
+        build_empty_index(true);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        // TIDs dealt out of order, so later batches' fall between earlier ones'
+        let mut tids: Vec<u32> = (0..24_000).collect();
+        for i in (1..tids.len()).rev() {
+            tids.swap(i, next(i as u64 + 1) as usize);
+        }
+        let mut all: Vec<(i32, u32)> = Vec::new();
+        let mut infos = Vec::new();
+        for size in [1usize, 7, 500, 9_000, 3, 2_000, 6_000, 1_200] {
+            let mut batch: Vec<(i32, u32)> = tids.split_off(tids.len() - size).into_iter().map(|t| (next(keys) as i32 - 15, t)).collect();
+            if sorted {
+                batch.sort_unstable();
+            }
+            let icx = MemoryContext::new("ins");
+            crate::btinsert_batch(icx.mcx(), &rel, &rel, batch.len(), &mut |i, v, z| {
+                (v[0], z[0]) = (Datum::from_i32(batch[i].0), false);
+                tid(batch[i].1, 1)
+            })
+            .unwrap();
+            all.extend(batch);
+        }
+        infos.extend(wal_infos());
+        all.sort_unstable();
+        let seen: Vec<u32> = drain_forward(cx.mcx(), &rel).iter().map(ItemPointerGetBlockNumber).collect();
+        assert!(seen.iter().eq(all.iter().map(|e| &e.1)), "{keys} keys, sorted {sorted}: {} of {} entries", seen.len(), all.len());
+        if keys > 100 && sorted {
+            assert!(infos.contains(&WAL_FPI) && infos.contains(&::types_nbtree::XLOG_BTREE_INSERT_LEAF), "runs of both lengths");
+            assert!(infos.iter().filter(|i| **i == ::types_nbtree::XLOG_BTREE_INSERT_LEAF).count() < all.len() / 4, "most entries go in runs");
+        }
+        assert!(keys > 100 || infos.contains(&::types_nbtree::XLOG_BTREE_INSERT_POST), "{keys} keys: a posting list split");
+        assert!(wal_crit_counts().iter().all(|&c| c > 0));
+        assert_eq!(init_small::globals::CritSectionCount(), 0);
+        assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
+    }
 }

@@ -391,6 +391,9 @@ pub fn ProcSleep(localtag: &LOCALLOCKTAG) -> PgResult<ProcWaitStatus> {
         }
     };
 
+    // ProcWakeup may have cleared it before it was stored above.
+    proc.waitStart.write(0);
+
     // Preserve the LOCK_TIMEOUT indicator so a timeout-driven cancel is
     // reported as a lock timeout, not a user cancel.
     if !in_hot_standby {
@@ -641,6 +644,7 @@ pub fn RemoveFromWaitQueue(procno: ProcNumber, hashcode: u32) {
         proc.waitLock.set(std::ptr::null_mut());
         proc.waitProcLock.set(std::ptr::null_mut());
         proc.waitStatus.store(PROC_WAIT_STATUS_ERROR, Release);
+        proc.waitStart.write(0);
 
         CleanUpLock(wait_lock, proclock, lock_method, hashcode, true)
             .expect("CleanUpLock failed in RemoveFromWaitQueue");

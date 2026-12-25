@@ -1022,6 +1022,9 @@ pub fn LockErrorCleanup() -> PgResult<()> {
         lock_seams::grant_awaited_lock::call();
     }
 
+    // An error bypasses ProcSleep's reset.
+    proc.waitStart.write(0);
+
     lock_seams::reset_awaited_lock::call();
     lwlock::LWLockRelease(partition_lock)?;
 

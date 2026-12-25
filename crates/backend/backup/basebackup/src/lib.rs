@@ -922,15 +922,29 @@ fn perform_base_backup<'mcx>(
 
                 sendDir(sink, state, &PgPath::from("."), 1, false, sendtblspclinks, &mut manifest, incr)?;
 
-                // pg_control last (basebackup.c:333).
-                let control = PgPath::from(XLOG_CONTROL_FILE);
-                let statbuf = match lstat_raw(&control) {
-                    Ok(s) => s,
-                    Err(errnum) => {
-                        return stat_error(&control, "file", errnum, "perform_base_backup");
-                    }
-                };
-                sendFile(sink, state, &control, &control, &statbuf, false, INVALID_OID, INVALID_OID, None, &mut manifest, None, 0)?;
+                // pg_control last (basebackup.c:333), read under the lock so
+                // that a concurrent update cannot tear the copy.
+                lwlock::LWLockAcquire(
+                    transam_xlog::ctl::ControlFileLock(),
+                    lwlock::LW_SHARED,
+                    init_small::globals::MyProcNumber(),
+                )?;
+                let control = controldata_utils::get_controlfile(
+                    init_small::globals::DataDir().unwrap_or("."),
+                );
+                lwlock::LWLockRelease(transam_xlog::ctl::ControlFileLock())?;
+                let (control, crc_ok) = control?;
+                if !crc_ok {
+                    return ereport(ERROR)
+                        .errmsg("calculated CRC checksum does not match value stored in file")
+                        .finish(loc("perform_base_backup"));
+                }
+
+                // The full file, zero-padded as it is on disk.
+                let mut image = [0u8; controldata_utils::PG_CONTROL_FILE_SIZE];
+                image[..controldata_utils::SIZEOF_CONTROL_FILE_DATA]
+                    .copy_from_slice(&control.to_disk_bytes());
+                sendFileWithContent(sink, state, XLOG_CONTROL_FILE, &image, &mut manifest)?;
             } else {
                 let archive_name = format!("{oid}.tar");
                 bbsink_begin_archive(sink, state, &archive_name)?;

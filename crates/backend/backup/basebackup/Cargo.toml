@@ -32,6 +32,8 @@ resowner = { path = "../../utils/resowner/resowner" }
 init_small = { path = "../../utils/init/init_small" }
 transam_xlog = { path = "../../access/transam/transam_xlog" }
 xlogbackup = { path = "../../access/transam/xlogbackup" }
+controldata_utils = { path = "../../../common/controldata_utils" }
+lwlock = { path = "../../storage/lmgr/lwlock" }
 
 # Sibling inc-5 leaf crates (delivered in parallel; converge at reference's
 # interfaces). The root workspace wiring + these paths are reconciled at

@@ -233,7 +233,7 @@ pub fn FilePrefetch(file: File, offset: i64, amount: i64, wait_event_info: u32) 
         Ok((rc, if rc < 0 { -1 } else { vfd_raw(fd, file) }))
     })?;
     if rc < 0 {
-        return Ok(rc);
+        return Ok(get_errno());
     }
 
     // The posix_fadvise vs F_RDADVISE split lives inside PosixVfs; the

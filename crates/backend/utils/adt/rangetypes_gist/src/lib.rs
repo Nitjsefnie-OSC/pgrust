@@ -208,6 +208,29 @@ fn multirange_union_range_equal(
         && range_cmp_bounds(mcx, ri, &upper1, &upper2)? == 0)
 }
 
+/// Whether `mr` may contain a multirange whose union range is `r`: gaps of `mr` say nothing, since the indexed
+/// multirange may have the same ones, but its own union range has to contain `r`.
+fn multirange_contains_union_range(
+    mcx: Mcx<'_>,
+    ri: &mut RangeInfo,
+    mr: &[u8],
+    r: &[u8],
+) -> PgResult<bool> {
+    if range_is_empty(r) {
+        return Ok(true);
+    }
+    if multirange_is_empty(mr) {
+        return Ok(false);
+    }
+    let (mut lower2, mut upper2) = range_bound_slots();
+    let _empty = range_deserialize_into(&ri.elem, r, &mut lower2, &mut upper2);
+    let (lower1, _t1) = multirange_get_bounds(ri, mr, 0);
+    let (_t2, upper1) =
+        multirange_get_bounds(ri, mr, ::adt_multirangetypes::multirange_count(mr) as usize - 1);
+    Ok(range_cmp_bounds(mcx, ri, &lower1, &lower2)? <= 0
+        && range_cmp_bounds(mcx, ri, &upper1, &upper2)? >= 0)
+}
+
 #[track_caller]
 #[cold]
 fn unrecognized_range_strategy(strategy: u16) -> Box<PgError> {
@@ -487,9 +510,12 @@ fn fc_multirange_gist_consistent(f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) 
     let result = if entry.page_is_leaf {
         if subtype == InvalidOid || subtype == ANYMULTIRANGEOID {
             // SAFETY: multirange query arg per opclass amop signature.
-            consistent_leaf_multirange(mcx, ri, strategy, key, unsafe {
-                varlena_image(mcx, query)
-            }?)?
+            let query = unsafe { varlena_image(mcx, query) }?;
+            if strategy == RANGESTRAT_CONTAINED_BY {
+                multirange_contains_union_range(mcx, ri, query, key)?
+            } else {
+                consistent_leaf_multirange(mcx, ri, strategy, key, query)?
+            }
         } else if subtype == ANYRANGEOID {
             // SAFETY: range query arg per opclass amop signature.
             consistent_leaf_range(mcx, ri, strategy, key, unsafe { varlena_image(mcx, query) }?)?

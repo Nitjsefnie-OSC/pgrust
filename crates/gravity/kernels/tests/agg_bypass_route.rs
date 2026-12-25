@@ -205,8 +205,8 @@ fn a_table_that_folds_its_runs_is_kept_past_its_slots() {
                 assert_eq!(agg_open(ctx, st.as_mut_ptr() as *mut u8, layout, 0, groups), 0);
                 let t = partial(ctx) as *mut T1;
                 assert_eq!((*t).flags & T1_EST != 0, groups > 64, "the estimate asks");
-                // past the confirmation (half the slots and 64 evictions), or past the window (`adapt_win`)
-                let keys = if groups > 64 { (*t).cap as u64 * 5 / 4 } else { 6 * (*t).cap as u64 };
+                // past the confirmation (half the slots and 64 evictions), or past two windows (`adapt_win`: the first one fills the table)
+                let keys = if groups > 64 { (*t).cap as u64 * 5 / 4 } else { 9 * (*t).cap as u64 };
                 for x in 0..run * keys {
                     img.fill(0);
                     let src = Rec::at(img.as_mut_ptr(), layout);

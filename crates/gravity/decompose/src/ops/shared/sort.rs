@@ -41,6 +41,9 @@ pub struct SortKey {
     /// A text key of a window's PARTITION BY where no reader sees the order among partitions (`Builder::partition`): the
     /// run orders it by a fingerprint, then by its bytes (lowerv4 rep/keylane.rs `Key::hashed`).
     pub hashed: bool,
+    /// A leading key of a window's PARTITION BY where no reader sees the order among partitions, whatever its type: a run
+    /// that is put may leave the rows that are alone in their partition as they came (kernels ops/sort/raw/apart.rs).
+    pub apart: bool,
     /// D3374 (e) (record keys E2): an anonymous `record` key whose columns are known only per row (no producer ROW()
     /// every row agrees with, `facts::record::key_row`): `record_cmp` raises on two layouts that meet on an equal prefix,
     /// naming the pair, so the run orders it by PostgreSQL's qsort in arrival order and stops at the first raise (lowerv4
@@ -144,8 +147,8 @@ pub fn dump_keys(keys: &[SortKey], out: &mut dyn Write) -> fmt::Result {
         if key.is_name() {
             write!(out, "#19")?;
         }
-        if key.hashed {
-            write!(out, "#h")?;
+        if key.apart {
+            write!(out, "{}", if key.hashed { "#h" } else { "#p" })?;
         }
         if let Some((t, f)) = key.no_proc {
             write!(out, "!noproc({t},{f})")?;

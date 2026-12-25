@@ -528,7 +528,7 @@ mod tests {
     fn a_var_key_carries_its_tail_entry() {
         use gravity_decompose::ops::shared::sort::KeyImage;
         use gravity_abi::breaker::KeyKind;
-        let sk = |resno: i16, desc: bool| SortKey { resno, opno: 0, desc, nulls_first: false, kind: KeyKind::I64, image: KeyImage::Raw, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let sk = |resno: i16, desc: bool| SortKey { resno, opno: 0, desc, nulls_first: false, kind: KeyKind::I64, image: KeyImage::Raw, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         let tails = [None, Some((96, VAR_WIDTH))];
         let (ks, spec) = keys(9, &[sk(1, false), sk(2, true)], None, &tails, &|_, _| (0, false, false));
         let t = 12 | VAR_WIDTH << 8 | 1 << 15;
@@ -577,7 +577,7 @@ mod tests {
         let trims = |t: u32, bpchar: bool| key_tf(row_of(t).unwrap(), &key(bpchar)).image.is_bpchar();
         assert!(trims(25, true) && trims(1043, true) && trims(1042, true) && trims(1042, false), "bpchar's order trims");
         assert!(!trims(25, false) && !trims(1043, false) && !trims(19, true) && !trims(17, true), "any other key compares every byte");
-        let sk = |opno: u32| SortKey { resno: 1, opno, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let sk = |opno: u32| SortKey { resno: 1, opno, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         let (ks, _) = keys(9, &[sk(1058), sk(1060), sk(664)], None, &[Some((96, VAR_WIDTH))], &|_, _| (0, false, false));
         assert_eq!(ks.iter().map(|k| k.bpchar).collect::<Vec<_>>(), [true, true, false], "bpcharlt / bpchargt, not textlt");
     }
@@ -588,7 +588,7 @@ mod tests {
     fn only_a_builtin_total_comparator_key_is_total() {
         use gravity_abi::breaker::KeyKind;
         use gravity_decompose::ops::shared::sort::KeyImage;
-        let sk = SortKey { resno: 1, opno: 0, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let sk = SortKey { resno: 1, opno: 0, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         let total = |cmp: (u32, bool, bool)| keys(9, &[sk], None, &[Some((96, VAR_WIDTH))], &|_, _| cmp).0[0].total;
         assert!(total((7, false, true)), "a builtin total comparator");
         assert!(!total((7, true, true)) && !total((7, false, false)) && !total((0, false, true)), "a user's, one that may reach user code, none");

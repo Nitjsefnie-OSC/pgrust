@@ -9,7 +9,12 @@ fn a_build_lives_until_the_rows_that_point_into_it_are_read() {
     let p = common::manifest_dir().join("tests/hashjoin/update-held-text.plan");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let oid: u32 = text.lines().find_map(|l| l.strip_prefix("-- rel ")?.split_once(' ').filter(|(_, r)| r.starts_with("ht_f "))?.0.parse().ok()).expect("the small table's line");
-    let l = common::lower_fixture(&text).expect("the fixture decomposes").unwrap_or_else(|e| panic!("refused: {e:?}"));
+    fires::set(true);
+    let l = common::lower_fixture(&text).expect("the fixture decomposes");
+    let fired = fires::drain();
+    fires::set(false);
+    let l = l.unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert!(fired.split(',').any(|f| f == "lower.sort.held_text"), "the text is copied: {fired}");
     let ps = &l.descs.pipelines;
     let of = |rel: u32| ps.iter().position(|p| p.breaker().is_some_and(|b| b.kind == BreakerKind::HashBuild) && usize::try_from(p.driving_site).is_ok_and(|s| l.descs.sites[s].relation == rel));
     let build = of(oid).expect("the small table's build");

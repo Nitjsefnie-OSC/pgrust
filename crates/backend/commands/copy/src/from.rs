@@ -91,9 +91,6 @@ pub struct CopyFromState<'mcx, 's> {
     pub cur_lineno: u64,
     pub(crate) cur_attidx: Option<usize>,
     pub(crate) cur_attval_off: Option<i32>,
-    // C's cur_attval keeps pointing into attribute_buf after a soft error;
-    // the bytes it addressed before the next line overwrote the buffer.
-    pub(crate) cur_attval_stale: PgVec<'mcx, u8>,
     pub(crate) file_encoding: i32,
     pub(crate) need_transcoding: bool,
     pub(crate) conversion_proc: Oid,
@@ -129,31 +126,11 @@ impl CopyFromState<'_, '_> {
         self.num_errors
     }
 
-    // What C's cur_attval addresses: attribute_buf at `off` up to its NUL, or,
-    // once a shorter line has been parsed over it, the bytes it held before.
+    // What C's cur_attval addresses: attribute_buf at `off` up to its NUL.
     pub(crate) fn cur_attval_bytes(&self, off: i32) -> &[u8] {
-        let off = off as usize;
-        if off >= self.attribute_buf.len() {
-            return &self.cur_attval_stale;
-        }
-        let bytes = &self.attribute_buf[off..];
+        let bytes = &self.attribute_buf[off as usize..];
         let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         &bytes[..nul]
-    }
-
-    // resetStringInfo(&attribute_buf) leaves a dangling cur_attval in C;
-    // remember what it pointed at so the error context can still show it.
-    pub(crate) fn stash_cur_attval(&mut self) -> PgResult<()> {
-        if let Some(off) = self.cur_attval_off {
-            let off = off as usize;
-            if off < self.attribute_buf.len() {
-                let bytes = &self.attribute_buf[off..];
-                let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                self.cur_attval_stale.clear();
-                mcx::vec_append_bytes(&mut self.cur_attval_stale, &bytes[..nul])?;
-            }
-        }
-        Ok(())
     }
 
     /// `cstate->escontext->error_occurred` (file_fdw's soft-error probe).
@@ -514,7 +491,6 @@ fn begin_copy_from_guts<'mcx: 's, 's>(
         cur_lineno: 0,
         cur_attidx: None,
         cur_attval_off: None,
-        cur_attval_stale: PgVec::new_in(mcx),
         file_encoding,
         need_transcoding,
         conversion_proc,

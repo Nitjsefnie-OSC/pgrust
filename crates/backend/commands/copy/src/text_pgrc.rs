@@ -214,7 +214,6 @@ impl<'a, 'mcx> ParseCx<'a, 'mcx> {
             raw_buf_len: 0,
             raw_reached_eof: false,
             input_reached_eof: false,
-            cur_attval_stale: PgVec::new_in(mcx),
             relname_only: false,
             input_reached_error: false,
             input_buf: None,

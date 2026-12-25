@@ -678,7 +678,6 @@ impl<'mcx, 's> CopyFromState<'mcx, 's> {
             return Ok(0);
         }
 
-        self.stash_cur_attval()?;
         let line: &[u8] = &self.line_buf;
         let null_print = self.opts.null_print.as_bytes();
         let default_print = self.opts.default_print.map(str::as_bytes);
@@ -823,7 +822,6 @@ impl<'mcx, 's> CopyFromState<'mcx, 's> {
             return Ok(0);
         }
 
-        self.stash_cur_attval()?;
         let line: &[u8] = &self.line_buf;
         let null_print = self.opts.null_print.as_bytes();
         let default_print = self.opts.default_print.map(str::as_bytes);
@@ -1084,8 +1082,7 @@ impl<'mcx, 's> CopyFromState<'mcx, 's> {
                     &mut values[m],
                 )?;
                 if !ok {
-                    // Soft error: abandon the row, cur_att* kept for the
-                    // reject-limit error context (C parity).
+                    // Soft error: abandon the row.
                     self.num_errors += 1;
                     if self.opts.log_verbosity == crate::CopyLogVerbosityChoice::Verbose {
                         let msg = match self.cur_attval_off {
@@ -1114,6 +1111,9 @@ impl<'mcx, 's> CopyFromState<'mcx, 's> {
                         self.relname_only = false;
                         reported?;
                     }
+                    // the next line's errors must not name this one's column (CVE-2026-116310)
+                    self.cur_attidx = None;
+                    self.cur_attval_off = None;
                     break;
                 }
             }
@@ -1501,7 +1501,6 @@ pub mod bench_internals {
             cur_lineno: 0,
             cur_attidx: None,
             cur_attval_off: None,
-            cur_attval_stale: PgVec::new_in(mcx),
             file_encoding: 0,
             need_transcoding: false,
             conversion_proc: 0,

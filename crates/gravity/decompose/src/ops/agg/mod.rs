@@ -405,7 +405,8 @@ fn map_agg<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, user_eq: bool) -> Result
         sh.int_text = false;
         sh.eq_op(b, a.grpOperators.get(i).copied().unwrap_or(0));
     }
-    (sh.num_side, sh.hashed) = (sh.hashed && b.facts.default_on_road_on(NUM_SIDE_ROAD), false);
+    // a sorted group that absorbed its key Sort hashes its rows as a hashed one does
+    (sh.num_side, sh.hashed) = ((sh.hashed || absorbed.is_some()) && b.facts.default_on_road_on(NUM_SIDE_ROAD), false);
     // D461: GROUPING() over a node without grouping sets is 0 (every argument is grouped): the one-set fold of `arm_lists`
     let (tlist, qual) = match [&a.plan.targetlist, &a.plan.qual].iter().any(|l| l.iter().any(has_grouping_func)) {
         true => {

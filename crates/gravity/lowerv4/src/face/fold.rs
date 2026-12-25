@@ -230,6 +230,8 @@ crate::hook_variants! {
         Div = Strategy(NUM_DIV),
         /// A min / max of a CTE's one-scale numeric column over its order keys (D4723).
         Cte = Strategy(NUM_CTE),
+        /// A sum / avg with no declared scale in the group's record, what does not fit beside it as a numeric (num_dyn.rs).
+        Side = Strategy(NUM_SIDE),
     }
 }
 

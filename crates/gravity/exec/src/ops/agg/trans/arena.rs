@@ -5,7 +5,7 @@
 //! combinefn and are `PARALLEL SAFE` keeps the program's widths (a slot per worker ordinal) and merges the plain
 //! aggregate's partials here, combining two held states on the leader before the runner's own fold (`Rec::fold` moves
 //! one state and raises on two); any other runs the program width 1. Created by M6-HOSTS.
-use gravity_abi::breaker::{Breaker, BreakerKind, SlotKind};
+use gravity_abi::breaker::{Breaker, BreakerKind};
 use gravity_driver::{Merge, Partial, Result, State};
 use gravity_hosts::v4::m6::AggArena;
 use gravity_kernels::ops::agg::trans::hosted::{AGG_ORDERED_FED, AGG_PRESORTED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};

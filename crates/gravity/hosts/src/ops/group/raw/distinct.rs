@@ -192,7 +192,7 @@ impl AggArena {
         }
         let (budget, slot) = (self.budget, &mut self.slots[k]);
         let mut step = cancelpoll::step("combine_sorted: a DISTINCT aggregate's partial run appended");
-        // D3267: `from` is only read (a keyed owner fold's source stays as it was: `combine_keep`), whatever road its chunks took
+        // D3267: `from` is only read (a home's worker state stays as it was: `gather_of`), whatever road its chunks took
         for mut words in chunks(from) {
             while !words.is_empty() {
                 step.tick().map_err(|_| stopped())?;

@@ -333,7 +333,8 @@ pub fn blocking_pids(blocked_pid: i32) -> PgResult<Vec<i32>> {
             if std::ptr::eq(instance, blocked_instance) {
                 continue;
             }
-            if instance.leaderPid == blocked_instance.leaderPid {
+            // Group members block each other on relation extension locks only.
+            if instance.leaderPid == blocked_instance.leaderPid && blocked_instance.locktag.locktag_type != types_storage::lock::LOCKTAG_RELATION_EXTEND {
                 continue;
             }
             if conflict_mask & instance.holdMask != 0 {

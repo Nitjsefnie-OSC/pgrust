@@ -16,7 +16,7 @@ use types_core::{BlockNumber, Buffer, ForkNumber, XLogRecPtr};
 use types_error::{ErrorLocation, PgError, PgResult, ERROR, PANIC};
 use types_storage::RelFileLocator;
 use xloginsert_seams::{
-    XLogRegBuf, REGBUF_FORCE_IMAGE, REGBUF_KEEP_DATA, REGBUF_NO_IMAGE, REGBUF_STANDARD,
+    XLogRegBuf, REGBUF_FORCE_IMAGE, REGBUF_KEEP_DATA, REGBUF_NO_CHANGE, REGBUF_NO_IMAGE, REGBUF_STANDARD,
     REGBUF_WILL_INIT,
 };
 
@@ -281,7 +281,9 @@ fn assemble(
         if blk.flags & REGBUF_WILL_INIT == REGBUF_WILL_INIT {
             fork_flags |= BKPBLOCK_WILL_INIT;
         }
-        let include_image = needs_backup || info & XLR_CHECK_CONSISTENCY != 0;
+        // A NO_CHANGE buffer may be held by its pin only: its page can change under the record's CRC.
+        let include_image =
+            needs_backup || info & XLR_CHECK_CONSISTENCY != 0 && blk.flags & REGBUF_NO_CHANGE == 0;
 
         let mut bimg_length: u16 = 0;
         let mut bimg_hole_offset: u16 = 0;

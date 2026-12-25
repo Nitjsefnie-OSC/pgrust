@@ -2066,7 +2066,10 @@ fn verify_backup_page_consistency(rec: &mut Recovery, rmid: u8) -> PgResult<()> 
             continue;
         };
 
-        debug_assert!(rec.reader.XLogRecHasBlockImage(block_id));
+        // A REGBUF_NO_CHANGE block carries no image: nothing to compare.
+        if !rec.reader.XLogRecHasBlockImage(block_id) {
+            continue;
+        }
 
         if rec.reader.XLogRecBlockImageApply(block_id) {
             // The image was replayed into the page, so comparing it against

@@ -334,7 +334,17 @@ fn record_transaction_abort_prepared(
         panic!("cannot abort transaction {xid}, it was already committed");
     }
 
+    let my_proc = lmgr_proc::GetPGProcByNumber(init_small::globals::MyProcNumber());
     init_small::globals::StartCriticalSection();
+    // A checkpoint between the abort record and the pg_xact update would leave the state file on
+    // disk with nothing to replay: a crash would recover the transaction as prepared.
+    debug_assert_eq!(
+        my_proc.delayChkptFlags.load(Relaxed) & types_storage::storage::DELAY_CHKPT_START,
+        0
+    );
+    my_proc
+        .delayChkptFlags
+        .fetch_or(types_storage::storage::DELAY_CHKPT_START, Relaxed);
 
     let recptr = xact::XactLogAbortRecord(
         timestamp_seams::get_current_timestamp::call(),
@@ -358,6 +368,9 @@ fn record_transaction_abort_prepared(
 
     transam::TransactionIdAbortTree(xid, children)?;
 
+    my_proc
+        .delayChkptFlags
+        .fetch_and(!types_storage::storage::DELAY_CHKPT_START, Relaxed);
     init_small::globals::EndCriticalSection();
 
     if syncrep_seams::sync_rep_wait_for_lsn::is_installed() {

@@ -610,6 +610,13 @@ fn fire_small_open(partials: &[Partial<'_>]) {
 /// 32 KiB block, which a small fold's memory is not worth.
 pub(crate) const FOLD_GIVES_MIN: usize = 32 << 20;
 
+/// Whether an opened owner's runs take `held` bytes of records whatever their groups are: the runs form alone, its records
+/// before its table. A grouped DISTINCT's fold (`resume` set at its open) keeps accumulators wider than its pairs in a quarter
+/// of its region, and folds again in a grown one past it (D3878).
+fn runs_hold(t: &gravity_abi::breaker::OwnerTop, held: usize) -> bool {
+    t.n == 0 && t.round2_off == 0 && t.resume == 0 && t.table_off as usize >= gravity_abi::breaker::OWNER_RUN_OFF + held
+}
+
 fn cut_zeroed(len: usize, two_round: bool) -> usize {
     if two_round { len } else { crate::node::ZERO_PREFIX.min(len) }
 }
@@ -825,10 +832,8 @@ fn own_all_lent(step: &mut cancelpoll::Step, merge: &dyn Merge, ctx: *mut gravit
     // a large one-round fold gives each partition's phase-1 records back as it is folded, so the owner's runs grow into the
     // room they leave: only where no partition is folded twice. None can overflow its table (a table space of four times the
     // largest partition's records, half of it slots at most half full, and no spare cut from a partial's region) nor the
-    // runs: `ask` holds every record in the runs form alone, while a grouped DISTINCT's fold (`resume` set at its open) has
-    // a quarter of the region for accumulators wider than its pairs and starts over in a grown one (D3878, below)
-    let runs_form = |t: &gravity_abi::breaker::OwnerTop| t.n == 0 && t.round2_off == 0 && t.resume == 0;
-    let gives = held >= FOLD_GIVES_MIN && !two_round && !bounded && kept.is_none() && spare_len == 0 && region.len >= ask && runs_form(raw::owner_top(region)) && {
+    // runs (`runs_hold`), whatever room the region was given
+    let gives = held >= FOLD_GIVES_MIN && !two_round && kept.is_none() && spare_len == 0 && runs_hold(raw::owner_top(region), held) && {
         bufs.parts.resize(1 << pbits, 0); // alloc: Cold
         let most = |b: &OwnBufs| b.parts.iter().copied().max().unwrap_or(0) as usize;
         let space = region.len.saturating_sub(raw::owner_top(region).table_off as usize);
@@ -2071,6 +2076,20 @@ mod owner_region_tests {
         assert_eq!(owner_region_bytes(mib, 1 << 20, |_| true).unwrap(), mib);
         assert_eq!(owner_region_bytes(mib, 1 << 20, |b| b as usize >= 4 * mib).unwrap(), 4 * mib);
         assert!(matches!(owner_region_bytes(one_owner_bytes(held, 32), held, |b| b as usize > OWNER_WALL), Err(Error::Refused(_))), "a floor past the wall refuses by name");
+    }
+
+    /// A fold gives its sources back only where its runs take every record: by their room, whatever the region was asked at,
+    /// and in the runs form alone (a kept run, a second round and a grouped DISTINCT's quarter of runs may fold again).
+    #[test]
+    fn only_runs_with_room_for_every_record_let_the_sources_go() {
+        use gravity_abi::breaker::{OwnerTop, OWNER_RUN_OFF};
+        let top = |table_off: usize, n: u32, round2_off: u32, resume: u32| OwnerTop { len: 0, n, table_off: table_off as u32, worst: 0, round2_off, resume, total: 0, groups: 0, records: 0, thr: 0, key_lo: 0, key_hi: 0, cell: core::cell::UnsafeCell::new([]) };
+        let held = 240 << 20;
+        assert!(runs_hold(&top(OWNER_RUN_OFF + held, 0, 0, 0), held));
+        assert!(!runs_hold(&top(OWNER_RUN_OFF + held - 8, 0, 0, 0), held));
+        assert!(!runs_hold(&top(OWNER_RUN_OFF + held, 10, 0, 0), held));
+        assert!(!runs_hold(&top(OWNER_RUN_OFF + held, 0, 4096, 0), held));
+        assert!(!runs_hold(&top(OWNER_RUN_OFF + held, 0, 0, 4096), held));
     }
 
     /// D3322: the owners' cuts lie inside the leader region the slot holds. The crash's numbers: a 15780 MiB grant at W8 puts

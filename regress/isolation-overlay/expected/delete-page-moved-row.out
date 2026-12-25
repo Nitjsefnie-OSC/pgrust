@@ -1,0 +1,129 @@
+Parsed test spec with 2 sessions
+
+starting permutation: upd all c1 left
+step upd: UPDATE dp SET v = v + 1 WHERE k IN (5, 400, 900, 1500);
+step all: 
+ DO $$
+ DECLARE n int;
+ BEGIN
+  DELETE FROM dp;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'deleted %', n;
+ END $$;
+ <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  deleted 2000
+step all: <... completed>
+step left: SELECT count(*), min(k), max(k) FROM dp;
+count|min|max
+-----+---+---
+    0|   |   
+(1 row)
+
+
+starting permutation: upd all r1 left
+step upd: UPDATE dp SET v = v + 1 WHERE k IN (5, 400, 900, 1500);
+step all: 
+ DO $$
+ DECLARE n int;
+ BEGIN
+  DELETE FROM dp;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'deleted %', n;
+ END $$;
+ <waiting ...>
+step r1: ROLLBACK;
+s2: NOTICE:  deleted 2000
+step all: <... completed>
+step left: SELECT count(*), min(k), max(k) FROM dp;
+count|min|max
+-----+---+---
+    0|   |   
+(1 row)
+
+
+starting permutation: last all c1 left
+step last: UPDATE dp SET v = v + 1 WHERE k = 2000;
+step all: 
+ DO $$
+ DECLARE n int;
+ BEGIN
+  DELETE FROM dp;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'deleted %', n;
+ END $$;
+ <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  deleted 2000
+step all: <... completed>
+step left: SELECT count(*), min(k), max(k) FROM dp;
+count|min|max
+-----+---+---
+    0|   |   
+(1 row)
+
+
+starting permutation: del all c1 left
+step del: DELETE FROM dp WHERE k IN (5, 900);
+step all: 
+ DO $$
+ DECLARE n int;
+ BEGIN
+  DELETE FROM dp;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'deleted %', n;
+ END $$;
+ <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  deleted 1998
+step all: <... completed>
+step left: SELECT count(*), min(k), max(k) FROM dp;
+count|min|max
+-----+---+---
+    0|   |   
+(1 row)
+
+
+starting permutation: del upd all c1 left
+step del: DELETE FROM dp WHERE k IN (5, 900);
+step upd: UPDATE dp SET v = v + 1 WHERE k IN (5, 400, 900, 1500);
+step all: 
+ DO $$
+ DECLARE n int;
+ BEGIN
+  DELETE FROM dp;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'deleted %', n;
+ END $$;
+ <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  deleted 1998
+step all: <... completed>
+step left: SELECT count(*), min(k), max(k) FROM dp;
+count|min|max
+-----+---+---
+    0|   |   
+(1 row)
+
+
+starting permutation: ins upd all c1 left
+step ins: INSERT INTO dp SELECT g, g FROM generate_series(2001, 2010) g;
+step upd: UPDATE dp SET v = v + 1 WHERE k IN (5, 400, 900, 1500);
+step all: 
+ DO $$
+ DECLARE n int;
+ BEGIN
+  DELETE FROM dp;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'deleted %', n;
+ END $$;
+ <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  deleted 2000
+step all: <... completed>
+step left: SELECT count(*), min(k), max(k) FROM dp;
+count| min| max
+-----+----+----
+   10|2001|2010
+(1 row)
+

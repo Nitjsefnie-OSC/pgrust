@@ -477,3 +477,4 @@ test: memoize-unique-key
 test: hashjoin-insert-spill
 test: window-byte-partition
 test: epq-late-row
+test: delete-page-moved-row

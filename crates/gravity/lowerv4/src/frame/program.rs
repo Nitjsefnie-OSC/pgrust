@@ -640,7 +640,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
         }
     }
     // a pull-form merge's Sort arm hands its run's slot to the merge reader, which reads the run (ops/append/merge_pull_runs.rs)
-    crate::ops::append::merge_pull_runs::rehome(gx, arena, &|k| mechs.iter().position(|m| m.k == k), &mut pipelines, node);
+    crate::ops::append::merge_pull_runs::rehome(gx, arena, &|k| mechs.iter().position(|m| m.k == k), &mut pipelines, &mut px.protos, node);
     frame::renumber_deferred(arena, &deferred, &mut pipelines, &mut px.protos, node, plan_mcx);
     crate::frame::tail::renumber_seeded(arena, &mut pipelines, &mut px.protos, node); // D1188: a seeded drain's arms slot its probe reads
     // D1036: a run nested inside an outer row (an Init's members, a lazy build, a pulled set) takes a hosted lane of its own; the program's

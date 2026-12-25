@@ -74,7 +74,10 @@ pub(crate) fn empty<'g>(px: &Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech +
     // a Sort arm's row is its full sort's target list
     if let gravity_decompose::Source::Breaker { slot } = p.source {
         let Some(l) = gx.life_of(k, slot) else { bug(p.node_id, "a pull-form run arm with no producer") };
-        let cols = crate::frame::iface::sort_cols(px, l.0 as usize).iter().map(|n| {
+        // ... a CteScan arm's the CTE's row
+        let q = l.0 as usize;
+        let row = if crate::ops::ctescan::lower::is_cte(gx, q) { crate::ops::ctescan::lower::cols(px, q, p.node_id) } else { crate::frame::iface::sort_cols(px, q) };
+        let cols = row.iter().map(|n| {
             let typ = n.as_target_entry().map_or(types_core::INT8OID, |te| gravity_decompose::catalog::expr_type::type_of(te.expr).unwrap_or_else(|| gravity_decompose::catalog::expr_type::result_type(te.expr)));
             match gravity_decompose::catalog::typefacts::facts_of(gx.facts, typ) {
                 Some(f) if f.byval => (typ, Rep::Word { bytes: f.typlen.clamp(1, 8) as u8 }),
@@ -198,14 +201,16 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, m: &Merge<'_>, cols: &type
             gravity_decompose::Source::Breaker { slot } => {
                 let Some(l) = gx.life_of(q, slot) else { bug(p.node_id, "a pull-form run arm with no producer") };
                 runs += 1;
-                Some((l.0 as usize, slot, runs - 1))
+                Some((l.0 as usize, slot, runs - 1, crate::ops::ctescan::lower::is_cte(gx, l.0 as usize)))
             }
             _ => None,
         };
         // the arm's source made again over the same relation and index: its draft is the arm's own, already numbered
         let (src, steps) = px.making(q, q, |px| {
             let src = match run {
-                Some((producer, slot, i)) => crate::frame::iface::sort_cursor(px, q, producer, slot, i),
+                Some((producer, slot, i, false)) => crate::frame::iface::sort_cursor(px, q, producer, slot, i),
+                // a CTE's store is read through the statement's words, its cursor this reader's
+                Some((.., true)) => (kind_impl::<SourceMaker>(&p.node_id, crate::face::kinds::KindId::NestCte).0)(px, q),
                 None => (kind_impl::<SourceMaker>(&p.node_id, crate::graph::source_kind_of(&p.source, p.node_id)).0)(px, q),
             };
             let steps: PgVec<'g, PgBox<'g, dyn StepMech + 'g>> = (0..feed).map(|j| (kind_impl::<StepMaker>(&p.node_id, gx.step_need(q, j)).0)(px, q, j)).collect_in(mcx);
@@ -213,7 +218,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, m: &Merge<'_>, cols: &type
         });
         // D449: a Sort input that may raise holds its error until this reader first reads the run's end, PostgreSQL's
         // first pull of the arm (merge_admit.rs `merge_pull`: `held_fill`)
-        let held = run.filter(|&(producer, ..)| crate::effects::visible::merge::ops_can_raise(gx, &gx.pipelines()[producer].ops)).map(|(producer, _, i)| {
+        let held = run.filter(|&(producer, _, _, cte)| !cte && crate::effects::visible::merge::ops_can_raise(gx, &gx.pipelines()[producer].ops)).map(|(producer, _, i, _)| {
             if !px.held_sort.contains(&producer) {
                 px.held_sort.push(producer); // alloc: Program
             }

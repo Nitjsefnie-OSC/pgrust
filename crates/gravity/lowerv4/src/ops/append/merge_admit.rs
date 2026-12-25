@@ -165,6 +165,19 @@ pub(crate) fn builtin_keys(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
     m.arms.last().and_then(|&a| arm_cols(&ps[a])).is_some_and(|cols| m.keys.iter().all(|k| builtin_key(gx, k, cols)))
 }
 
+/// Arm `a` of `m` reads a CTE's store, which its reader can read in its place: no pruning, a reader no rerun set re-opens,
+/// and no other arm's or the reader's own slot. The store is the statement's (ops/ctescan/lower.rs), pulled by whoever
+/// reads past its rows.
+pub(crate) fn cte_arm(gx: &Gx<'_, '_>, m: &Merge<'_>, a: usize) -> bool {
+    let ps = gx.pipelines();
+    let Source::Breaker { slot } = ps[a].source else { return false };
+    gx.life_of(a, slot).is_some_and(|l| crate::ops::ctescan::lower::is_cte(gx, l.0 as usize))
+        && crate::ops::append::merge::prune_of(gx, m.reader).is_none()
+        && !crate::rerun::sets::in_owner_set(gx, m.reader)
+        && (a + 1..=m.reader).all(|q| ps[q].desc.produces() != Some(slot) && !ps[q].desc.consumes.contains(&slot))
+        && m.arms.iter().all(|&o| o == a || !ps[o].desc.consumes.contains(&slot))
+}
+
 /// An arm's Feed op's position (the ops before it are the arm's own).
 pub(crate) fn feed_at(p: &PipelineNode<'_>) -> usize {
     p.ops.iter().position(|op| matches!(op, Op::Append(AppendDesc::Feed { .. }))).unwrap_or(p.ops.len())
@@ -320,6 +333,9 @@ fn reserved_nodes(arms: usize) -> usize {
 /// (`tie_shown`) over index arms where the pull form reads PostgreSQL's rows (`tie_reads_pg`): its heap emits PostgreSQL's order on ties.
 pub(crate) fn merge_pull(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
     let ps = gx.pipelines();
+    // a CTE's store an arm reads is in order as it lies: the breaker form copies its every row into the merge's runs, past
+    // work_mem into files, where the pull form reads it in place, whoever stops
+    let stored = m.arms.len() <= gravity_decompose::ops::shared::append::PULL_WHOLE_ARMS && m.arms.iter().any(|&a| cte_arm(gx, m, a));
     let arm = |a: usize| {
         let p = &ps[a];
         let f = p.ops.iter().position(|op| matches!(op, Op::Append(AppendDesc::Feed { .. }))).unwrap_or(0);
@@ -329,13 +345,15 @@ pub(crate) fn merge_pull(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
             gravity_decompose::Source::Index { am: gravity_decompose::Am::Heap, .. } => true,
             // fail-closed until its corners are witnessed: no pruning (a pruned arm's sort would still run) and a reader no
             // rerun set re-opens (its producer would not re-run under it)
+            gravity_decompose::Source::Breaker { .. } if cte_arm(gx, m, a) => true,
             gravity_decompose::Source::Breaker { slot } => {
                 crate::ops::append::merge::prune_of(gx, m.reader).is_none()
                     && !crate::rerun::sets::in_owner_set(gx, m.reader)
                     && gx.life_of(a, slot).is_some_and(|l| full_sort(gx, l.0 as usize, slot, a))
                     // the run's slot is held through the reader (merge_pull_runs.rs): no pipeline from the arm to the
-                    // reader names its number (decompose frees a slot at its life's end, the arm, and may reuse it)
-                    && (a + 1..=m.reader).all(|q| ps[q].desc.produces() != Some(slot) && !ps[q].desc.consumes.contains(&slot))
+                    // reader names its number (decompose frees a slot at its life's end, the arm, and may reuse it), or the
+                    // run takes a number of its own (`rehome`)
+                    && (stored || (a + 1..=m.reader).all(|q| ps[q].desc.produces() != Some(slot) && !ps[q].desc.consumes.contains(&slot)))
             }
             _ => false,
         };
@@ -398,7 +416,7 @@ pub(crate) fn merge_pull(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
     // fetching once its inner ends (`merge_outer_stops`), merge.join's DONE ending this walk there (`Env::full`), while an
     // arm row may raise past that stop: the pull form reads PostgreSQL's rows where the breaker form reads every arm whole
     let joined = merge_outer_stops(r, true) && m.arms.iter().any(|&a| ops_can_raise(gx, &ps[a].ops[..feed_at(&ps[a])]));
-    let stops = merge_cap(gx, m).is_some() || exact_reader_stop(gx, m.reader, after) || early || (!arms_admit(gx, m) && m.arms.iter().any(|&a| user(a))) || ties || ordered || joined;
+    let stops = stored || merge_cap(gx, m).is_some() || exact_reader_stop(gx, m.reader, after) || early || (!arms_admit(gx, m) && m.arms.iter().any(|&a| user(a))) || ties || ordered || joined;
     // USEROP: a key of another family's order (decompose append.rs `merge_keys`: the CompareFn key kind) has no word or
     // prefix order the pull form compares; the breaker form's runs order it by its comparator (ops/sort runs.sort)
     let words_order = m.keys.iter().all(|k| !k.own_family);
@@ -415,7 +433,7 @@ pub(crate) fn merge_pull(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
     let plain = m.arms.iter().all(|&a| !user(a));
     let unseen = |a: usize, q: usize| quiet(q) || plain && !user(q) && crate::frame::iface::held_fill(gx, a, q);
     let runs_unseen = m.arms.iter().filter_map(|&a| match ps[a].source {
-        gravity_decompose::Source::Breaker { slot } => Some((a, gx.life_of(a, slot).map(|l| l.0 as usize))),
+        gravity_decompose::Source::Breaker { slot } if !cte_arm(gx, m, a) => Some((a, gx.life_of(a, slot).map(|l| l.0 as usize))),
         _ => None,
     }).all(|(a, q)| q.is_some_and(|q| unseen(a, q)));
     stops && words_order && runs_unseen && m.arms.iter().all(|&a| arm(a)) && words.is_some_and(|v| fits(v) && words_fit(v))

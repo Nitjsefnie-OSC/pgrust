@@ -1704,7 +1704,7 @@ fn make_outerjoininfo<'mcx>(
 }
 
 // compute_semijoin_info (initsplan.c).
-fn compute_semijoin_info<'mcx>(
+pub(crate) fn compute_semijoin_info<'mcx>(
     run: &mut PlannerRun<'mcx>,
     sjinfo: &mut SpecialJoinInfo<'mcx>,
     clause: Option<Node<'mcx>>,
@@ -1787,6 +1787,11 @@ fn compute_semijoin_info<'mcx>(
             all_hash = false;
         }
         if !(all_btree || all_hash) {
+        // The unique step groups by the collation the RHS expression shows: it must be the join's.
+        let right_type = crate::costsize::expr_type_typmod(right_expr).0;
+        right_expr =
+            crate::equivclass::canonicalize_ec_expression(mcx, right_expr, right_type, o.inputcollid)?;
+
             return Ok(());
         }
 

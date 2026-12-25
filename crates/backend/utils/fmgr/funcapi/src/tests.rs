@@ -892,3 +892,10 @@ fn arg_stable_covers_every_call_family() {
     assert!(get_fn_expr_arg_stable(Some(&flinfo), 1));
     assert!(!get_fn_expr_arg_stable(Some(&flinfo), 2));
 }
+
+#[test]
+fn validator_maps_multirange_polymorphics_to_int4multirange() {
+    let mut types = [4537, 4538];
+    super::cfunc_resolve_polymorphic_argtypes(&mut types, &[], None, true, "f").unwrap();
+    assert_eq!(types, [4451, 4451]);
+}

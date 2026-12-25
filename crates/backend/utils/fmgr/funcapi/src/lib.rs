@@ -1092,7 +1092,7 @@ pub fn cfunc_resolve_polymorphic_argtypes(
                 | ANYCOMPATIBLENONARRAYOID => types_core::INT4OID,
                 ANYARRAYOID | ANYCOMPATIBLEARRAYOID => INT4ARRAYOID,
                 ANYRANGEOID | ANYCOMPATIBLERANGEOID => INT4RANGEOID,
-                ANYMULTIRANGEOID => INT4MULTIRANGEOID,
+                ANYMULTIRANGEOID | ANYCOMPATIBLEMULTIRANGEOID => INT4MULTIRANGEOID,
                 other => other,
             };
         }

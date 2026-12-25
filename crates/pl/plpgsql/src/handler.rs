@@ -768,6 +768,7 @@ fn do_compile(
             const ANYMULTIRANGEOID: Oid = 4537;
             const ANYCOMPATIBLEARRAYOID: Oid = 5078;
             const ANYCOMPATIBLERANGEOID: Oid = 5080;
+            const ANYCOMPATIBLEMULTIRANGEOID: Oid = 4538;
             const INT4ARRAYOID: Oid = 1007;
             const INT4RANGEOID: Oid = 3904;
             const INT4MULTIRANGEOID: Oid = 4451;
@@ -775,7 +776,7 @@ fn do_compile(
                 rettypeid = match rettypeid {
                     ANYARRAYOID | ANYCOMPATIBLEARRAYOID => INT4ARRAYOID,
                     ANYRANGEOID | ANYCOMPATIBLERANGEOID => INT4RANGEOID,
-                    ANYMULTIRANGEOID => INT4MULTIRANGEOID,
+                    ANYMULTIRANGEOID | ANYCOMPATIBLEMULTIRANGEOID => INT4MULTIRANGEOID,
                     _ => types_core::INT4OID,
                 };
             } else {

@@ -93,9 +93,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
                 arg: f.func.args.iter().next().map(|e| ev(px, ex, Some((k, j)), e, node)),
             },
             WinFnKind::Lag => {
-                let (Some(cols), Some(e)) = (lag_columns(f, px.mcx()), f.func.args.iter().next()) else { crate::refuse!(node, Reason::Bug { payload: "a running lag of more than columns" }) };
-                let mut kept = mcx::reserved_in(cols.len(), px.mcx());
-                for (c, &(col, typid)) in cols.iter().enumerate() {
+                let (Some((cols, n)), Some(e)) = (lag_columns(f), f.func.args.iter().next()) else { crate::refuse!(node, Reason::Bug { payload: "a running lag of more than columns" }) };
+                let mut kept = mcx::reserved_in(n, px.mcx());
+                for (c, &(col, typid)) in cols[..n].iter().enumerate() {
                     kept.push_in(Kept { col, typid, tf: ex.tf_of(px.gx, typid), words: [word(px, 2 * c as u8), word(px, 2 * c as u8 + 1)] });
                 }
                 Kind::Lag { cols: kept, arg: e.as_var().is_none().then(|| ev(px, ex, None, e, node)) }

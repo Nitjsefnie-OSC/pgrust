@@ -36,20 +36,24 @@ pub struct RunningDesc<'p> {
 /// The most columns a lag's argument is kept as.
 const LAG_COLUMNS: usize = 8;
 
-/// The input's columns `lag`'s argument reads, each once with its type; `None` where it reads anything else.
-pub fn lag_columns<'g>(f: &WinFn<'_>, m: mcx::Mcx<'g>) -> Option<mcx::PgVec<'g, (i16, u32)>> {
-    let mut cols = mcx::PgVec::new_in(m);
+/// The input's columns `lag`'s argument reads, each once with its type, and how many; `None` where it reads anything else.
+pub fn lag_columns(f: &WinFn<'_>) -> Option<([(i16, u32); LAG_COLUMNS], usize)> {
+    let (mut cols, mut n) = ([(0, 0); LAG_COLUMNS], 0);
     let mut plain = true;
     let known = crate::expr::walk(f.func.args.iter().next()?, &mut |x| {
         if let Some(v) = x.as_var() {
             plain &= v.varno == OUTER_VAR && v.varlevelsup == 0 && v.varattno > 0;
-            if !cols.iter().any(|&(c, _)| c == v.varattno) {
-                cols.push_in((v.varattno, v.vartype));
+            if plain && !cols[..n].iter().any(|&(c, _)| c == v.varattno) {
+                plain = n < LAG_COLUMNS;
+                if plain {
+                    cols[n] = (v.varattno, v.vartype);
+                    n += 1;
+                }
             }
         }
         plain
     });
-    (known && plain && cols.len() <= LAG_COLUMNS).then_some(cols)
+    (known && plain).then_some((cols, n))
 }
 
 /// WindowAgg `w` over `open` as a step without a buffer: its partition keys and `RunningDesc::whole`, `None` for the
@@ -72,7 +76,7 @@ pub(super) fn part<'p>(b: &Builder<'p, '_>, w: &'p WindowAgg<'p>, open: &Open<'p
         WinFnKind::RowNumber => true,
         WinFnKind::Lag => {
             let word = |typ: u32| facts_of(b.facts, typ).is_some_and(|t| t.byval && t.typlen > 0);
-            f.func.winfnoid == LAG && word(f.func.wintype) && lag_columns(f, b.arena).is_some_and(|c| c.iter().all(|&(_, typ)| word(typ)))
+            f.func.winfnoid == LAG && word(f.func.wintype) && lag_columns(f).is_some_and(|(c, n)| c[..n].iter().all(|&(_, typ)| word(typ)))
         }
         WinFnKind::Aggregate => {
             let c = &f.cursor;

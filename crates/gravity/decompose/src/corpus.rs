@@ -29,6 +29,8 @@ pub struct FixtureFacts {
     pub atts: Vec<(u32, i16, AttFact)>,
     pub idxs: Vec<IndexFact>,
     pub idx_ams: Vec<(u32, crate::catalog::IndexAm)>,
+    /// `opc=initdb` on an `idx` line: every key column's operator class is initdb's (`Facts::index_opc`; without it unknown).
+    pub idx_opcs: Vec<(u32, crate::catalog::IndexOpc)>,
     /// Per index: the AM / constraint facts (`am=`, `deferrable=`, `excl=`, `primary=`, `nkeyatts=`).
     pub exts: Vec<(u32, IndexExt)>,
     /// `(relid, attno, attgenerated)` for the generated columns (`gen=` on an att line).
@@ -114,6 +116,10 @@ impl Facts for FixtureFacts {
 
     fn index(&self, indexid: u32) -> Option<IndexFact> {
         self.idxs.iter().find(|i| i.indexid == indexid).copied()
+    }
+
+    fn index_opc(&self, indexid: u32) -> crate::catalog::IndexOpc {
+        self.idx_opcs.iter().find(|(i, _)| *i == indexid).map_or(crate::catalog::IndexOpc::UNKNOWN, |(_, o)| *o)
     }
 
     fn index_am(&self, indexid: u32) -> crate::catalog::IndexAm {
@@ -288,6 +294,9 @@ impl FixtureFacts {
                 }
                 let am = kv(&w, "am")?;
                 self.idx_ams.push((indexid, crate::catalog::IndexAm::of_name(am)));
+                if kv(&w, "opc").is_ok_and(|o| o == "initdb") {
+                    self.idx_opcs.push((indexid, crate::catalog::IndexOpc { builtin: u32::MAX, nkeys, known: true })); // alloc: Cold
+                }
                 // the D5 facts are required: a fixture without the key options fails to load
                 let mut opts = [0u8; gravity_program::limits::KEYS];
                 for (i, o) in kv(&w, "opts")?.split(',').filter(|o| !o.is_empty()).enumerate() {

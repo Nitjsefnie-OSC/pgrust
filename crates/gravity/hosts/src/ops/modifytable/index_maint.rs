@@ -1,5 +1,6 @@
 use std::any::Any;
-use std::rc::Weak;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use datum::Datum;
 use execindexing::{check_exclusion_constraint, check_exclusion_or_unique_constraint, BuildIndexInfo, CeoucWaitMode, IndexInfo, ResultRelIndexState};
@@ -15,6 +16,7 @@ use types_storage::lock::{RowExclusiveLock, NoLock};
 use types_nodes::Bitmapset;
 use types_tuple::ItemPointerData;
 
+use crate::ops::modifytable::index_later::Later;
 use crate::ops::shared::rel::{open_index, park};
 use crate::ops::modifytable::write_index_am::{summarizing, unmaintainable_am};
 
@@ -56,6 +58,8 @@ struct Slot {
     /// H-a (D235): an UPDATE's `indexUnchanged` hint for this index (execIndexing.c `index_unchanged_by_update`: no key
     /// column among the statement's updated columns), set per execution by `set_updated` once the indexes are open.
     unchanged: bool,
+    /// This execution's entries held back (`IndexMaint::hold`), where the index takes them so.
+    later: Option<Rc<RefCell<Later>>>,
 }
 
 pub struct IndexMaint {
@@ -84,6 +88,8 @@ pub struct IndexMaint {
     /// ExecOpenIndices over the list as it is then, maintained by ExecInsertIndexTuples, every AM and form as PG
     /// maintains it. In the AM cache context; closed (ExecCloseIndices) at `unbind` before its reset.
     generic: Option<Generic>,
+    /// A bulk INSERT whose rows nothing reads before its end: its plain indexes' entries are held back (index_later.rs).
+    hold: bool,
 }
 
 /// D765: the executor's own index state for an execution whose index list moved (`IndexMaint::generic`).
@@ -154,8 +160,8 @@ impl IndexMaint {
     /// The same over recipes read from the relcache (a routed INSERT's leaf, `write_route.rs`).
     pub fn from_recipes(recipes: Vec<IndexRecipe>) -> IndexMaint {
         let widest = recipes.iter().map(|r| r.nkeys).max().unwrap_or(0);
-        let slots = recipes.into_iter().map(|recipe| Slot { recipe, rel: None, parked: None, am_cache: None, summarizing: false, cached: false, exclusion: None, locked: false, deferred: false, unchanged: false, general: None }).collect(); // alloc: Node
-        IndexMaint { slots, keys: vec![Datum::null(); widest], nulls: vec![false; widest], cache: Box::new(am_cache()), opened: false, recheck: Vec::new(), slot: None, generic: None } // alloc: Node
+        let slots = recipes.into_iter().map(|recipe| Slot { recipe, rel: None, parked: None, am_cache: None, summarizing: false, cached: false, exclusion: None, locked: false, deferred: false, unchanged: false, general: None, later: None }).collect(); // alloc: Node
+        IndexMaint { slots, keys: vec![Datum::null(); widest], nulls: vec![false; widest], cache: Box::new(am_cache()), opened: false, recheck: Vec::new(), slot: None, generic: None, hold: false } // alloc: Node
     }
 
     /// The AM cache context (and every context under it) on `to` from now, its bytes moving with it: the maintenance of a
@@ -187,6 +193,11 @@ impl IndexMaint {
     /// saw a possible conflict).
     pub fn rechecks(&self) -> &[Oid] {
         &self.recheck
+    }
+
+    /// Whether this execution's plain indexes may take their entries later; before `open`.
+    pub(crate) fn hold(&mut self, on: bool) {
+        self.hold = on;
     }
 
     /// `open` ran for this execution (C's `ri_IndexRelationDescs != NULL`).
@@ -233,6 +244,7 @@ impl IndexMaint {
             // unbind, never in the node context a parked Node keeps (D263)
             s.exclusion = if rel.rd_index.as_ref().is_some_and(|f| f.indisexclusion) { Some(Box::new(BuildIndexInfo(cache, &rel)?)) } else { None }; // alloc: Exec
             s.general = if rel.rd_index.as_ref().is_some_and(|f| f.has_indpred || f.indexprs_src.is_some()) { Some(Box::new(BuildIndexInfo(cache, &rel)?)) } else { None }; // alloc: Exec
+            s.later = if self.hold { Later::hold(heap, &rel) } else { None };
             s.rel = Some(rel);
         }
         Ok(true)
@@ -316,6 +328,7 @@ impl IndexMaint {
             s.am_cache = None;
             s.exclusion = None;
             s.general = None;
+            s.later = None;
             if s.rel.is_some() {
                 match park(s.rel.take()) {
                     Ok(p) => s.parked = p,
@@ -404,6 +417,13 @@ impl IndexMaint {
                     keys[k] = Datum::from_u64(values[a]);
                     nulls[k] = isnull[a] != 0;
                 }
+            }
+            if let Some(l) = s.later.as_ref() {
+                let mut l = l.borrow_mut();
+                if l.push(&keys[..s.recipe.nkeys], &nulls[..s.recipe.nkeys], tid) {
+                    l.put(heap, rel)?;
+                }
+                continue;
             }
             let check = match (s.recipe.unique, s.deferred) {
                 (false, _) => IndexUniqueCheck::UNIQUE_CHECK_NO,

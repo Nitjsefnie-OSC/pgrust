@@ -129,7 +129,7 @@ fn can_minmax_aggs<'mcx>(
         if aggref.aggfilter.is_some() {
             return Ok(None);
         }
-        let aggsortop = fetch_agg_sort_op(aggref.aggfnoid)?;
+        let aggsortop = fetch_agg_sort_op(run.mcx, aggref.aggfnoid)?;
         if aggsortop == 0 {
             return Ok(None);
         }
@@ -320,11 +320,19 @@ fn minmax_qp_callback<'mcx>(run: &mut PlannerRun<'mcx>) -> PgResult<()> {
     Ok(())
 }
 
-fn fetch_agg_sort_op(aggfnoid: types_core::Oid) -> PgResult<types_core::Oid> {
-    Ok(match syscache_seams::lookup_pg_aggregate_shape::call(aggfnoid)? {
+fn fetch_agg_sort_op(mcx: mcx::Mcx<'_>, aggfnoid: types_core::Oid) -> PgResult<types_core::Oid> {
+    let aggsortop = match syscache_seams::lookup_pg_aggregate_shape::call(aggfnoid)? {
         Some(form) => form.aggsortop,
         None => 0,
-    })
+    };
+    // CVE-2026-116331: a MIN/MAX index scan returns the input type as the result.
+    if aggsortop != 0 {
+        let (rettype, argtypes) = lsyscache::get_func_signature(mcx, aggfnoid)?;
+        if argtypes.len() != 1 || rettype != argtypes[0] {
+            return Ok(0);
+        }
+    }
+    Ok(aggsortop)
 }
 
 

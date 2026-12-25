@@ -635,6 +635,12 @@ fn install_scan_fixtures() {
                 declared.push(types_core::catalog::ANYELEMENTOID);
                 Some((types_core::catalog::ANYELEMENTOID, declared))
             }
+            // max(int4), min(int4).
+            2116 | 2132 => {
+                let mut declared = mcx::PgVec::new_in(mcx);
+                declared.push(23);
+                Some((23, declared))
+            }
             _ => None,
         })
     });

@@ -515,9 +515,13 @@ fn a_scan_leaves_out_rows_whose_key_stands_alone() {
     load_rows(mcx, &values);
     let snap = static_mvcc_snapshot();
     let heap = Relation::open(heap_relation_data(mcx), None);
-    let mut r = RangeRecipe::from_plan(&heap, &[1]).unwrap();
-    r.lone = Some(std::sync::Arc::new(gravity_hosts::LoneRecipe::from_plan(&heap, &[1, 1, 1]).unwrap()));
-    let mut src = HeapRangeSource::new(r);
+    let lone = std::sync::Arc::new(gravity_hosts::LoneRecipe::from_plan(&heap, &[1, 1, 1]).unwrap());
+    let recipe = || {
+        let mut r = RangeRecipe::from_plan(&heap, &[1]).unwrap();
+        r.lone = Some(std::sync::Arc::clone(&lone));
+        r
+    };
+    let mut src = HeapRangeSource::new(recipe());
     let mut times = std::collections::HashMap::new();
     values.iter().for_each(|v| *times.entry(*v).or_insert(0) += 1);
     let needed = |v: &i32| *v & 0xff == 0 || times[v] > 1;
@@ -532,10 +536,20 @@ fn a_scan_leaves_out_rows_whose_key_stands_alone() {
         assert!(rows.len() < values.len() / 4, "{} of {} rows handed on", rows.len(), values.len());
         src.unbind();
     }
+    // two workers of a run share the pass: the first claim of either notes the whole table
     src.bind(&binding_ref(&snap)).unwrap();
-    let (part, _) = drain(&mut src, 0, 2);
-    let (rest, _) = drain(&mut src, 2, u64::MAX);
-    assert_eq!(part.len() + rest.len(), values.len(), "claims of parts hand every row on");
+    let mut workers = [0, 1].map(|_| HeapRangeSource::new(recipe()));
+    let shared = [0, 1].map(|i| BindingRef { ordinal: Some(i), ..binding_ref(&snap) });
+    workers.iter_mut().zip(&shared).for_each(|(w, b)| w.bind(b).unwrap());
+    let mut rows = drain(&mut workers[0], 2, 40).0;
+    rows.extend(drain(&mut workers[1], 40, u64::MAX).0);
+    rows.extend(drain(&mut workers[0], 0, 2).0);
+    let mut seen: Vec<i32> = rows.iter().copied().filter(&needed).collect();
+    let mut want: Vec<i32> = values.iter().copied().filter(&needed).collect();
+    (seen.sort_unstable(), want.sort_unstable());
+    assert_eq!(seen, want, "every row something may need, by claims");
+    assert!(rows.len() < values.len() / 4, "{} of {} rows handed on by claims", rows.len(), values.len());
+    workers.iter_mut().for_each(|w| w.unbind());
     src.unbind();
     assert_eq!(pins_held(), 0);
     quiesced();

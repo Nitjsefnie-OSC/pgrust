@@ -851,7 +851,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         self.hi = 0;
         self.block = 0;
         if let Some(l) = self.lone.as_mut() {
-            l.bind(b.ordinal.is_none() && !self.ssi && self.set.is_none() && self.nblocks >= lone::MIN_BLOCKS);
+            l.bind(!self.ssi && self.set.is_none() && self.nblocks >= lone::MIN_BLOCKS, b.ordinal.is_none());
         }
         self.bound = true;
         Ok(())
@@ -1518,7 +1518,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         }
         self.snapshot = core::ptr::null();
         if let Some(l) = self.lone.as_mut() {
-            l.bind(false);
+            l.bind(false, self.leader);
         }
         self.scratch.reset_exec();
         Ok(())

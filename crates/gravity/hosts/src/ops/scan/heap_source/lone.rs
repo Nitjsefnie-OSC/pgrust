@@ -2,24 +2,114 @@
 //! whose key no other visible row of the table has. Such a row fails a test above a window, so neither the joins, the sort nor
 //! the window need it.
 //!
-//! The first claim of a serial bind reads the table once before it hands a page on, and notes every row's key in a sketch of
-//! two-bit cells (none, one, many), as the sort of such a window does (kernels sort/raw/apart.rs). The sketch errs one way: a
-//! key that stands alone may read as repeated, never the reverse. Every row of the table's snapshot is noted, those the plan's
-//! filters drop too, which errs the same way.
+//! A run's sources read the table once before they hand a page on, and note every row's key in one sketch of two-bit cells
+//! (none, one, many), as the sort of such a window does (kernels sort/raw/apart.rs). The sketch errs one way: a key that
+//! stands alone may read as repeated, never the reverse. Every row of the table's snapshot is noted, those the plan's filters
+//! drop too, which errs the same way.
 //!
-//! The source hands every row on where the first pass would not pay or cannot tell: a worker's bind, a claim of a part, a
-//! serializable read, a relation set, a small table, a key stored compressed or out of line, or fewer than half the rows left out.
+//! The workers of a run share the pass by chunks of blocks, and each waits for the last chunk before its own claims go on:
+//! until then a key noted once may still repeat. The sketch lies with the site's recipe under the run's snapshot; the leader's
+//! bind and unbind take it away, and a source that finds another run's there hands every row on.
+//!
+//! The source hands every row on too where the first pass would not pay or cannot tell: a serializable read, a relation set, a
+//! small table, a key stored compressed or out of line, or fewer than half the rows left out.
 use super::*;
+use pgsync::{Condvar, Mutex};
+use std::sync::atomic::AtomicU8;
 
 /// Below this many blocks the rows are sorted sooner than read twice.
 pub const MIN_BLOCKS: BlockNumber = 128;
 /// The first pass looks after this part of the table whether it pays.
-const LOOK: BlockNumber = 16;
+const LOOK: u64 = 16;
+/// The blocks one source notes at a time.
+const CHUNK: u64 = 32;
+
+const RUNNING: u8 = 0;
+/// Every block is noted and the pass pays.
+const PAYS: u8 = 1;
+/// The pass does not pay, cannot tell or failed.
+const NOT: u8 = 2;
+
+/// One run's keys, noted by all its sources.
+struct Sketch {
+    cells: Vec<AtomicU64>,
+    nblocks: u64,
+    /// The next block nobody took, and the blocks noted.
+    next: AtomicU64,
+    noted: AtomicU64,
+    /// The rows noted, and those that seemed alone and wanted when they were.
+    rows: AtomicU64,
+    out: AtomicU64,
+    state: AtomicU8,
+    done: Mutex<()>,
+    woken: Condvar,
+}
+
+impl Sketch {
+    fn new(nblocks: u64, first_page: usize) -> Sketch {
+        // eight cells a row, by the rows of the first page: few keys meet by chance in both their cells
+        let words = (nblocks as usize * (first_page / 4).max(8)).next_power_of_two().min(1 << 23);
+        let zero = || AtomicU64::new(0);
+        let cells = core::iter::repeat_with(zero).take(words).collect(); // alloc: Exec
+        Sketch { cells, nblocks, next: zero(), noted: zero(), rows: zero(), out: zero(), state: AtomicU8::new(RUNNING), done: Mutex::new(()), woken: Condvar::new() }
+    }
+
+    fn state(&self) -> u8 {
+        self.state.load(Ordering::Acquire)
+    }
+
+    fn end(&self, state: u8) {
+        let _g = pgsync::lock(&self.done);
+        let _ = self.state.compare_exchange(RUNNING, state, Ordering::AcqRel, Ordering::Acquire);
+        self.woken.notify_all();
+    }
+
+    /// `h` noted; whether its key seems alone so far.
+    #[inline(always)]
+    fn note(&self, h: u64) -> bool {
+        let (w, m) = cells(self.cells.len(), h);
+        let again = self.cells[w].fetch_or(m, Ordering::Relaxed) & m;
+        if again != 0 {
+            self.cells[w].fetch_or(again << 1, Ordering::Relaxed);
+        }
+        again != m
+    }
+
+    #[inline(always)]
+    fn alone(&self, h: u64) -> bool {
+        let (w, m) = cells(self.cells.len(), h);
+        self.cells[w].load(Ordering::Relaxed) & m << 1 != m << 1
+    }
+
+    /// `n` blocks more are noted: the pass goes on, or ends.
+    fn add(&self, n: u64, rows: u64, out: u64) {
+        let rows = self.rows.fetch_add(rows, Ordering::Relaxed) + rows;
+        let out = self.out.fetch_add(out, Ordering::Relaxed) + out;
+        let before = self.noted.fetch_add(n, Ordering::AcqRel);
+        let (look, now) = (self.nblocks / LOOK, before + n);
+        if now == self.nblocks {
+            self.end(if 2 * self.out.load(Ordering::Relaxed) >= self.rows.load(Ordering::Relaxed) { PAYS } else { NOT });
+        } else if before < look && look <= now && 2 * out < rows {
+            self.end(NOT);
+        }
+    }
+}
+
+/// The pass given up if its holder leaves with a chunk half noted.
+struct Noting<'a>(&'a Sketch);
+
+impl Drop for Noting<'_> {
+    fn drop(&mut self) {
+        self.0.end(NOT);
+    }
+}
 
 /// What the site leaves out: `rows` reads the tested column, then the key's columns.
 pub struct LoneRecipe {
     rows: RangeRecipe,
     wanted: bool,
+    /// The sketch of the run under way and its snapshot.
+    run: Mutex<Option<(usize, Arc<Sketch>)>>,
 }
 
 impl LoneRecipe {
@@ -32,23 +122,21 @@ impl LoneRecipe {
             let byval = heap.rd_att.compact_attrs.get((a as usize).wrapping_sub(1)).is_some_and(|c| c.attbyval);
             byref[k / 64] |= (!byval as u64) << (k % 64);
         }
-        Ok(LoneRecipe { rows: RangeRecipe::from_plan_byref(heap, &attnos, &byref)?, wanted: *wanted != 0 })
+        Ok(LoneRecipe { rows: RangeRecipe::from_plan_byref(heap, &attnos, &byref)?, wanted: *wanted != 0, run: Mutex::new(None) })
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
 enum State {
     /// Every row is handed on.
     Off,
     /// Bound; no page read yet.
     Waits,
-    On,
+    On(Arc<Sketch>),
 }
 
 pub struct Lone {
     recipe: Arc<LoneRecipe>,
     state: State,
-    cells: Vec<u64>,
     lanes: Vec<u64>,
     valid: Vec<u64>,
     vals: Vec<datum::Datum>,
@@ -75,7 +163,6 @@ impl Lone {
         let (natts, want) = (r.natts, r.want);
         Lone {
             state: State::Off,
-            cells: Vec::new(),
             lanes: vec![0; natts * PAGE_ROWS],                   // alloc: Node
             valid: vec![0; natts * PAGE_VALIDITY_WORDS],         // alloc: Node
             vals: vec![datum::Datum::from_u64(0); want],         // alloc: Node
@@ -85,23 +172,25 @@ impl Lone {
         }
     }
 
-    /// A bind (`may`: this one may leave rows out) or an unbind (false).
-    pub(super) fn bind(&mut self, may: bool) {
+    /// A bind (`may`: this one may leave rows out) or an unbind (false); the leader's is the run's begin or end.
+    pub(super) fn bind(&mut self, may: bool, leader: bool) {
         self.state = if may { State::Waits } else { State::Off };
-        self.cells = Vec::new();
+        if leader {
+            *pgsync::lock(&self.recipe.run) = None;
+        }
     }
 
     pub(super) fn waits(&self) -> bool {
-        self.state == State::Waits
+        matches!(self.state, State::Waits)
     }
 
     pub(super) fn on(&self) -> bool {
-        self.state == State::On
+        matches!(self.state, State::On(_))
     }
 
     pub(super) fn kept_bytes(&self) -> usize {
         use gravity_driver::vec_bytes as v;
-        v(&self.cells) + v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls)
+        v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls)
     }
 
     /// The rows `vis` of the pinned page into this source's own lanes.
@@ -151,16 +240,14 @@ impl Lone {
 
     /// The offsets of `vis` whose rows are handed on, to its front; their number.
     pub(super) fn thin(&mut self, page: PageRef<'_>, blk: BlockNumber, vis: &mut [u16]) -> PgResult<usize> {
+        let State::On(sketch) = &self.state else { return Ok(vis.len()) };
+        let sketch = Arc::clone(sketch);
         let Some(keys) = gravity_dict::fp::keys() else { return Ok(vis.len()) };
         self.deform(&page, blk, vis)?;
         let mut kept = 0;
         // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
         for r in 0..vis.len() {
-            let alone = self.wanted(r)
-                && self.hash(keys, r).is_some_and(|h| {
-                    let (w, m) = cells(self.cells.len(), h);
-                    self.cells[w] & m << 1 != m << 1
-                });
+            let alone = self.wanted(r) && self.hash(keys, r).is_some_and(|h| sketch.alone(h));
             vis[kept] = vis[r];
             kept += !alone as usize;
         }
@@ -169,72 +256,94 @@ impl Lone {
 }
 
 impl<S: SampleFilter> HeapRangeSource<S> {
-    /// The first pass, before the bind's first page.
+    /// This source's part of the first pass, before the bind's first page.
     #[cold]
     #[inline(never)]
     pub(super) fn find_lone(&mut self, snapshot: &SnapshotData<'_>) -> PgResult<()> {
         let Some(mut l) = self.lone.take() else { return Ok(()) };
         l.state = State::Off;
-        // a claim of a part: other claims are other sources'
-        if self.block == 0 && self.hi >= self.nblocks as u64 {
-            // the pass counts no tuple and no block: PostgreSQL's plan reads the table once
-            let counts = (self.stats.take(), self.blocks_fetched, self.recent);
-            let pays = self.note_keys(&mut l, snapshot);
-            (self.stats, self.blocks_fetched, self.recent) = counts;
-            self.unpin()?;
-            (self.block, self.guess) = (0, 0);
-            if pays? {
-                l.state = State::On;
-                fires::fire("scan.lone_rows");
-            } else {
-                l.cells = Vec::new();
-            }
+        // the pass counts no tuple and no block: PostgreSQL's plan reads the table once
+        let counts = (self.stats.take(), self.blocks_fetched, self.recent);
+        let at = (self.block, self.hi, self.guess);
+        let sketch = self.note_keys(&mut l, snapshot);
+        (self.stats, self.blocks_fetched, self.recent) = counts;
+        (self.block, self.hi, self.guess) = at;
+        self.unpin()?;
+        if let Some(sketch) = sketch? {
+            l.state = State::On(sketch);
+            fires::fire_shared("scan.lone_rows");
         }
         self.lone = Some(l);
         Ok(())
     }
 
-    /// Every visible row's key noted; false where the pass does not pay or cannot tell.
-    fn note_keys(&mut self, l: &mut Lone, snapshot: &SnapshotData<'_>) -> PgResult<bool> {
+    /// The run's sketch once every visible row's key is in it; `None` where the pass does not pay or cannot tell.
+    fn note_keys(&mut self, l: &mut Lone, snapshot: &SnapshotData<'_>) -> PgResult<Option<Arc<Sketch>>> {
         crate::dict::text_hosts::fp_seed(); // drawn by the process's first user
-        let Some(keys) = gravity_dict::fp::keys() else { return Ok(false) };
-        let mut words = 0;
+        let Some(keys) = gravity_dict::fp::keys() else { return Ok(None) };
+        let recipe = Arc::clone(&l.recipe);
+        let key = snapshot as *const SnapshotData<'_> as usize;
+        let sketch = {
+            let mut run = pgsync::lock(&recipe.run);
+            match &*run {
+                Some((k, s)) if *k == key => Arc::clone(s),
+                Some(_) => return Ok(None),
+                None => {
+                    self.hi = self.block + 1;
+                    let rows = self.note_page(0, recipe.rows.want, snapshot)?.1;
+                    let s = Arc::new(Sketch::new(self.nblocks as u64, rows)); // alloc: Exec
+                    *run = Some((key, Arc::clone(&s)));
+                    s
+                }
+            }
+        };
         let mut step = cancelpoll::step("heap_source note_keys: a page of the first pass");
-        let (mut rows, mut out) = (0u64, 0u64);
-        for blk in 0..self.nblocks {
-            if blk == self.nblocks / LOOK && 2 * out < rows {
-                return Ok(false);
+        while sketch.state() == RUNNING {
+            let from = sketch.next.fetch_add(CHUNK, Ordering::Relaxed);
+            if from >= sketch.nblocks {
+                break;
             }
-            self.block = blk as u64;
-            let buf = self.read_block(blk)?;
-            if let Some(rel) = self.rel.as_deref() {
-                pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
+            let to = (from + CHUNK).min(sketch.nblocks);
+            let noting = Noting(&sketch);
+            self.hi = to;
+            let (mut rows, mut out) = (0, 0);
+            for blk in from..to {
+                let (buf, nvis) = self.note_page(blk as BlockNumber, recipe.rows.want, snapshot)?;
+                l.deform(&raw::pinned_page(buf), blk as BlockNumber, &self.vis[..nvis])?;
+                // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
+                for r in 0..nvis {
+                    let Some(h) = l.hash(keys, r) else { return Ok(None) };
+                    out += (sketch.note(h) && l.wanted(r)) as u64;
+                }
+                rows += nvis as u64;
+                step.tick().map_err(|_| err(WALK_CANCELED))?;
             }
-            lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
-            let walked = collect_visible(buf, blk, self.recipe.heap, l.recipe.rows.want, snapshot, &mut self.vis, None);
-            lock_buffer::call(buf, BUFFER_LOCK_UNLOCK)?;
-            let nvis = walked?.0;
-            if words == 0 {
-                // eight cells a row, by the rows of the first page: few keys meet by chance in both their cells
-                words = (self.nblocks as usize * (nvis / 4).max(8)).next_power_of_two().min(1 << 23);
-                l.cells = vec![0; words]; // alloc: Exec
-            }
-            l.deform(&raw::pinned_page(buf), blk, &self.vis[..nvis])?;
-            // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
-            for r in 0..nvis {
-                let Some(h) = l.hash(keys, r) else { return Ok(false) };
-                let (w, m) = cells(words, h);
-                let at = &mut l.cells[w];
-                let again = *at & m;
-                *at |= m | again << 1;
-                out += (again != m && l.wanted(r)) as u64;
-            }
-            rows += nvis as u64;
-            self.buf = None;
-            release_buffer::call(buf)?;
-            step.tick().map_err(|_| err(WALK_CANCELED))?;
+            core::mem::forget(noting);
+            sketch.add(to - from, rows, out);
         }
-        Ok(2 * out >= rows)
+        let mut done = pgsync::lock(&sketch.done);
+        while sketch.state() == RUNNING {
+            if cancelpoll::canceled() {
+                return Err(err(WALK_CANCELED));
+            }
+            let _w = cancelpoll::waiting();
+            done = sketch.woken.wait_timeout(done, core::time::Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(done);
+        Ok((sketch.state() == PAYS).then_some(sketch))
+    }
+
+    /// Block `blk` pinned in place of the last one and its visible rows in `vis`: the buffer and their number.
+    fn note_page(&mut self, blk: BlockNumber, want: usize, snapshot: &SnapshotData<'_>) -> PgResult<(Buffer, usize)> {
+        self.unpin()?;
+        let buf = self.read_block(blk)?;
+        if let Some(rel) = self.rel.as_deref() {
+            pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
+        }
+        lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
+        let walked = collect_visible(buf, blk, self.recipe.heap, want, snapshot, &mut self.vis, None);
+        lock_buffer::call(buf, BUFFER_LOCK_UNLOCK)?;
+        Ok((buf, walked?.0))
     }
 }
 
@@ -243,18 +352,11 @@ mod tests {
     /// A key noted once reads as alone in one of its two cells unless both were taken; noted twice it never does.
     #[test]
     fn a_repeated_key_never_reads_as_alone() {
-        let (words, n) = (1 << 12, 20_000u64);
-        let mut at = vec![0u64; words];
+        let n = 20_000u64;
+        let at = super::Sketch::new(256, 64);
         let hash = |k: u64| super::mix(super::mix(0, k), 7);
-        let keys = || (0..n).chain((0..n).filter(|k| k % 10 == 0));
-        for k in keys() {
-            let (w, m) = super::cells(words, hash(k));
-            at[w] |= m | (at[w] & m) << 1;
-        }
-        let alone = |k: u64| {
-            let (w, m) = super::cells(words, hash(k));
-            at[w] & m << 1 != m << 1
-        };
+        (0..n).chain((0..n).filter(|k| k % 10 == 0)).for_each(|k| drop(at.note(hash(k))));
+        let alone = |k: u64| at.alone(hash(k));
         assert!((0..n).filter(|k| k % 10 == 0).all(|k| !alone(k)));
         assert!((0..n).filter(|k| k % 10 != 0 && alone(*k)).count() as u64 > n * 7 / 10);
     }

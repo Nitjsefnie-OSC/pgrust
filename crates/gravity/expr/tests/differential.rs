@@ -696,7 +696,7 @@ fn text_any<'m>(mcx: Mcx<'m>, scalar: Node<'m>, array: Node<'m>) -> Node<'m> {
 
 /// `scalar IN (elems)`, or `NOT IN` (`<> ALL`, textne 531 / 157), over a constant text[] in the "C" collation.
 fn text_in<'m>(mcx: Mcx<'m>, not: bool, scalar: Node<'m>, elems: &[Option<&str>]) -> Node<'m> {
-    let word = |s: &str| Datum::from_usize(varlena::cstring_to_text(mcx, s).unwrap().leak().as_ptr() as usize);
+    let word = |s: &str| text_const(mcx, s, false).as_const().unwrap().constvalue;
     let values: Vec<Datum> = elems.iter().map(|e| e.map_or(Datum::null(), word)).collect();
     let nulls: Vec<bool> = elems.iter().map(|e| e.is_none()).collect();
     let img = arrayfuncs::construct_md_array(mcx, &values, Some(&nulls), 1, &[elems.len() as i32], &[1], TEXTOID, -1, false, b'i').unwrap();

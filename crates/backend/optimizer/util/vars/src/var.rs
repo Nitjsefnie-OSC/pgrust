@@ -564,7 +564,11 @@ fn fjav_shift_copy<'mcx>(
                 .unwrap();
         }
     }
-    Ok(fjav_mutate(ctx, newvar)?.unwrap_or(newvar))
+    let newvar = fjav_mutate(ctx, newvar)?.unwrap_or(newvar);
+    if ctx.possible_sublink && !ctx.inserted_sublink {
+        ctx.inserted_sublink = rewrite_manip::checkExprHasSubLink(newvar)?;
+    }
+    Ok(newvar)
 }
 
 fn fjav_mutate<'mcx>(
@@ -586,6 +590,11 @@ fn fjav_mutate<'mcx>(
                 return Ok(None);
             }
             if v.varattno == 0 {
+                // A nulled whole row needs a PlaceHolderVar, which the parser
+                // cannot make: the planner expands the Var later.
+                if ctx.root.is_none() && !v.varnullingrels.is_empty() {
+                    return Ok(None);
+                }
                 let eref = rte.eref.expect("join RTE has eref");
                 assert_eq!(rte.joinaliasvars.len(), eref.colnames.len());
                 let mut fields = NodeList::nil();
@@ -621,9 +630,6 @@ fn fjav_mutate<'mcx>(
                 "flatten_join_alias_vars: reference to a dropped join column"
             );
             let newvar = fjav_shift_copy(ctx, aliasvar, v.location)?;
-            if ctx.possible_sublink && !ctx.inserted_sublink {
-                ctx.inserted_sublink = rewrite_manip::checkExprHasSubLink(newvar)?;
-            }
             Ok(Some(add_nullingrels_if_needed(ctx, newvar, v)?))
         }
         NodeTag::T_PlaceHolderVar => {
@@ -1262,27 +1268,20 @@ fn add_nullingrels_if_needed<'mcx>(
     let Some(root) = ctx.root else {
         return Err(unsupported_join_alias());
     };
+    // Evaluate it at the expression's rels within the join: a lateral
+    // reference to a rel outside would put it above the join that nulls it.
+    // With none left, at the join, its own relid included. oldvar belongs to
+    // the query of ctx.jointree at any varlevelsup.
+    let jtnode = ctx
+        .jointree
+        .and_then(|jt| jt.fromlist.iter().find_map(|child| find_jointree_node_for_rel(child, oldvar.varno)))
+        .ok_or_else(unsupported_join_alias)?;
+    let mut joinrelids = types_nodes::Bitmapset::empty();
+    join_relids_no_inner(ctx.mcx, jtnode, &mut joinrelids)?;
     let mut phrels = pull_varnos_of_level(ctx.mcx, newnode, oldvar.varlevelsup as i32)?;
+    phrels.int_members(&joinrelids);
     if phrels.is_empty() {
-        if oldvar.varlevelsup != 0 {
-            return Err(unsupported_join_alias());
-        }
-        let Some(jt) = ctx.jointree else {
-            return Err(unsupported_join_alias());
-        };
-        let mut jtnode = None;
-        for child in &jt.fromlist {
-            jtnode = find_jointree_node_for_rel(child, oldvar.varno);
-            if jtnode.is_some() {
-                break;
-            }
-        }
-        let Some(jtnode) = jtnode else {
-            return Err(unsupported_join_alias());
-        };
-        join_relids_no_inner(ctx.mcx, jtnode, &mut phrels)?;
-        phrels.del_member(oldvar.varno);
-        assert!(!phrels.is_empty());
+        phrels = joinrelids;
     }
     root.last_ph_id.set(root.last_ph_id.get() + 1);
     Node::mk(

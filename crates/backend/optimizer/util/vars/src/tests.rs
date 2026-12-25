@@ -285,6 +285,73 @@ fn flatten_join_alias_unsupported_expr_is_ereport() {
     assert!(err.message().contains("unsupported join alias expression"));
 }
 
+/// Rels 1 and 2 joined as 3, whose one column is `alias`, and that jointree.
+fn aliased_join<'a>(mcx: Mcx<'a>, alias: Node<'a>) -> (NodeList<'a>, &'a FromExpr<'a>) {
+    use types_nodes::primnodes::{Alias, JoinExpr, RangeTblRef};
+    let mut rte = RangeTblEntry { rtekind: RTEKind::RTE_JOIN, jointype: types_nodes::jointype::JoinType::JOIN_LEFT, ..Default::default() };
+    rte.joinaliasvars = NodeList::make1(mcx, alias).unwrap();
+    let names = NodeList::make1(mcx, Node::mk_string(mcx, "x").unwrap()).unwrap();
+    rte.eref = Some(Node::mk_mut(mcx, Alias { aliasname: Some("j"), colnames: names }).unwrap().seal_ref());
+    let rel = |i| Node::mk(mcx, RangeTblRef { rtindex: i }).unwrap();
+    let join = JoinExpr {
+        jointype: types_nodes::jointype::JoinType::JOIN_LEFT, isNatural: false, larg: rel(1), rarg: rel(2),
+        usingClause: NodeList::nil(), join_using_alias: None, quals: None, alias: None, rtindex: 3,
+    };
+    let from = FromExpr { fromlist: NodeList::make1(mcx, Node::mk(mcx, join).unwrap()).unwrap(), quals: None };
+    let rtable = NodeList::make3(mcx, dummy_rte(mcx), dummy_rte(mcx), Node::mk(mcx, rte).unwrap()).unwrap();
+    (rtable, Node::mk_mut(mcx, from).unwrap().seal_ref())
+}
+
+fn nulled_row<'a>(mcx: Mcx<'a>, levelsup: u32) -> Node<'a> {
+    let mut nulling = Bitmapset::empty();
+    nulling.add_member(mcx, 5).unwrap();
+    Node::mk(mcx, Var { varno: 3, varattno: 0, vartype: 2249, varlevelsup: levelsup, varnullingrels: nulling, ..Default::default() }).unwrap()
+}
+
+// PostgreSQL 53b058d: the parser cannot wrap a nulled whole-row join Var and leaves it for the planner.
+#[test]
+fn a_nulled_whole_row_join_var_stays_without_a_root() {
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let (rtable, jt) = aliased_join(mcx, var(mcx, 1, 1, 0));
+    let out = flatten_join_alias_vars(mcx, &rtable, Some(jt), None, nulled_row(mcx, 0)).unwrap();
+    assert_eq!(out.as_var().map(|v| (v.varno, v.varattno)), Some((3, 0)));
+}
+
+// PostgreSQL 96c869d: such a Var's PlaceHolderVar is evaluated within its join, lateral references aside, and at the
+// whole join, its own relid included, where nothing else is left.
+#[test]
+fn a_nulled_whole_row_join_var_is_evaluated_within_the_join() {
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let last = core::cell::Cell::new(0);
+    let root = FjavRoot { last_ph_id: &last };
+    let at = |alias, levelsup| {
+        let (rtable, jt) = aliased_join(mcx, alias);
+        let v = nulled_row(mcx, levelsup);
+        let v = if levelsup == 0 { v } else { query_tlist_var(mcx, v) };
+        let out = flatten_join_alias_vars(mcx, &rtable, Some(jt), Some(&root), v).unwrap();
+        let out = out.as_query().map_or(out, |q| q.targetList.nth(0).as_target_entry().unwrap().expr);
+        out.as_place_holder_var().expect("a PlaceHolderVar").phrels.iter().collect::<Vec<_>>()
+    };
+    let both = Node::mk(mcx, OpExpr { args: NodeList::make2(mcx, var(mcx, 1, 1, 0), var(mcx, 7, 1, 0)).unwrap(), ..Default::default() }).unwrap();
+    assert_eq!(at(both, 0), [1], "rel 7 is a lateral reference");
+    assert_eq!(at(var(mcx, 7, 1, 0), 0), [1, 2, 3]);
+    assert_eq!(at(var(mcx, 7, 1, 0), 1), [1, 2, 3]);
+}
+
+// PostgreSQL 7a776fc: a SubLink that a whole-row join Var brings into a subquery marks the subquery.
+#[test]
+fn a_whole_row_join_var_brings_its_sublink_along() {
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let sl = SubLink { subLinkType: SubLinkType::EXPR_SUBLINK, subLinkId: 0, testexpr: None, operName: NodeList::nil(), subselect: query_tlist_var(mcx, var(mcx, 1, 1, 0)), location: -1 };
+    let (rtable, jt) = aliased_join(mcx, Node::mk(mcx, sl).unwrap());
+    let row = Node::mk_var(mcx, 3, 0, 2249, -1, 0, 1).unwrap();
+    let out = flatten_join_alias_vars(mcx, &rtable, Some(jt), None, query_tlist_var(mcx, row)).unwrap();
+    assert!(out.as_query().unwrap().hasSubLinks);
+}
+
 #[test]
 fn flatten_group_exprs_rewrites_window_start_offset() {
     let ctx = cx();

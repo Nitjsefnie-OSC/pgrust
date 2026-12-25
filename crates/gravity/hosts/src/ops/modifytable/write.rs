@@ -1530,7 +1530,9 @@ impl WriteHost {
         let (block, off) = (pos.block, pos.off as usize);
         let p = self.page.as_mut().expect("a whole table's DELETE");
         if p.block != block {
-            if self.epq_ready {
+            // the scan's pages ascend; a version a recheck found lies on any page, whose rows' own calls are still to come
+            let behind = p.block != types_core::primitive::InvalidBlockNumber && block < p.block;
+            if behind || pos == self.recheck_pos {
                 return Ok(false);
             }
             let (heap, snapshot) = (self.heap.as_ref().expect("bound"), self.snapshot.as_ref().expect("a whole table's DELETE keeps it"));

@@ -2190,8 +2190,7 @@ impl Tuplesort {
             // SAFETY: fresh size-byte allocation; src readable per above.
             unsafe { core::ptr::copy_nonoverlapping(src, dst.as_ptr(), size) };
             let datum1 = Datum::from_usize(dst.as_ptr() as usize);
-            // C leaves datum copies uncharged; the by-ref path still needs abbreviation.
-            st.puttuple_full(dst.as_ptr().cast::<MinimalTupleData>(), datum1, false, 0)
+            st.puttuple_full(dst.as_ptr().cast::<MinimalTupleData>(), datum1, false, tuple_space(st.sortopt, size))
         })
     }
 

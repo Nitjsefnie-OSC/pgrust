@@ -2039,6 +2039,21 @@ fn cstring_datum_sort_in_memory() {
     ts.end();
 }
 
+// tuplesort_putdatum charges the copies of by-reference values against work_mem.
+#[test]
+fn by_reference_datums_count_against_work_mem() {
+    for (sortopt, each) in [(TUPLESORT_NONE, 104), (TUPLESORT_ALLOWBOUNDED, aset_chunk_space(100) as i64)] {
+        let mut ts = cstring_sort(1024, sortopt);
+        let before = ts.0.with_mut(|st| st.avail_mem);
+        let c = std::ffi::CString::new("x".repeat(99)).unwrap();
+        for _ in 0..10 {
+            ts.putdatum(Datum::from_usize(c.as_ptr() as usize), false).unwrap();
+        }
+        assert_eq!(before - ts.0.with_mut(|st| st.avail_mem), 10 * each);
+        ts.end();
+    }
+}
+
 // Bounded cstring sort: heap eviction frees under stup_alloc_size's
 // strlen+1 arm (C free_sort_tuple over datumGetSize(-2) layouts).
 #[test]

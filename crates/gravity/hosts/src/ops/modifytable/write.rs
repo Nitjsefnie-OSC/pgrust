@@ -73,9 +73,11 @@ impl WriteRecipe {
     }
 }
 
-/// A DELETE of every row its snapshot sees deletes a page's at the first of them (`heapam::heap_delete_page`); each of
+/// A DELETE of every row its snapshot sees deletes a page's at the second of them (`heapam::heap_delete_page`); each of
 /// the others' calls finds its row done. What that left alone is deleted at its own call.
 struct PageDeletes {
+    /// The page last deleted from by row.
+    seen: types_core::primitive::BlockNumber,
     block: types_core::primitive::BlockNumber,
     /// The offsets deleted whose calls are still to come, a bit each.
     due: [u64; 32],
@@ -1523,16 +1525,15 @@ impl WriteHost {
 }
 
 impl WriteHost {
-    /// Whether the row at `pos` went with its page; the first row of a page takes the page. A row version found by a
-    /// recheck is not the snapshot's and takes none.
+    /// Whether the row at `pos` went with its page. A page's first row is deleted by itself and its second takes the page:
+    /// a recheck writes the one newest version it found through a host of its own, and must not take the page that lies
+    /// on, whose rows the statement's scan has yet to hand over and count.
     #[inline]
     fn page_deleted(&mut self, pos: ScanPos) -> Result<bool> {
         let (block, off) = (pos.block, pos.off as usize);
         let p = self.page.as_mut().expect("a whole table's DELETE");
         if p.block != block {
-            // the scan's pages ascend; a version a recheck found lies on any page, whose rows' own calls are still to come
-            let behind = p.block != types_core::primitive::InvalidBlockNumber && block < p.block;
-            if behind || pos == self.recheck_pos {
+            if core::mem::replace(&mut p.seen, block) != block {
                 return Ok(false);
             }
             let (heap, snapshot) = (self.heap.as_ref().expect("bound"), self.snapshot.as_ref().expect("a whole table's DELETE keeps it"));
@@ -1559,7 +1560,7 @@ impl Writer for WriteHost {
         match self.bind_pg(b.command_id.0, Some(snapshot_of(b))) {
             Ok(true) => {
                 let whole = self.recipe.whole && self.triggers.is_none() && self.crosscheck.is_none() && self.heap.as_ref().is_some_and(|h| heap_rel(h) && heapam::heap_deletes_pages(h));
-                self.page = whole.then(|| PageDeletes { block: types_core::primitive::InvalidBlockNumber, due: [0; 32], offsets: Vec::new() }); // alloc: Exec
+                self.page = whole.then(|| PageDeletes { block: types_core::primitive::InvalidBlockNumber, seen: types_core::primitive::InvalidBlockNumber, due: [0; 32], offsets: Vec::new() }); // alloc: Exec
                 Ok(())
             }
             Ok(false) => Err(crate::unsupported()),

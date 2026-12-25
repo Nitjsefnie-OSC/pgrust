@@ -238,7 +238,7 @@ fn remove_leftjoinrel_from_query<'mcx>(
             }
         }
     }
-    crate::equivclass::remove_rel_from_eclasses(run, relid, ojrelid);
+    crate::equivclass::remove_rel_from_eclasses(run, relid, ojrelid)?;
 
     // Reset attr_needed to only the "relation 0" bits; rebuilt below.
     // upstream e0252679559a (18.5): Strip removed-relation references from PlaceHolderVars at join removal

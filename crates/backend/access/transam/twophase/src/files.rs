@@ -175,17 +175,19 @@ fn read_twophase_body(fd: i32, path: &str) -> PgResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// `RecreateTwoPhaseFile(xid, content, len)` — write content + CRC, fsync.
+/// `RecreateTwoPhaseFile(xid, content, len)` — write content + CRC, fsync. Written to a temporary file
+/// and renamed, so that a crash or a base backup never meets a partial state file.
 pub(crate) fn recreate_two_phase_file(xid: TransactionId, content: &[u8]) -> PgResult<()> {
     let crc = crc32c::fin_crc32c(crc32c::pg_comp_crc32c(crc32c::CRC32C_INIT, content));
     let path = two_phase_file_path(xid);
+    let tmppath = format!("{path}.tmp");
 
-    let fd = fd::desc::OpenTransientFile(&path, libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY)?;
+    let fd = fd::desc::OpenTransientFile(&tmppath, libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY)?;
     if fd < 0 {
         ereport(ERROR)
             .with_saved_errno(get_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not recreate file \"{path}\": {PCT_M}"))
+            .errmsg(format!("could not recreate file \"{tmppath}\": {PCT_M}"))
             .finish(here("RecreateTwoPhaseFile"))?;
     }
 
@@ -209,7 +211,7 @@ pub(crate) fn recreate_two_phase_file(xid: TransactionId, content: &[u8]) -> PgR
                 ereport(ERROR)
                     .with_saved_errno(en)
                     .errcode_for_file_access()
-                    .errmsg(format!("could not write file \"{path}\": {PCT_M}"))
+                    .errmsg(format!("could not write file \"{tmppath}\": {PCT_M}"))
                     .finish(here("RecreateTwoPhaseFile"))?;
             }
         }
@@ -220,15 +222,27 @@ pub(crate) fn recreate_two_phase_file(xid: TransactionId, content: &[u8]) -> PgR
             ereport(ERROR)
                 .with_saved_errno(get_errno())
                 .errcode_for_file_access()
-                .errmsg(format!("could not fsync file \"{path}\": {PCT_M}"))
+                .errmsg(format!("could not fsync file \"{tmppath}\": {PCT_M}"))
                 .finish(here("RecreateTwoPhaseFile"))?;
         }
         report_wait_end();
         Ok(())
     })();
-    let closed = close_two_phase_file(fd, &path, "RecreateTwoPhaseFile");
+    let closed = close_two_phase_file(fd, &tmppath, "RecreateTwoPhaseFile");
     result?;
-    closed
+    closed?;
+
+    // No durable_rename: CheckPointTwoPhase fsyncs the directory.
+    if fd::sync::pg_rename(&tmppath, &path) != 0 {
+        ereport(ERROR)
+            .with_saved_errno(get_errno())
+            .errcode_for_file_access()
+            .errmsg(format!(
+                "could not rename file \"{tmppath}\" to \"{path}\": {PCT_M}"
+            ))
+            .finish(here("RecreateTwoPhaseFile"))?;
+    }
+    Ok(())
 }
 
 // twophase.c:1359-1362 / 1747-1750: CloseTransientFile failure is
@@ -262,10 +276,21 @@ pub(crate) fn remove_two_phase_file(xid: TransactionId, give_warning: bool) -> P
 }
 
 /// `restoreTwoPhaseData`'s directory scan: the 16-hex-char basenames as full
-/// xids.
+/// xids. Temporary files left by `recreate_two_phase_file` are removed.
 pub(crate) fn scan_twophase_dir() -> PgResult<Vec<u64>> {
     let mut out: Vec<u64> = Vec::new();
     fd::desc::with_allocated_dir(TWOPHASE_DIR, &mut |name: &str| {
+        if name.ends_with(".tmp") {
+            let path = format!("{TWOPHASE_DIR}/{name}");
+            if fd::pg_unlink(&path) != 0 {
+                ereport(WARNING)
+                    .with_saved_errno(get_errno())
+                    .errcode_for_file_access()
+                    .errmsg(format!("could not remove file \"{path}\": {PCT_M}"))
+                    .finish(here("restoreTwoPhaseData"))?;
+            }
+            return Ok(false);
+        }
         if name.len() == 16
             && name
                 .bytes()

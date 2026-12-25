@@ -343,7 +343,12 @@ fn state_file_roundtrip_and_corruption() {
     assert_eq!(read.len(), content.len() + 4);
 
     assert!(crate::files::twophase_file_exists(900).unwrap());
+    // A temporary file a crash left is no state file, and the scan removes it.
+    let left = format!("{}.tmp", crate::files::two_phase_file_path(900));
+    assert!(!std::path::Path::new(&left).exists(), "renamed into place");
+    std::fs::write(&left, b"partial").unwrap();
     assert_eq!(crate::files::scan_twophase_dir().unwrap(), vec![900]);
+    assert!(!std::path::Path::new(&left).exists());
 
     // Flip a payload byte: CRC mismatch must be detected.
     let path = crate::files::two_phase_file_path(900);

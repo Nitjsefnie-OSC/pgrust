@@ -83,7 +83,7 @@ macro_rules! fc_type_in {
                     // size; label too long; ltxtquery value-too-big,
                     // operand-too-long, word-too-long). Everything else
                     // reaches the client through ereport or elog no matter
-                    // what escontext says: makepol's "stack too short" and the
+                    // what escontext says: the
                     // two "internal error in ... parser" arms (XX000),
                     // check_stack_depth (54001), and pg_mblen_cstr's invalid
                     // byte sequence (22021). Softening those made

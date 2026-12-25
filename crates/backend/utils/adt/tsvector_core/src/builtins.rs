@@ -262,10 +262,9 @@ pub fn fc_array_to_tsvector(
                 .into());
         }
         // upstream e251350573e2 (18.6): Harden tsvector code against overflows.
-        if toklen >= MAXSTRLEN {
+        if toklen > MAXSTRLEN {
             return Err(PgError::error(format!(
-                "word is too long ({toklen} bytes, max {} bytes)",
-                MAXSTRLEN - 1
+                "word is too long ({toklen} bytes, max {MAXSTRLEN} bytes)"
             ))
             .with_sqlstate(ERRCODE_PROGRAM_LIMIT_EXCEEDED)
             .into());

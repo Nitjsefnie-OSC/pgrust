@@ -313,7 +313,7 @@ pub fn parsetext<'mcx, E: TsParseEnv<'mcx>>(
     loop {
         let (typ, off, len) = env.prs_next()?;
 
-        if typ > 0 && len as usize >= MAXSTRLEN {
+        if typ > 0 && len as usize > MAXSTRLEN {
             elog_notice_word_too_long()?;
             continue;
         }

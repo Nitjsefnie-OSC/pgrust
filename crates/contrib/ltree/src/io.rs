@@ -937,7 +937,8 @@ fn makepol(st: &mut QprsState) -> Result<i32, PgError> {
                     pushquery(st, OPR, tok.val, 0, 0, 0)?;
                 } else {
                     if lenstack == STACKDEPTH {
-                        return Err(PgError::error("stack too short"));
+                        return Err(PgError::error("ltxtquery is too complex")
+                            .with_sqlstate(types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED));
                     }
                     stack[lenstack] = tok.val;
                     lenstack += 1;

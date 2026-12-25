@@ -156,7 +156,7 @@ pub fn hlparsetext<'mcx, E: TsParseEnv<'mcx>>(
     loop {
         let (typ, off, len) = env.prs_next()?;
 
-        if typ > 0 && len as usize >= MAXSTRLEN {
+        if typ > 0 && len as usize > MAXSTRLEN {
             crate::parse::elog_notice_word_too_long()?;
             continue;
         }

@@ -54,8 +54,7 @@ fn too_long_word(esc: Option<&mut SoftErrorContext>, len: usize) -> PgResult<()>
         esc,
         (),
         PgError::error(format!(
-            "word is too long ({len} bytes, max {} bytes)",
-            MAXSTRLEN - 1
+            "word is too long ({len} bytes, max {MAXSTRLEN} bytes)"
         ))
         .with_sqlstate(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
     )
@@ -90,7 +89,7 @@ pub fn tsvector_in_core<'mcx>(
                 return Ok(None);
             }
             Next::Tok => {
-                if prs.word.len() >= MAXSTRLEN {
+                if prs.word.len() > MAXSTRLEN {
                     let n = prs.word.len();
                     too_long_word(prs.esc.take(), n)?;
                     return Ok(None);

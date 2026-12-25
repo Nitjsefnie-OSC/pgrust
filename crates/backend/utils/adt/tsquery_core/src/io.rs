@@ -1,4 +1,4 @@
-use ::adt_tsvector_core::layout::{MAXSTRLEN, MAXSTRPOS};
+use ::adt_tsvector_core::layout::{MAXENTRYPOS, MAXSTRLEN, MAXSTRPOS};
 use ::adt_tsvector_core::query::*;
 use ::mcx::{vec_with_capacity_in, Mcx, PgVec};
 use ::types_error::{PgError, PgResult, SoftErrorContext};
@@ -267,6 +267,9 @@ pub fn tsquery_recv_core<'mcx>(
             if weight > 0xF {
                 return Err(PgError::error("invalid tsquery: invalid weight bitmap").into());
             }
+            if val.is_empty() {
+                return Err(PgError::error("invalid tsquery: empty operand").into());
+            }
             if val.len() > MAXSTRLEN {
                 return Err(PgError::error("invalid tsquery: operand too long").into());
             }
@@ -300,7 +303,11 @@ pub fn tsquery_recv_core<'mcx>(
                 return Err(PgError::error("invalid pointer to right operand").into());
             }
             let distance = if oper == OP_PHRASE {
-                ::pqformat::pq_getmsgint(buf, 2)? as i16
+                let dist = ::pqformat::pq_getmsgint(buf, 2)?;
+                if dist > MAXENTRYPOS {
+                    return Err(PgError::error(format!("invalid tsquery: invalid phrase distance {dist}")).into());
+                }
+                dist as i16
             } else {
                 0
             };
@@ -310,9 +317,12 @@ pub fn tsquery_recv_core<'mcx>(
         }
     }
 
-    let mut needcleanup = false;
-    findoprnd(&mut items, &mut needcleanup)?;
-    debug_assert!(!needcleanup);
+    // An empty query has no operand tree to walk.
+    if size > 0 {
+        let mut needcleanup = false;
+        findoprnd(&mut items, &mut needcleanup)?;
+        debug_assert!(!needcleanup);
+    }
     build_query_image(mcx, &items, &pool)
 }
 

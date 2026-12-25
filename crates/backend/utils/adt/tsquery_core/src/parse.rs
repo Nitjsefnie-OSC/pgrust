@@ -442,7 +442,7 @@ impl<'s, 'e, 'mcx> QueryParser<'s, 'e, 'mcx> {
     }
 
     pub fn push_value(&mut self, strval: &[u8], weight: i16, prefix: bool) -> PgResult<()> {
-        if strval.len() >= MAXSTRLEN {
+        if strval.len() > MAXSTRLEN {
             return ereturn(
                 self.vals.esc.as_deref_mut(),
                 (),
@@ -451,7 +451,7 @@ impl<'s, 'e, 'mcx> QueryParser<'s, 'e, 'mcx> {
             );
         }
         let distance = self.op_pool.len();
-        if distance >= MAXSTRPOS {
+        if distance > MAXSTRPOS {
             return ereturn(
                 self.vals.esc.as_deref_mut(),
                 (),
@@ -514,7 +514,12 @@ impl<'s, 'e, 'mcx> QueryParser<'s, 'e, 'mcx> {
                         self.push_operator(top_op, top_dist);
                     }
                     if lenstack == STACKDEPTH {
-                        return Err(PgError::error("tsquery stack too small").into());
+                        return ereturn(
+                            self.vals.esc.as_deref_mut(),
+                            (),
+                            PgError::error("tsquery is too complex")
+                                .with_sqlstate(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        );
                     }
                     opstack[lenstack] = (operator, self.weight);
                     lenstack += 1;

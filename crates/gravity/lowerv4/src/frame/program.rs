@@ -557,6 +557,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     if px.write_plan().is_some_and(|w| w.cmd == gravity_program::Cmd::Select && w.lock != gravity_program::LockKind::None) {
         crate::ops::lockrows::lock_init::hold_epq_reads(px, &mechs, &mut pipelines, node);
     }
+    crate::ops::sort::held_text::hold(px, &mechs, &mut pipelines);
     // M8 nest.rerun: a set's members run only through its owner's m8_rerun (nest/rerun.rs); a set no owner declared refuses
     if let Some(r) = undeclared_set(gx, &px.protos) {
         crate::refuse!(r.node_id, Reason::Shape { why: crate::admit::refusal::ShapeWhy("a rerun set no owner declares (D1262: served once its owner declares it, the NEST inner hook or B2's nested SubPlan, and nest.rerun's runtime R1b lands)") });

@@ -40,6 +40,8 @@ pub struct RowCmp {
     /// W8-SETOP-WIDEKEYS: the var section's `(coll, kflags)` words (`VarShape::keys`) when a key is past `ROWCMP_KEYS`
     /// (`cmp_far` reads theirs there, as `procs` points into the table); 0 otherwise.
     far: usize,
+    /// Each var key's datum word in the row, in words: where a text not copied into the run lies (`text`).
+    words: [u16; ROWCMP_KEYS],
 }
 
 /// D1581 (G4): a run row's sort head (`RowCmp::head`), 24 bytes as PostgreSQL's SortTuple: key 0's word, its payload's

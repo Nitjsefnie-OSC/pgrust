@@ -874,12 +874,17 @@ mod small_road_tests {
     /// blanks on some, few values (whole ties), a NULL in every seventh row; key 0's word its first eight bytes (a
     /// bpchar's without its trailing blanks), complemented under DESC.
     fn var_run(n: usize, desc: bool, bpchar: bool, nulls_first: bool, bits: u8, seed: u64) -> Vec<u64> {
-        let mut reg = vec![0u64; ((n + 4) * (VAR as usize + 64) + 256) / 8]; // alloc: Cold
+        var_run_of(VAR, n, desc, bpchar, nulls_first, bits, seed)
+    }
+
+    /// `var_run` in rows of `rb` bytes, those past `VAR` left zero.
+    fn var_run_of(rb: u32, n: usize, desc: bool, bpchar: bool, nulls_first: bool, bits: u8, seed: u64) -> Vec<u64> {
+        let mut reg = vec![0u64; ((n + 4) * (rb as usize + 64) + 256) / 8]; // alloc: Cold
         let mut s = seed | 1;
         unsafe {
-            let run = open(&mut reg, VAR);
+            let run = open(&mut reg, rb);
             for i in 0..n {
-                let p = (*run).rows_ptr().add((*run).len as usize * VAR as usize) as *mut u64;
+                let p = (*run).rows_ptr().add((*run).len as usize * rb as usize) as *mut u64;
                 *p.add(6) = 0;
                 let v = next(&mut s);
                 let text = match v % 4 {
@@ -964,6 +969,58 @@ mod small_road_tests {
             let (mut r, spec) = (fixed(150, 1 << 40, nulls_first, desc, 0, 9), fixed_spec(desc).0);
             let tbl = [FIXED, 4, 0, 0, spec as u32, (spec >> 32) as u32];
             check(r.as_mut_ptr() as *const SortRun, tbl.as_ptr(), &format!("image desc {desc}")); // alloc: Cold
+        }
+    }
+
+    /// A text kept by its address (its slot empty, its datum word pointing at a varlena outside the run, under a plain or
+    /// a short header) sorts and reads as the copy in the run does.
+    #[test]
+    fn a_text_by_its_address_sorts_as_its_copy() {
+        const RB: u32 = VAR + 8; // the text's datum word last: column 3 of the table
+        for n in SIZES {
+            for (desc, bpchar, nulls_first, small) in [(false, false, false, false), (true, false, true, true), (false, true, false, true), (true, true, false, false)] {
+                let what = format!("n {n} desc {desc} bpchar {bpchar}"); // alloc: Cold
+                let mut tbl = var_tbl(desc, bpchar);
+                (tbl[0], tbl[2], tbl[8]) = (RB, 4 | VAR_TBL, 3);
+                let make = || var_run_of(RB, n, desc, bpchar, nulls_first, 0, 11 + n as u64);
+                let (mut copied, mut held) = (make(), make());
+                let mut texts: Vec<Vec<u8>> = Vec::new(); // alloc: Cold
+                let mut arena = vec![0u64; 1 << 14]; // alloc: Cold
+                let mut ctx = arena_ctx(&mut arena);
+                unsafe {
+                    let (a, b) = (copied.as_mut_ptr() as *mut SortRun, held.as_mut_ptr() as *mut SortRun);
+                    for i in (0..n).filter(|i| i % 3 != 0) {
+                        let row = (*b).row(i) as *mut u8;
+                        let slot = row.add(32) as *mut u32;
+                        if *slot == 0 {
+                            continue;
+                        }
+                        let text = super::super::rowsort::var_payload(slot as *const u8);
+                        let len = text.len() as u32;
+                        let head = if i % 3 == 1 { vec![((len + 1) << 1 | 1) as u8] } else { ((len + 4) << 2).to_le_bytes().to_vec() }; // alloc: Cold
+                        texts.push([&head[..], text].concat()); // alloc: Cold
+                        *(row as *mut u64).add(7) = texts[texts.len() - 1].as_ptr() as u64;
+                        *slot = 0;
+                    }
+                    let rc = RowCmp::of(tbl.as_ptr());
+                    for i in 0..n {
+                        assert_eq!(rc.lead((*a).row(i)), rc.lead((*b).row(i)), "{what}: row {i}'s leading words");
+                        assert_eq!(rc.cmp((*a).row(i), (*b).row(i)), Ordering::Equal, "{what}: row {i} and its copy");
+                    }
+                    assert_eq!(seal_var_by(&mut ctx, a, tbl.as_ptr(), small), 0);
+                    assert_eq!(seal_var_by(&mut ctx, b, tbl.as_ptr(), small), 0);
+                    for i in 0..n {
+                        let (x, y) = ((*a).row(i) as *mut u8, (*b).row(i) as *mut u8);
+                        assert_eq!(tag(a, i), tag(b, i), "{what}: row {i}");
+                        let read = |row: *mut u8| {
+                            super::super::rowsort::point_images(row, tbl.as_ptr());
+                            let d = *(row as *const u64).add(7);
+                            (d != 0).then(|| crate::dict::reps::varlena_bytes(d as usize as *const u8))
+                        };
+                        assert_eq!(read(x), read(y), "{what}: row {i}'s text");
+                    }
+                }
+            }
         }
     }
 

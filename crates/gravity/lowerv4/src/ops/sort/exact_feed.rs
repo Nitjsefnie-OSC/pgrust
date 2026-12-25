@@ -32,14 +32,20 @@ pub(crate) fn shape(px: &Px<'_, '_>, k: usize, keys: &[SortKey], tlist: Option<&
 fn lone_reader(gx: &Gx<'_, '_>, k: usize) -> bool {
     let ps = gx.pipelines();
     let Some(Op::Sort(d)) = ps[k].ops.last() else { return false };
-    let reads = |r: usize| matches!(ps[r].source, Source::Breaker { slot } if gx.life_of(r, slot).is_some_and(|l| l.0 as usize == k));
-    let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.iter().any(|&s| gx.life_of(r, s).is_some_and(|l| l.0 as usize == k)) || reads(r));
-    let (Some(r), None) = (readers.next(), readers.next()) else { return false };
+    let Some(r) = one_reader(gx, k) else { return false };
     matches!(d.form, SortForm::Runs)
         && d.presorted == 0
-        && reads(r)
         && ps[r].ops.iter().find(|o| !matches!(o, Op::Project(_) | Op::Filter(_))).is_some_and(|o| matches!(o, Op::Running(_)))
         && [k, r].iter().all(|&p| !crate::rerun::sets::in_owner_set(gx, p) && !crate::rerun::sets::in_term_set(gx, p))
+}
+
+/// The pipeline whose source is breaker pipeline `k`'s rows, where no other one reads them.
+pub(crate) fn one_reader(gx: &Gx<'_, '_>, k: usize) -> Option<usize> {
+    let ps = gx.pipelines();
+    let reads = |r: usize| matches!(ps[r].source, Source::Breaker { slot } if gx.life_of(r, slot).is_some_and(|l| l.0 as usize == k));
+    let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.iter().any(|&s| gx.life_of(r, s).is_some_and(|l| l.0 as usize == k)) || reads(r));
+    let (Some(r), None) = (readers.next(), readers.next()) else { return None };
+    reads(r).then_some(r)
 }
 
 /// Pipeline `r`'s rows come from a feeding sort (`feeds_user_sort`), so they arrive in PostgreSQL's order.

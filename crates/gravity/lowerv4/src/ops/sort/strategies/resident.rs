@@ -17,6 +17,7 @@ use crate::face::strategy::Strategy;
 use crate::frame::env::Env;
 use crate::frame::px::Px;
 use crate::admit::refusal::Variant;
+use crate::ops::sort::held_text::Held;
 use crate::ops::Table;
 
 crate::strategies! {
@@ -111,20 +112,34 @@ pub(crate) fn next_run(b: &mut FunctionBuilder<'_>, env: &Env, w_run: i32, statu
 /// A var row's copies into the run (`sort_image_raw`, verbatim whatever the header; a key's tail column, `keyed`, its
 /// payload through `sort_image_key`): the record word armed with the row's bytes, then each non-NULL varlena (`vars`:
 /// column, slot offset) copied and its slot written; `l_full` when a copy has no room (1: the run is put and the row
-/// written again into the emptied run), `l_exit` on a status below zero.
+/// written again into the emptied run), `l_exit` on a status below zero. A column of `held` is stored by its address, its
+/// slot empty, where its build still holds it (held_text.rs); its datum word (from `dv`) is this function's.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn store_vars(b: &mut FunctionBuilder<'_>, env: &Env, run: Value, at: Value, vals: &[(Value, Value)], vars: &[(usize, u32)], keyed: &[usize], row_bytes: u32, rec_off: u32, l_full: Block) {
+pub(crate) fn store_vars(b: &mut FunctionBuilder<'_>, env: &Env, run: Value, at: Value, vals: &[(Value, Value)], vars: &[(usize, u32)], keyed: &[usize], (held, dv): (&[Held], i32), row_bytes: u32, rec_off: u32, l_full: Block) {
     let w = b.iconst(Type::I32, row_bytes as i64);
     b.store(at, rec_off as i32, w);
     let img = host(b, "sort_image_raw", &[Type::Ptr, Type::Ptr, Type::I64, Type::I64, Type::I64], Type::I64, gravity_abi::host_words!(h::sort_image_raw(run, ptr, total, slot_off, rec_off)));
     for &(c, off) in vars {
         let (v, null) = vals[c];
+        if held.iter().any(|h| h.col == c) {
+            b.store(at, dv + 8 * c as i32, env.zero);
+        }
         let (l_go, l_null, l_next) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
         b.cond_br(null, (l_null, &[]), (l_go, &[]));
         b.switch_to(l_null);
         b.store(at, off as i32, env.zero);
         b.br(l_next, &[]);
         b.switch_to(l_go);
+        if let Some(&h) = held.iter().find(|h| h.col == c) {
+            let (l_held, l_copy) = (b.create_block(&[]), b.create_block(&[]));
+            let holds = crate::ops::sort::held_text::holds(b, env, h, v);
+            b.cond_br(holds, (l_held, &[]), (l_copy, &[]));
+            b.switch_to(l_held);
+            b.store(at, dv + 8 * c as i32, v);
+            b.store(at, off as i32, env.zero);
+            b.br(l_next, &[]);
+            b.switch_to(l_copy);
+        }
         let (so, ro) = (b.iconst(Type::I64, off as i64), b.iconst(Type::I64, rec_off as i64));
         let r = if keyed.contains(&c) {
             let key = host(b, "sort_image_key", &[Type::Ptr, Type::I64, Type::I64, Type::I64], Type::I64, gravity_abi::host_words!(crate::ops::sort::raw::sort_image_key(run, datum, slot_off, rec_off)));

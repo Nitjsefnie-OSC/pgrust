@@ -885,6 +885,7 @@ fn get_steps_using_prefix_recurse<'mcx>(
 ) -> PgResult<NodeList<'mcx>> {
     // C partprune.c:2542.
     stack_depth::check_stack_depth()?;
+    postgres_seams::check_for_interrupts::call()?;
     let mcx = run.mcx;
     let mut result = NodeList::nil();
     let cur_keyno = prefix[start].keyno;
@@ -967,6 +968,29 @@ enum PartClauseMatchStatus {
 
 fn part_coll_matches_expr_coll(partcoll: Oid, exprcoll: Oid) -> bool {
     partcoll == InvalidOid || partcoll == exprcoll
+}
+
+/// Whether comparison value `expr` may prune at `ctx.target`'s time; what a later time needs is noted in `ctx`.
+fn operand_usable<'mcx>(ctx: &mut GenCtx<'mcx>, expr: Node<'mcx>) -> PgResult<bool> {
+    if expr.node_tag() == NodeTag::T_Const {
+        return Ok(true);
+    }
+    if ctx.target == PartClauseTarget::Planner
+        || vars::contain_var_clause(expr)?
+        || clauses::contain_volatile_functions(expr)?
+    {
+        return Ok(false);
+    }
+    if contains_exec_param(expr)? {
+        ctx.has_exec_param = true;
+        return Ok(ctx.target == PartClauseTarget::Exec);
+    }
+    // A SubPlan's testexpr can be folded to a Const, exec Params and all; startup-time pruning has no plan state to run one.
+    if clauses::contain_subplans(expr)? {
+        return Ok(ctx.target == PartClauseTarget::Exec);
+    }
+    ctx.has_mutable_arg = true;
+    Ok(true)
 }
 
 // match_clause_to_partition_key (partprune.c).
@@ -1101,24 +1125,8 @@ fn match_clause_to_partition_key<'mcx>(
                 return Ok(PartClauseMatchStatus::Unsupported);
             }
 
-            if expr.node_tag() != NodeTag::T_Const {
-                if ctx.target == PartClauseTarget::Planner {
-                    return Ok(PartClauseMatchStatus::Unsupported);
-                }
-                if vars::contain_var_clause(expr)? {
-                    return Ok(PartClauseMatchStatus::Unsupported);
-                }
-                if clauses::contain_volatile_functions(expr)? {
-                    return Ok(PartClauseMatchStatus::Unsupported);
-                }
-                if contains_exec_param(expr)? {
-                    ctx.has_exec_param = true;
-                    if ctx.target != PartClauseTarget::Exec {
-                        return Ok(PartClauseMatchStatus::Unsupported);
-                    }
-                } else {
-                    ctx.has_mutable_arg = true;
-                }
+            if !operand_usable(ctx, expr)? {
+                return Ok(PartClauseMatchStatus::Unsupported);
             }
 
             if lsyscache::op_volatile(opno)? != PROVOLATILE_IMMUTABLE {
@@ -1211,24 +1219,8 @@ fn match_clause_to_partition_key<'mcx>(
             return Ok(PartClauseMatchStatus::Unsupported);
         }
 
-        if rightop.node_tag() != NodeTag::T_Const {
-            if ctx.target == PartClauseTarget::Planner {
-                return Ok(PartClauseMatchStatus::Unsupported);
-            }
-            if vars::contain_var_clause(rightop)? {
-                return Ok(PartClauseMatchStatus::Unsupported);
-            }
-            if clauses::contain_volatile_functions(rightop)? {
-                return Ok(PartClauseMatchStatus::Unsupported);
-            }
-            if contains_exec_param(rightop)? {
-                ctx.has_exec_param = true;
-                if ctx.target != PartClauseTarget::Exec {
-                    return Ok(PartClauseMatchStatus::Unsupported);
-                }
-            } else {
-                ctx.has_mutable_arg = true;
-            }
+        if !operand_usable(ctx, rightop)? {
+            return Ok(PartClauseMatchStatus::Unsupported);
         }
 
         if lsyscache::op_volatile(saop_op)? != PROVOLATILE_IMMUTABLE {
@@ -1731,4 +1723,43 @@ fn make_partitionedrel_pruneinfo<'mcx>(
     }
 
     Ok(pinfolist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types_nodes::primnodes::{SubLinkType, SubPlan};
+
+    // PostgreSQL 70ffc30: `NULL IN (SELECT ..)` keeps no exec Param once its testexpr is folded.
+    #[test]
+    fn a_subplan_prunes_only_while_running() {
+        let cx = mcx::MemoryContext::new("t");
+        let mcx = cx.mcx();
+        let mut ctx = GenCtx {
+            rel: RelId(0),
+            target: PartClauseTarget::Initial,
+            steps: NodeList::nil(),
+            has_mutable_op: false,
+            has_mutable_arg: false,
+            has_exec_param: false,
+            contradictory: false,
+            next_step_id: 0,
+            strategy: PARTITION_STRATEGY_LIST,
+            partnatts: 1,
+            partopfamily: PgVec::new_in(mcx),
+            partopcintype: PgVec::new_in(mcx),
+            partcollation: PgVec::new_in(mcx),
+            partsupfunc_oids: PgVec::new_in(mcx),
+            partkeys: PgVec::new_in(mcx),
+            has_default: false,
+        };
+        let mut plan = Node::build::<SubPlan>(mcx).unwrap();
+        plan.subLinkType = SubLinkType::ANY_SUBLINK;
+        plan.testexpr = Some(clauses::make_bool_const(mcx, false, true).unwrap());
+        let plan = plan.seal();
+        assert!(!operand_usable(&mut ctx, plan).unwrap());
+        assert!(!ctx.has_mutable_arg, "no initial steps for it");
+        ctx.target = PartClauseTarget::Exec;
+        assert!(operand_usable(&mut ctx, plan).unwrap());
+    }
 }

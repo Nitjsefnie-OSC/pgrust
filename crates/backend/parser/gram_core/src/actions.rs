@@ -12198,6 +12198,10 @@ fn expr_location_list(l: &NodeList<'_>) -> i32 {
 // caller builds error cursor positions, where a panic on an exotic ORDER BY
 // expression (e.g. CASE) would out-crash the real error.
 fn expr_location(n: Node<'_>) -> i32 {
+    // C raises "stack depth limit exceeded" here; a position is only looked for on the way to another error.
+    if stack_depth_core::stack_is_too_deep() {
+        return -1;
+    }
     if let Some(sb) = n.as_sort_by() {
         expr_location_opt(sb.node)
     } else if let Some(c) = n.as_a_const() {

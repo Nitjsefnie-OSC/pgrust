@@ -398,6 +398,10 @@ pub fn expr_location_list(list: &NodeList<'_>) -> ParseLoc {
 /// C `exprLocation` (nodeFuncs.c), full 18.3 arm coverage; unknown node
 /// types are C's default, -1.
 pub fn expr_location(node: Node<'_>) -> ParseLoc {
+    // C raises "stack depth limit exceeded" here; a position is only looked for on the way to another error.
+    if stack_depth_core::stack_is_too_deep() {
+        return -1;
+    }
     match node.node_tag() {
         NodeTag::T_Const => node.as_const().unwrap().location,
         NodeTag::T_Var => node.as_var().unwrap().location,

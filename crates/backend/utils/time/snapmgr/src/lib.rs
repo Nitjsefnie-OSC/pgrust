@@ -938,6 +938,22 @@ pub fn ExportSnapshot(snapshot: &Snapshot) -> PgResult<String> {
     }
 
     let children = xact_seams::xact_get_committed_children::call()?;
+    let max_subxids = procarray::GetMaxSnapshotSubxidCount();
+    let nsubxids = snapshot.subxcnt as usize + children.len();
+
+    // A recovery snapshot's subxip is exported whole (below), so refuse what no importer accepts: a
+    // snapshot imported before the standby's promotion, with many subtransactions committed since.
+    if snapshot.takenDuringRecovery && nsubxids > max_subxids {
+        return Err(ereport(ERROR)
+            .errcode(types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+            .errmsg(format!("cannot export snapshot with {nsubxids} running transaction IDs"))
+            .errdetail(format!(
+                "A snapshot taken during recovery is exported with every transaction ID that it treats as running, and at most {max_subxids} can be stored."
+            ))
+            .into_error()
+            .with_error_location(loc("ExportSnapshot"))
+            .into());
+    }
 
     let my_proc = lmgr_proc::GetPGProcByNumber(lmgr_proc::MyProc().expect("ExportSnapshot requires MyProc"));
     let proc_number = my_proc.vxid.procNumber.load(Relaxed);
@@ -977,13 +993,12 @@ pub fn ExportSnapshot(snapshot: &Snapshot) -> PgResult<String> {
         let _ = writeln!(w, "xip:{top_xid}");
     }
 
-    if snapshot.suboverflowed
-        || snapshot.subxcnt as usize + children.len() > procarray::GetMaxSnapshotSubxidCount()
-    {
-        let _ = writeln!(w, "sof:1");
-    } else {
-        let _ = writeln!(w, "sof:0");
-        let _ = writeln!(w, "sxcnt:{}", snapshot.subxcnt as usize + children.len());
+    // An overflowed subxip is left out, but not one taken in recovery: it holds the top-level XIDs too.
+    let suboverflowed = snapshot.suboverflowed || nsubxids > max_subxids;
+    let nsubxids = if suboverflowed && !snapshot.takenDuringRecovery { 0 } else { nsubxids };
+    let _ = writeln!(w, "sof:{}", suboverflowed as u32);
+    let _ = writeln!(w, "sxcnt:{nsubxids}");
+    if nsubxids > 0 {
         for xid in &snapshot.subxip[..snapshot.subxcnt as usize] {
             let _ = writeln!(w, "sxp:{xid}");
         }
@@ -1170,16 +1185,13 @@ pub fn ImportSnapshot(idstr: &str) -> PgResult<()> {
         xip.push(field("xip:")?.parse().map_err(|_| invalid())?);
     }
     let suboverflowed = field("sof:")?.parse::<i32>().map_err(|_| invalid())? != 0;
-    let mut subxip = Vec::new();
-    if !suboverflowed {
-        let sxcnt: usize = field("sxcnt:")?.parse().map_err(|_| invalid())?;
-        if sxcnt > procarray::GetMaxSnapshotSubxidCount() {
-            return Err(invalid());
-        }
-        ::mcx::std_vec_reserve("ImportSnapshot", &mut subxip, sxcnt)?;
-        for _ in 0..sxcnt {
-            subxip.push(field("sxp:")?.parse().map_err(|_| invalid())?);
-        }
+    let sxcnt: usize = field("sxcnt:")?.parse().map_err(|_| invalid())?;
+    if sxcnt > procarray::GetMaxSnapshotSubxidCount() {
+        return Err(invalid());
+    }
+    let mut subxip = ::mcx::std_vec_with_capacity("ImportSnapshot", sxcnt)?;
+    for _ in 0..sxcnt {
+        subxip.push(field("sxp:")?.parse().map_err(|_| invalid())?);
     }
     let taken_during_recovery = field("rec:")?.parse::<i32>().map_err(|_| invalid())? != 0;
 

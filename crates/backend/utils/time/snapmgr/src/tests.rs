@@ -524,6 +524,35 @@ fn export_snapshot_and_eoxact_unlink_are_fd_routed() {
 }
 
 #[test]
+fn export_of_an_overflowed_recovery_snapshot_keeps_subxip() {
+    let _g = test_lock();
+    my_backend();
+    let root = scratch_dir("snapexportrec");
+    let _cwd = enter_dir(&root);
+    vfs_mkdir("pg_snapshots");
+
+    let export = |recovery: bool| {
+        let snap = RestoreSnapshot(&SerializedSnapshot {
+            xmin: 100,
+            xmax: 110,
+            xip: Vec::new(),
+            subxip: vec![101, 103],
+            suboverflowed: true,
+            takenDuringRecovery: recovery,
+            curcid: 0,
+            vistest: GlobalVisStateHandle::new(0),
+        });
+        let name = ExportSnapshot(&snap).unwrap();
+        String::from_utf8(vfs_read_file(&format!("pg_snapshots/{name}"))).unwrap()
+    };
+    let text = export(true);
+    assert!(text.contains("sof:1\nsxcnt:2\nsxp:101\nsxp:103\nrec:1\n"), "{text}");
+    let text = export(false);
+    assert!(text.contains("sof:1\nsxcnt:0\nrec:0\n"), "{text}");
+    end_xact();
+}
+
+#[test]
 fn import_snapshot_missing_file_is_fd_routed() {
     let _g = test_lock();
     my_backend();

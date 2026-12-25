@@ -858,6 +858,7 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
         open.desc.parallel = gravity_program::Parallel::Ineligible { site, reason: gravity_program::Reason::SortedSource };
         let win = WindowDesc { winref: w.winref, partition, order, frame, functions, natts: natts as u16, run_condition: &w.runCondition, top: w.topWindow, tlist: &plan.targetlist, plan: w, volatile_args: false, volatile_proj: false, whole: false, arms_capped: false, capped: None };
         open.push(Op::Running(running::RunningDesc { win, part, whole }));
+        fires::fire("win.running"); // shapecheck fire signal
         ops::project(&mut open, tlist);
         b.graph.note(k);
         return Ok(open);

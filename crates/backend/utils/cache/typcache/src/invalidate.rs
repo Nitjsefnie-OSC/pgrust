@@ -1,7 +1,4 @@
-use std::rc::Rc;
-
 use datum::Datum;
-use mcx::PgHashMap;
 use types_core::{InvalidOid, Oid};
 
 use crate::{
@@ -11,55 +8,23 @@ use crate::{
 };
 use lsyscache::{TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN};
 
-pub(crate) fn insert_rel_type_cache_if_needed(
-    rel_map: &mut PgHashMap<'static, Oid, Oid>,
-    e: &TypeCacheEntry,
-) {
+pub(crate) fn insert_rel_type_cache_if_needed(e: &TypeCacheEntry) {
     if e.typtype() != TYPTYPE_COMPOSITE {
         return;
     }
     debug_assert!(e.typrelid() != InvalidOid);
-    if e.flags_raw() & (TCFLAGS_HAVE_PG_TYPE_DATA | TCFLAGS_OPERATOR_FLAGS) != 0
-        || e.tupdesc_is_some()
-    {
-        rel_map.insert(e.typrelid(), e.type_id);
-    }
-}
-
-fn delete_rel_type_cache_if_needed(
-    rel_map: &mut PgHashMap<'static, Oid, Oid>,
-    e: &TypeCacheEntry,
-) {
-    if e.typtype() != TYPTYPE_COMPOSITE {
-        return;
-    }
-    debug_assert!(e.typrelid() != InvalidOid);
-    if e.flags_raw() & (TCFLAGS_HAVE_PG_TYPE_DATA | TCFLAGS_OPERATOR_FLAGS) == 0
-        && !e.tupdesc_is_some()
-    {
-        rel_map.remove(&e.typrelid());
-    }
+    with_state(|st| st.rel_id_to_type_id.insert(e.typrelid(), e.type_id));
 }
 
 // C's InvalidateCompositeTypeCacheEntry: drop the cached tupdesc (our Rc pin
 // is the tdrefcount; outstanding caller clones keep the old descriptor
 // alive), mark tupDesc_identifier stale, and reset the operator flags.
-fn invalidate_composite_entry(
-    rel_map: &mut PgHashMap<'static, Oid, Oid>,
-    e: &Rc<TypeCacheEntry>,
-) {
+fn invalidate_composite_entry(e: &TypeCacheEntry) {
     debug_assert!(e.typtype() == TYPTYPE_COMPOSITE && e.typrelid() != InvalidOid);
-    let had_tupdesc_or_opclass =
-        e.tupdesc_is_some() || e.flags_raw() & TCFLAGS_OPERATOR_FLAGS != 0;
     e.clear_tupdesc();
     // Reset equality/comparison/hashing validity information.
     e.clear_flags(TCFLAGS_OPERATOR_FLAGS);
     e.set_ready(compute_ready(e));
-    // C: delete_rel_type_cache_if_needed() only if we actually cleared
-    // something.
-    if had_tupdesc_or_opclass {
-        delete_rel_type_cache_if_needed(rel_map, e);
-    }
 }
 
 pub(crate) fn TypeCacheRelCallback(_arg: Datum, relid: Oid) {
@@ -69,11 +34,11 @@ pub(crate) fn TypeCacheRelCallback(_arg: Datum, relid: Oid) {
             st;
         if relid != InvalidOid {
             if let Some(typid) = rel_id_to_type_id.get(&relid).copied() {
+                // a stale map entry (a reused OID) names another relation's type
                 if let Some(e) = type_cache.get(&typid) {
-                    debug_assert_eq!(e.typtype(), TYPTYPE_COMPOSITE);
-                    debug_assert_eq!(relid, e.typrelid());
-                    let e = Rc::clone(e);
-                    invalidate_composite_entry(rel_id_to_type_id, &e);
+                    if e.typtype() == TYPTYPE_COMPOSITE && e.typrelid() == relid {
+                        invalidate_composite_entry(e);
+                    }
                 }
             }
             let mut t = *first_domain_type_entry;
@@ -88,7 +53,7 @@ pub(crate) fn TypeCacheRelCallback(_arg: Datum, relid: Oid) {
         } else {
             for e in type_cache.values() {
                 if e.typtype() == TYPTYPE_COMPOSITE {
-                    invalidate_composite_entry(rel_id_to_type_id, e);
+                    invalidate_composite_entry(e);
                 } else if e.typtype() == TYPTYPE_DOMAIN
                     && e.flags_raw() & TCFLAGS_DOMAIN_BASE_IS_COMPOSITE != 0
                 {
@@ -102,33 +67,24 @@ pub(crate) fn TypeCacheRelCallback(_arg: Datum, relid: Oid) {
 
 pub(crate) fn TypeCacheTypCallback(_arg: Datum, _cacheid: i32, hashvalue: u32) {
     with_state(|st| {
-        let TypCacheState { type_cache, rel_id_to_type_id, .. } = st;
+        let TypCacheState { type_cache, .. } = st;
         // C scans by hashvalue bucket (hash_seq_init_with_hash_value); the
         // full-map compare is equivalent and typcache stays small (DDL-rare).
         for e in type_cache.values() {
             if hashvalue != 0 && e.type_id_hash != hashvalue {
                 continue;
             }
-            let had_pg_type_data = e.flags_raw() & TCFLAGS_HAVE_PG_TYPE_DATA != 0;
             e.clear_flags(TCFLAGS_HAVE_PG_TYPE_DATA | TCFLAGS_CHECKED_DOMAIN_CONSTRAINTS);
             e.set_ready(compute_ready(e));
-            if had_pg_type_data {
-                delete_rel_type_cache_if_needed(rel_id_to_type_id, e);
-            }
         }
     });
 }
 
 pub(crate) fn TypeCacheOpcCallback(_arg: Datum, _cacheid: i32, _hashvalue: u32) {
     with_state(|st| {
-        let TypCacheState { type_cache, rel_id_to_type_id, .. } = st;
-        for e in type_cache.values() {
-            let had_opclass = e.flags_raw() & TCFLAGS_OPERATOR_FLAGS != 0;
+        for e in st.type_cache.values() {
             e.clear_flags(TCFLAGS_OPERATOR_FLAGS);
             e.set_ready(compute_ready(e));
-            if had_opclass {
-                delete_rel_type_cache_if_needed(rel_id_to_type_id, e);
-            }
         }
     });
 }
@@ -146,22 +102,7 @@ pub(crate) fn TypeCacheConstrCallback(_arg: Datum, _cacheid: i32, _hashvalue: u3
     });
 }
 
-fn finalize_in_progress_typentries() {
-    with_state(|st| {
-        let TypCacheState { type_cache, rel_id_to_type_id, in_progress, .. } = st;
-        for &t in in_progress.iter() {
-            if let Some(e) = type_cache.get(&t) {
-                insert_rel_type_cache_if_needed(rel_id_to_type_id, e);
-            }
-        }
-        in_progress.clear();
-    });
-}
+// Nothing to clean up since 18.7; C keeps both for its ABI, here xact's seams call them.
+pub fn AtEOXact_TypeCache() {}
 
-pub fn AtEOXact_TypeCache() {
-    finalize_in_progress_typentries();
-}
-
-pub fn AtEOSubXact_TypeCache() {
-    finalize_in_progress_typentries();
-}
+pub fn AtEOSubXact_TypeCache() {}

@@ -17,7 +17,7 @@ use lsyscache::{
     BTLessStrategyNumber, HTEqualStrategyNumber, HASH_AM_OID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
     TYPTYPE_MULTIRANGE, TYPTYPE_RANGE,
 };
-use mcx::{Mcx, PgHashMap, PgVec};
+use mcx::{Mcx, PgHashMap};
 use syscache_seams::PgTypeTypcacheShape;
 use types_core::{InvalidOid, Oid, BTREE_AM_OID};
 use types_error::{PgError, PgResult, ERRCODE_UNDEFINED_OBJECT};
@@ -372,9 +372,9 @@ pub(crate) struct TypCacheState {
     #[allow(dead_code)]
     pub(crate) mcx: Mcx<'static>,
     pub(crate) type_cache: PgHashMap<'static, Oid, Rc<TypeCacheEntry>>,
+    // Never deleted from (CVE-2026-120144): a reader checks that the entry still matches its type.
     pub(crate) rel_id_to_type_id: PgHashMap<'static, Oid, Oid>,
     pub(crate) first_domain_type_entry: Oid,
-    pub(crate) in_progress: PgVec<'static, Oid>,
     pub(crate) callbacks_registered: bool,
     // C's RecordCacheArray/SharedRecordTypmodRegistry: anonymous rowtypes
     // registered by typmod index. A parallel worker installs the leader's
@@ -421,7 +421,6 @@ fn new_state() -> ManuallyDrop<TypCacheState> {
         type_cache: PgHashMap::with_capacity_in(64, mcx),
         rel_id_to_type_id: PgHashMap::with_capacity_in(64, mcx),
         first_domain_type_entry: InvalidOid,
-        in_progress: PgVec::new_in(mcx),
         callbacks_registered: false,
         record_registry: Default::default(),
         // typcache.c:313: starts at INVALID_TUPLEDESC_IDENTIFIER so
@@ -437,8 +436,7 @@ pub fn rel_inval_count() -> u64 {
 
 /// lookup_type_cache (typcache.c). The pin is C's returned `TypeCacheEntry *`.
 ///
-/// Warm-hit divergence: C re-walks every per-flag "checked?" branch (and
-/// pushes/pops in_progress_list) on every call; here `ready` caches the union
+/// Warm-hit divergence: C re-walks every per-flag "checked?" branch on every call; here `ready` caches the union
 /// of satisfiable request bits, so a warm hit is one hash probe + one mask
 /// test. `ready` shrinks in the inval callbacks in lockstep with TCFLAGS, and
 /// the slow path is a faithful transcription of C's fill.
@@ -539,6 +537,8 @@ fn copy_pg_type_fields(e: &TypeCacheEntry, t: &PgTypeTypcacheShape) {
     e.typelem.set(t.typelem);
     e.typarray.set(t.typarray);
     e.typcollation.set(t.typcollation);
+    // before the flag: from here on an invalidation of the relation finds the type
+    invalidate::insert_rel_type_cache_if_needed(e);
     e.set_flags(TCFLAGS_HAVE_PG_TYPE_DATA);
 }
 
@@ -564,18 +564,8 @@ fn lookup_type_cache_slow(type_id: Oid, mut flags: i32) -> PgResult<Rc<TypeCache
             invalidate::TypeCacheConstrCallback,
             datum::Datum::from_oid(InvalidOid),
         )?;
-        with_state(|st| {
-            st.callbacks_registered = true;
-            st.in_progress.reserve(4);
-        });
+        with_state(|st| st.callbacks_registered = true);
     }
-
-    // On an ereport path the pushed slot stays for
-    // finalize_in_progress_typentries (AtEOXact/AtEOSubXact), as in C.
-    let in_progress_offset = with_state(|st| {
-        st.in_progress.push(type_id);
-        st.in_progress.len() - 1
-    });
 
     let entry = match with_state(|st| st.type_cache.get(&type_id).map(Rc::clone)) {
         Some(e) => {
@@ -604,16 +594,6 @@ fn lookup_type_cache_slow(type_id: Oid, mut flags: i32) -> PgResult<Rc<TypeCache
 
     fill_entry(&entry, &mut flags)?;
     entry.ready.set(compute_ready(&entry));
-
-    with_state(|st| {
-        debug_assert_eq!(in_progress_offset + 1, st.in_progress.len());
-        st.in_progress.pop();
-    });
-
-    with_state(|st| {
-        let TypCacheState { rel_id_to_type_id, .. } = st;
-        invalidate::insert_rel_type_cache_if_needed(rel_id_to_type_id, &entry);
-    });
 
     Ok(entry)
 }

@@ -469,9 +469,6 @@ fn missing_and_shell_types_ereport() {
     assert!(err.message().contains("type with OID 424242 does not exist"));
     let err = lookup_type_cache(SHELL_OID, 0).unwrap_err();
     assert!(err.message().contains("type \"shell\" is only a shell"));
-    // The failed lookups left in_progress slots; eoxact cleanup drains them.
-    AtEOXact_TypeCache();
-    with_state(|st| assert!(st.in_progress.is_empty()));
 }
 
 #[test]
@@ -535,7 +532,22 @@ fn composite_entry_maintains_rel_map() {
         82,
         COMPOSITE_OID.wrapping_mul(0x9e3779b1),
     );
-    with_state(|st| assert_eq!(st.rel_id_to_type_id.get(&COMPOSITE_REL), None));
+    // CVE-2026-120144: an invalidation never takes the entry away; a stale one is skipped.
+    with_state(|st| assert_eq!(st.rel_id_to_type_id.get(&COMPOSITE_REL), Some(&COMPOSITE_OID)));
+    let i = lookup_type_cache(INT4OID, 0).unwrap();
+    with_state(|st| st.rel_id_to_type_id.insert(COMPOSITE_REL + 1, INT4OID));
+    invalidate::TypeCacheRelCallback(Datum::from_oid(InvalidOid), COMPOSITE_REL + 1);
+    assert_ne!(i.flags_raw() & TCFLAGS_HAVE_PG_TYPE_DATA, 0);
+}
+
+// CVE-2026-120144: the relation's invalidation arrives while the type's first lookup still runs.
+#[test]
+fn inval_during_a_lookup_finds_the_type() {
+    install();
+    let t = load_pg_type_row(COMPOSITE_OID).unwrap();
+    let e = TypeCacheEntry::new(COMPOSITE_OID, 0);
+    copy_pg_type_fields(&e, &t);
+    with_state(|st| assert_eq!(st.rel_id_to_type_id.get(&COMPOSITE_REL), Some(&COMPOSITE_OID)));
 }
 
 // C: lookup_type_cache(TYPECACHE_TUPDESC) -> load_typcache_tupdesc. One
@@ -586,8 +598,7 @@ fn relcache_inval_resets_composite_tupdesc() {
     assert_eq!(e.tupdesc_identifier(), 0);
     // The held pin still reads the old descriptor (C's tdrefcount survival).
     assert_eq!(held.natts, 2);
-    // pg_type data is still cached, so the rel map entry stays (C's
-    // delete_rel_type_cache_if_needed keeps it while any info remains).
+    // The rel map entry stays (C never deletes one).
     with_state(|st| assert_eq!(st.rel_id_to_type_id.get(&COMPOSITE_REL), Some(&COMPOSITE_OID)));
 
     let e2 = lookup_type_cache(COMPOSITE_OID, TYPECACHE_TUPDESC).unwrap();

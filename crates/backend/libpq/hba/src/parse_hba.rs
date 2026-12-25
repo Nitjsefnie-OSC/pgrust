@@ -624,7 +624,7 @@ pub fn parse_hba_line(
 // must be permitted by oauth_validator_libraries; with the option unset and
 // exactly one library listed, that library is the validator. Returns
 // Some(err_msg) on failure (C's *err_msg + false).
-fn check_oauth_validator(
+pub fn check_oauth_validator(
     hbaline: &mut HbaLine,
     elevel: ErrorLevel,
 ) -> PgResult<Option<String>> {
@@ -659,8 +659,9 @@ fn check_oauth_validator(
     }
 
     let elemlist: Vec<String> = match pg_string::split_directories_string(&libraries, b',') {
-        Ok(list) => list.iter().map(|s| pg_path::canonicalize_path(s)).collect(),
-        Err(()) => {
+        // A quoted empty string is no validator name.
+        Ok(list) if !list.iter().any(|s| s.is_empty()) => list.iter().map(|s| pg_path::canonicalize_path(s)).collect(),
+        _ => {
             // syntax error in list
             let msg =
                 "invalid list syntax in parameter \"oauth_validator_libraries\"".to_string();
@@ -671,6 +672,17 @@ fn check_oauth_validator(
             return Ok(Some(msg));
         }
     };
+
+    // Whitespace only: no name at all.
+    if elemlist.is_empty() {
+        let msg = "oauth_validator_libraries must be set for authentication method oauth".to_string();
+        elog::ereport(elevel)
+            .errcode(ERRCODE_CONFIG_FILE_ERROR)
+            .errmsg(msg.clone())
+            .errcontext_msg(errcontext(line_num, &file_name))
+            .finish(oloc(831))?;
+        return Ok(Some(msg));
+    }
 
     let Some(validator) = &hbaline.oauth_validator else {
         if elemlist.len() == 1 {

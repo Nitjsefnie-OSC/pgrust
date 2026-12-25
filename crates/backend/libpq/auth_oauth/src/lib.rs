@@ -163,6 +163,14 @@ impl SaslMech for OAuthMech {
             .as_deref()
             .expect("oauth_validator established by check_oauth_validator");
 
+        // The HBA lines may predate a failed reload: check the allowlist again (details to the log only).
+        if hba::check_oauth_validator(&mut hba.clone(), types_error::COMMERROR)?.is_some() {
+            ereport(ERROR)
+                .errcode(types_error::ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION)
+                .errmsg(format!("OAuth bearer authentication failed for user \"{}\"", port.user_name.as_deref().unwrap_or_default()))
+                .finish(loc(130, "oauth_init"))?;
+        }
+
         Ok(OauthCtx {
             state: OauthState::Init,
             issuer: hba.oauth_issuer.clone(),

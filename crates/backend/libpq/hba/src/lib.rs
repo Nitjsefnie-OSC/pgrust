@@ -34,7 +34,7 @@ use types_error::{ErrorLevel, ErrorLocation, PgResult, SqlState, ERRCODE_CONFIG_
 use types_startup::{AuthToken, HbaLine, ParsedAuthLines, Port};
 
 pub use check::{check_hba, HbaMatch, RemoteHostname};
-pub use parse_hba::parse_hba_line;
+pub use parse_hba::{check_oauth_validator, parse_hba_line};
 pub use parse_ident::{check_ident_usermap, parse_ident_line};
 pub use token::{free_auth_file, open_auth_file, pg_isblank, FileHandle};
 pub use tokenize::tokenize_auth_file;

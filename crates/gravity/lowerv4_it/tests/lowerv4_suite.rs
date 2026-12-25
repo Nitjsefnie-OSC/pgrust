@@ -191,3 +191,5 @@ mod t_subplan_m8_subhash_lazy_consumes;
 mod t_topn_dc04_group_top_region;
 #[path = "../../lowerv4/tests/window_dropped_row.rs"]
 mod t_window_dropped_row;
+#[path = "../../lowerv4/tests/window_running.rs"]
+mod t_window_running;

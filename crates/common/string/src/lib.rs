@@ -192,12 +192,12 @@ pub struct Strtoint {
     pub errno: Option<StrtoErrno>,
 }
 
-/// C: `strtoint(str, &endptr, base)` (src/common/string.c:50) — "just like
-/// strtol, but returns int not long": `val = strtol(...); if (val != (int)
-/// val) errno = ERANGE; return (int) val;`.
+/// C: `strtoint(str, &endptr, base)` (src/common/string.c): strtol clamped to
+/// INT_MIN..INT_MAX, with ERANGE when the long did not fit.
 pub fn strtoint(s: &[u8], base: i32) -> Strtoint {
     let r = strtol(s, base);
-    let value = r.value as i32;
+    // Out of range clamps, so the sign still tells the direction.
+    let value = r.value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let errno = if i64::from(value) != r.value { Some(StrtoErrno::Erange) } else { r.errno };
     Strtoint { value, consumed: r.consumed, errno }
 }
@@ -826,11 +826,11 @@ mod tests {
 
         assert_eq!(strtoint(b"2147483647", 10), ok(i32::MAX, 10));
         assert_eq!(strtoint(b"-2147483648", 10), ok(i32::MIN, 11));
-        assert_eq!(strtoint(b"2147483648", 10), erange(i32::MIN, 10));
-        assert_eq!(strtoint(b"-2147483649", 10), erange(i32::MAX, 11));
-        assert_eq!(strtoint(b"4294967297", 10), erange(1, 10));
-        // strtol's own ERANGE (LONG_MAX) truncates to -1 and stays ERANGE.
-        assert_eq!(strtoint(b"9223372036854775808", 10), erange(-1, 19));
+        assert_eq!(strtoint(b"2147483648", 10), erange(i32::MAX, 10));
+        assert_eq!(strtoint(b"-2147483649", 10), erange(i32::MIN, 11));
+        assert_eq!(strtoint(b"4294967297", 10), erange(i32::MAX, 10));
+        // strtol's own ERANGE (LONG_MAX) clamps too.
+        assert_eq!(strtoint(b"9223372036854775808", 10), erange(i32::MAX, 19));
 
         assert_eq!(strtoint(b"7f", 16), ok(127, 2));
         assert_eq!(strtoint(b"0x7f", 0), ok(127, 4));

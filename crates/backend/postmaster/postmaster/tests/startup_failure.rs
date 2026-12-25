@@ -184,6 +184,25 @@ fn a_run_leaves_nothing_behind() {
     assert!(!dir.exists(), "{} left behind", dir.display());
 }
 
+/// The same while the postmaster restarts after a crash (fatal_error is set):
+/// handle_child_crash does nothing then, and PM_STARTUP must be left all the same.
+#[test]
+fn startup_failure_during_a_crash_restart() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "startup_failure_in_pm_startup_waits_for_live_children", "--nocapture"])
+        .env(AFTER_CRASH, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const AFTER_CRASH: &str = "PGRUST_TEST_STARTUP_AFTER_CRASH";
+
 #[test]
 fn startup_failure_in_pm_startup_waits_for_live_children() {
     let _dir = full_ipci_bringup();
@@ -223,6 +242,7 @@ fn startup_failure_in_pm_startup_waits_for_live_children() {
 
     with_pm(|pm| {
         pm.pm_state = PMState::PM_STARTUP;
+        pm.fatal_error = std::env::var_os(AFTER_CRASH).is_some();
         pm.startup_status = StartupStatusEnum::Running;
         pm.startup = Some(PmChild {
             child_slot: startup_slot,

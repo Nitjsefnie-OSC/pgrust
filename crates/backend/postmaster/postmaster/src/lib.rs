@@ -747,7 +747,27 @@ pub fn process_pm_child_exit() -> PgResult<()> {
                 } else {
                     with_pm(|pm| pm.startup_status = StartupStatusEnum::Crashed);
                 }
-                handle_child_crash("startup process", pid, exitstatus)?;
+                // A restart after a crash that fails too: handle_child_crash does nothing under fatal_error and
+                // would leave PM_STARTUP for ever. With startup_status Crashed the postmaster exits.
+                if with_pm(|pm| {
+                    pm.startup_status == StartupStatusEnum::Crashed
+                        && pm.fatal_error
+                        && pm.shutdown != ImmediateShutdown
+                }) {
+                    // act, then log: see handle_child_crash
+                    let exit_line = child_exit_report(LOG, "startup process", pid, exitstatus);
+                    let quit = statemachine::HandleFatalError(pmsignal::QuitSignalReason::PMQUIT_FOR_CRASH, true);
+                    exit_line();
+                    report(
+                        LOG,
+                        "aborting startup due to startup process failure".into(),
+                        2321,
+                        "process_pm_child_exit",
+                    );
+                    quit?;
+                } else {
+                    handle_child_crash("startup process", pid, exitstatus)?;
+                }
                 continue;
             }
 

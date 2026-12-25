@@ -885,7 +885,7 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
             let old_id = working.remove(i);
             // ours: a relation sorted early reads the path it may displace (`sort_early_for_row_goal`)
             if !matches!(run.root.path(new_id), PathNode::SortPath(s) if s.subpath == Some(old_id)) {
-                recycle_path(run, old_id);
+                recycle_path(run, rel_id, old_id);
             }
         } else {
             // working[i] is the path compared above (nothing was removed)
@@ -907,7 +907,7 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
         let at = insert_at.min(working.len());
         working.insert(at, new_id);
     } else {
-        recycle_path(run, new_id);
+        recycle_path(run, rel_id, new_id);
     }
     run.root.rel_mut(rel_id).pathlist = working;
     new_id
@@ -915,8 +915,15 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
 
 // pathnode.c:635/668: IndexPaths are kept because BitmapHeapPaths may still
 // reference them.
-fn recycle_path(run: &mut PlannerRun<'_>, id: PathId) {
+fn recycle_path(run: &mut PlannerRun<'_>, rel_id: RelId, id: PathId) {
     if !matches!(run.root.path(id), PathNode::IndexPath(_)) {
+        free_own_path(run, rel_id, id);
+    }
+}
+
+/// A path made for another relation may still stand in that relation's lists, or below a Gather (PostgreSQL eb65ce2).
+fn free_own_path(run: &mut PlannerRun<'_>, rel_id: RelId, id: PathId) {
+    if run.root.path(id).base().parent == rel_id {
         run.root.free_path(id);
     }
 }
@@ -1450,7 +1457,7 @@ pub fn add_partial_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id:
 
         if remove_old {
             let old_id = working.remove(i);
-            run.root.free_path(old_id);
+            free_own_path(run, rel_id, old_id);
         } else {
             if new_path.total_cost >= old_path.total_cost {
                 insert_at = i + 1;
@@ -1467,7 +1474,7 @@ pub fn add_partial_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id:
         let at = insert_at.min(working.len());
         working.insert(at, new_id);
     } else {
-        run.root.free_path(new_id);
+        free_own_path(run, rel_id, new_id);
     }
     run.root.rel_mut(rel_id).partial_pathlist = working;
 }

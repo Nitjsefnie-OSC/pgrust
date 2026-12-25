@@ -756,6 +756,111 @@ pub fn surrogate_of(unit: Unit, ts: i64) -> i64 {
     }
 }
 
+/// PostgreSQL's `END_TIMESTAMP` (294277-01-01), the first word past the range.
+const END_TS: i64 = 9_223_371_331_200_000_000;
+/// The largest constant added to a timestamp here: a finite timestamp plus it either stays in 64 bits or wraps below
+/// `MIN_TS`, so one compare finds every sum outside the range.
+const MAX_SHIFT: i64 = 1 << 61;
+
+pub(super) fn span_name(name: &str) -> bool {
+    matches!(name, "timestamp_bin" | "timestamptz_bin") || shift_name(name).is_some()
+}
+
+/// `timestamp + interval` (`false`) or `timestamp - interval` (`true`), with or without a time zone.
+fn shift_name(name: &str) -> Option<bool> {
+    match name {
+        "timestamp_pl_interval" | "timestamptz_pl_interval" => Some(false),
+        "timestamp_mi_interval" | "timestamptz_mi_interval" => Some(true),
+        _ => None,
+    }
+}
+
+/// A timestamp function whose interval is a constant of plain microseconds: no calendar and no time zone enters it.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Span {
+    /// `date_bin(stride, ts, origin)`: `ts` floored to `base + k * stride`, `base` the origin's grid point at or below
+    /// `MIN_TS`; past `last`, `ts - origin` leaves 64 bits (PostgreSQL's "interval out of range").
+    Bin { stride: i64, base: i64, last: i64 },
+    /// `ts + by`.
+    Shift { by: i64 },
+}
+
+/// The `(time, day, month)` of argument `i`, a non-null interval constant.
+fn const_interval(p: &Program<'_>, call: &Call, i: usize) -> Option<(i64, i32, i32)> {
+    let ExprNode::Const(c) = &p.nodes[p.kids[call.args.start as usize + i].0 as usize] else { return None };
+    if c.is_null() {
+        return None;
+    }
+    crate::percode::with_const_bytes(c, &mut |b| {
+        Some((i64::from_ne_bytes(b.get(..8)?.try_into().ok()?), i32::from_ne_bytes(b.get(8..12)?.try_into().ok()?), i32::from_ne_bytes(b.get(12..16)?.try_into().ok()?)))
+    })
+}
+
+impl Span {
+    /// The site's form; `None` keeps the call (a month, a day whose length the time zone decides, an argument that is no
+    /// constant, a constant PostgreSQL raises for, an infinity).
+    pub(super) fn of(p: &Program<'_>, call: &Call) -> Option<Span> {
+        let name = gravity_fn::row_of(call.funcid)?.name;
+        if let Some(minus) = shift_name(name) {
+            let (time, 0, 0) = const_interval(p, call, 1).filter(|_| call.nargs == 2)? else { return None };
+            let by = if minus { time.checked_neg()? } else { time };
+            return (-MAX_SHIFT..=MAX_SHIFT).contains(&by).then_some(Span::Shift { by });
+        }
+        let (time, day, 0) = const_interval(p, call, 0).filter(|_| call.nargs == 3)? else { return None };
+        let stride = (day as i64).checked_mul(USECS_PER_DAY)?.checked_add(time)?;
+        let ExprNode::Const(c) = &p.nodes[p.kids[call.args.start as usize + 2].0 as usize] else { return None };
+        if c.is_null() {
+            return None;
+        }
+        let origin = crate::percode::with_const_bytes(c, &mut |b| Some(i64::from_ne_bytes(b.try_into().ok()?)))?;
+        let k = stride.trailing_zeros();
+        if stride <= 0 || !(MIN_TS..END_TS).contains(&origin) || MIN_TS.checked_sub(origin).is_none() || (stride >> k != 1 && magic_hi((stride >> k) as u64, 64 - k).is_none()) {
+            return None;
+        }
+        let base = MIN_TS.checked_sub((MIN_TS - origin).rem_euclid(stride))?;
+        // the biased word `ts - base` stays in 64 bits
+        ((END_TS as i128 - base as i128) < 1 << 64).then_some(Span::Bin { stride, base, last: i64::MAX.saturating_add(origin) })
+    }
+
+    pub(super) fn emit(self, b: &mut FunctionBuilder<'_>, a: &[Value]) -> Out {
+        let mut dt = Dt { b, wide: false };
+        match self {
+            Span::Shift { by } => {
+                let ts = a[0];
+                let finite = dt.finite(ts);
+                let t = dt.addk(ts, by);
+                let x = dt.addk(t, MIN_TS.wrapping_neg());
+                let range = dt.k(END_TS.wrapping_sub(MIN_TS));
+                let out = dt.b.icmp(IntCond::Uge, x, range);
+                let bad = dt.b.int_bin(IntBinOp::And, finite, out);
+                let err = super::raise(dt.b, bad, gravity_abi::status::raise::TS_RANGE);
+                Out { value: dt.b.select(finite, t, ts), err }
+            }
+            Span::Bin { stride, base, last } => {
+                let ts = a[1];
+                let finite = dt.finite(ts);
+                let x = dt.addk(ts, base.wrapping_neg());
+                let q = dt.udiv64(x, stride as u64);
+                let qd = dt.mulk(q, stride);
+                let r = dt.sub(x, qd);
+                let t = dt.sub(ts, r);
+                let min = dt.k(MIN_TS);
+                let low = dt.b.icmp(IntCond::Slt, t, min);
+                let bad = dt.b.int_bin(IntBinOp::And, finite, low);
+                let mut err = super::raise(dt.b, bad, gravity_abi::status::raise::TS_RANGE);
+                if last < END_TS - 1 {
+                    let last = dt.k(last);
+                    let past = dt.b.icmp(IntCond::Sgt, ts, last);
+                    let bad = dt.b.int_bin(IntBinOp::And, finite, past);
+                    let over = super::raise(dt.b, bad, gravity_abi::status::raise::INTERVAL_RANGE);
+                    err = dt.b.int_bin(IntBinOp::Or, err, over);
+                }
+                Out { value: dt.b.select(finite, t, ts), err }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{magic, magic_hi, MIN_TS, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC};

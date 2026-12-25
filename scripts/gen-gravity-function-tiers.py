@@ -283,6 +283,7 @@ CATALOG_CRATES = {'lsyscache', 'syscache', 'syscache_seams', 'typcache', 'typcac
 
 OPEN_CODED = set('''
 extract_timestamp extract_date timestamp_part timestamp_trunc
+timestamp_bin timestamptz_bin timestamp_pl_interval timestamp_mi_interval timestamptz_pl_interval timestamptz_mi_interval
 int2pl int2mi int2mul int2div int4pl int4mi int4mul int4div int8pl int8mi int8mul int8div int24pl int24mi int24mul
 int24div int42pl int42mi int42mul int42div int48pl int48mi int48mul int48div int84pl int84mi int84mul int84div
 int28pl int28mi int28mul int28div int82pl int82mi int82mul int82div int2mod int4mod int8mod int2um int4um int8um

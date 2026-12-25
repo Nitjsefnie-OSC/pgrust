@@ -76,6 +76,8 @@ enum Form {
     DateMi,
     /// `extract` / `date_part` / `date_trunc` over a timestamp (`datetime.rs`); the site's constant unit decides.
     DateTime,
+    /// `date_bin` and `timestamp + / - interval` by a constant interval of plain microseconds (`datetime.rs` `Span`).
+    Span,
 }
 
 fn cmp_of(s: &str) -> Option<Cmp> {
@@ -187,6 +189,9 @@ fn form(name: &str) -> Option<Form> {
     if datetime_name(name) {
         return Some(Form::DateTime);
     }
+    if datetime::span_name(name) {
+        return Some(Form::Span);
+    }
     if let Some(rest) = name.strip_prefix("timestamp_") {
         return match rest {
             "cmp" => Some(Form::IntBtCmp),
@@ -227,6 +232,7 @@ fn datetime_name(name: &str) -> bool {
 pub fn is_prim(p: &Program<'_>, call: &Call, word_root: bool) -> bool {
     match form_of(call.funcid) {
         Some(Form::DateTime) => datetime::form_of(p, call, gravity_fn::row_of(call.funcid).map_or("", |r| r.name), word_root).is_some(),
+        Some(Form::Span) => datetime::Span::of(p, call).is_some(),
         Some(_) => true,
         None => false,
     }
@@ -237,6 +243,9 @@ pub fn emit_ext(b: &mut FunctionBuilder<'_>, p: &Program<'_>, call: &Call, a: &[
     if matches!(form_of(call.funcid), Some(Form::DateTime)) {
         let f = datetime::form_of(p, call, gravity_fn::row_of(call.funcid).map_or("", |r| r.name), word_root)?;
         return Some(datetime::emit(b, f, a[1]));
+    }
+    if matches!(form_of(call.funcid), Some(Form::Span)) {
+        return Some((datetime::Span::of(p, call)?.emit(b, a), None));
     }
     emit(b, call.funcid, a).map(|o| (o, None))
 }
@@ -649,7 +658,7 @@ pub fn emit(b: &mut FunctionBuilder<'_>, funcid: Oid, a: &[Value]) -> Option<Out
             let t = b.conv(ConvOp::Trunc, int_ty(w), x);
             Out { value: b.conv(ConvOp::Sext, Type::I64, t), err: f }
         }
-        Form::DateTime => return None,
+        Form::DateTime | Form::Span => return None,
         Form::DateMi => {
             // PG's date_mi: -infinity / infinity are i32::MIN / i32::MAX (DATEVAL_NOBEGIN / NOEND) and raise 22008.
             let (x, y) = (b.conv(ConvOp::Trunc, Type::I32, x), b.conv(ConvOp::Trunc, Type::I32, y?));

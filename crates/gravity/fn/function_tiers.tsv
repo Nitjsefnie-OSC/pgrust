@@ -674,8 +674,8 @@ oid	name	class	tier	family	status	reason	ported
 1180	jsonb_path_query_array_tz	img/img/img/byval->img	B	byref_ref	shim	hand adapter: shims/jsonpath.rs	ported
 1181	xid_age	byval->byval	C	-	fmgr	context: session/transaction state (age)	ported
 1188	timestamp_mi	byval/byval->byref	B	val_view	shim	shims/val_view.rs::timestamp_mi	ported
-1189	timestamptz_pl_interval	byval/byref->byval	B	byref_val	shim	shims/byref_val.rs::timestamptz_pl_interval	ported
-1190	timestamptz_mi_interval	byval/byref->byval	B	byref_val	shim	shims/byref_val.rs::timestamptz_mi_interval	ported
+1189	timestamptz_pl_interval	byval/byref->byval	A	byref_val	shim	shims/byref_val.rs::timestamptz_pl_interval	ported
+1190	timestamptz_mi_interval	byval/byref->byval	A	byref_val	shim	shims/byref_val.rs::timestamptz_mi_interval	ported
 1191	generate_subscripts	img/byval/byval->byval	B	-	srf	srf: emitted (generate_subscripts, srflib.rs)	ported
 1192	generate_subscripts_nodir	img/byval->byval	B	-	srf	srf: emitted (generate_subscripts, srflib.rs)	ported
 1193	array_fill	datum/img->img	C	-	fmgr	non-strict: the null semantics live in the body	ported
@@ -1226,8 +1226,8 @@ oid	name	class	tier	family	status	reason	ported
 2029	timestamp_date	byval->byval	B	byval	shim	shims/byval.rs::timestamp_date	ported
 2030	jsonb_path_match_tz	img/img/img/byval->byval	B	byref_val	shim	hand adapter: shims/jsonpath.rs	ported
 2031	timestamp_mi	byval/byval->byref	B	val_view	shim	shims/val_view.rs::timestamp_mi	ported
-2032	timestamp_pl_interval	byval/byref->byval	B	byref_val	shim	shims/byref_val.rs::timestamp_pl_interval	ported
-2033	timestamp_mi_interval	byval/byref->byval	B	byref_val	shim	shims/byref_val.rs::timestamp_mi_interval	ported
+2032	timestamp_pl_interval	byval/byref->byval	A	byref_val	shim	shims/byref_val.rs::timestamp_pl_interval	ported
+2033	timestamp_mi_interval	byval/byref->byval	A	byref_val	shim	shims/byref_val.rs::timestamp_mi_interval	ported
 2034	pg_conf_load_time	-->byval	C	-	fmgr	context: session/transaction state (pg_conf_load_time)	ported
 2035	timestamp_smaller	byval/byval->byval	A	byval	shim	shims/byval.rs::timestamp_smaller	ported
 2036	timestamp_larger	byval/byval->byval	A	byval	shim	shims/byval.rs::timestamp_larger	ported
@@ -2886,8 +2886,8 @@ oid	name	class	tier	family	status	reason	ported
 6172	trim_array	img/byval->img	C	-	fmgr	context: FmgrInfo state across calls (let over flinfo)	ported
 6173	pg_get_statisticsobjdef_expressions	byval->img	C	-	fmgr	context: session/transaction state (pg_get_statisticsobjdef_expressions)	ported
 6174	pg_get_statisticsobjdef_columns	byval->view	C	-	fmgr	context: session/transaction state (pg_get_statisticsobjdef_columns)	ported
-6177	timestamp_bin	byref/byval/byval->byval	B	byref_val	shim	shims/byref_val.rs::timestamp_bin	ported
-6178	timestamptz_bin	byref/byval/byval->byval	B	byref_val	shim	shims/byref_val.rs::timestamptz_bin	ported
+6177	timestamp_bin	byref/byval/byval->byval	A	byref_val	shim	shims/byref_val.rs::timestamp_bin	ported
+6178	timestamptz_bin	byref/byval/byval->byval	A	byref_val	shim	shims/byref_val.rs::timestamptz_bin	ported
 6179	array_subscript_handler	x->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 6180	raw_array_subscript_handler	x->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 6185	pg_stat_get_db_session_time	byval->byval	C	-	fmgr	context: session/transaction state (pg_stat_get_db_session_time)	ported
@@ -2925,9 +2925,9 @@ oid	name	class	tier	family	status	reason	ported
 6218	pg_stat_get_xact_tuples_newpage_updated	byval->byval	C	-	fmgr	context: session/transaction state (pg_stat_get_xact_tuples_newpage_updated)	ported
 6219	derf	byval->byval	B	byval	shim	shims/byval.rs::derf	ported
 6220	derfc	byval->byval	B	byval	shim	shims/byval.rs::derfc	ported
-6221	timestamptz_pl_interval	byval/byref->byval	B	byref_val	shim	shims/byref_val.rs::timestamptz_pl_interval	ported
+6221	timestamptz_pl_interval	byval/byref->byval	A	byref_val	shim	shims/byref_val.rs::timestamptz_pl_interval	ported
 6222	timestamptz_pl_interval_at_zone	byval/byref/view->byval	B	view_val	shim	shims/view_val.rs::timestamptz_pl_interval_at_zone	ported
-6223	timestamptz_mi_interval	byval/byref->byval	B	byref_val	shim	shims/byref_val.rs::timestamptz_mi_interval	ported
+6223	timestamptz_mi_interval	byval/byref->byval	A	byref_val	shim	shims/byref_val.rs::timestamptz_mi_interval	ported
 6224	pg_get_wal_resource_managers	-->img	C	-	fmgr	set-returning: ReturnSetInfo and the SRF contexts	ported
 6225	multirange_agg_transfn	x/img->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 6226	range_agg_finalfn	x/img->img	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported

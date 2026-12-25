@@ -64,6 +64,62 @@ fn v4r38_i256_finals_are_pg_numerics() {
     }
 }
 
+/// The i256 `w` as decimal text with `scale` digits after the point (`-12.345000`).
+fn wide_text(w: [u64; 4], scale: usize) -> String {
+    let (mut m, neg) = gravity_fn::agg_final::wide_abs(w);
+    let mut digits = Vec::with_capacity(80);
+    while m != [0; 4] || digits.len() <= scale {
+        digits.push(b'0' + gravity_fn::agg_final::wide_divrem(&mut m, 10) as u8);
+    }
+    let mut s = String::with_capacity(digits.len() + 2);
+    if neg {
+        s.push('-');
+    }
+    for (i, d) in digits.iter().rev().enumerate() {
+        if scale > 0 && i == digits.len() - scale {
+            s.push('.');
+        }
+        s.push(*d as char);
+    }
+    s
+}
+
+/// An i256 sum's image is the one `numeric_in` reads from its digits: every length of value, scale and run of zeros.
+#[test]
+fn wide_sums_are_the_numerics_of_their_text() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..20_000 {
+        let (bits, scale) = (next() % 255, (next() % 45) as i64);
+        let mut m = [next(), next(), next(), next() >> 1];
+        for (i, w) in m.iter_mut().enumerate() {
+            let keep = (bits + 1).saturating_sub(64 * i as u64).min(64);
+            *w &= if keep == 0 { 0 } else { u64::MAX >> (64 - keep) };
+        }
+        if round % 3 == 0 {
+            // a run of zeros at the end
+            let p = 10u64.pow((next() % 20) as u32);
+            gravity_fn::agg_final::wide_divrem(&mut m, p);
+            assert!(gravity_fn::agg_final::wide_mul_add(&mut m, p, 0));
+        }
+        let mut w = m;
+        if round % 2 == 1 {
+            // the two's complement: every bit past the lowest one set turned
+            w = m.map(|v| !v);
+            let _ = w.iter_mut().try_for_each(|v| { *v = v.wrapping_add(1); if *v == 0 { Ok(()) } else { Err(()) } });
+        }
+        let (mut e, mut bytes) = (ErrSlot::NONE, [0u8; 128]);
+        let mut r = Region::over(&mut bytes);
+        let ret = unsafe { gravity_fn::agg_final::num_sum256(&mut e, &mut r, w.as_ptr(), scale) };
+        assert_eq!(image(ret), pg(&wide_text(w, scale as usize)), "{w:?} at {scale}");
+    }
+}
+
 /// D4567: a sum of quotients exact at its register's scale prints at the largest select_div_scale display scale its rows
 /// had (617.28 at 3 places shown at 16, a zero at 20), its avg divides that image as numeric_avg; a NaN sum is NaN, an
 /// empty avg NULL. A quotient's image reads back at the register's scale while every digit past it is zero.
@@ -98,4 +154,59 @@ fn d4567_padded_finals_are_pg_numerics() {
     assert_eq!(within("617.28", 2), 61_728);
     assert_eq!(within("617.28", 3), NO_MANTISSA);
     assert_eq!(within("NaN", 3), MANT_NAN);
+}
+
+/// A `NumDyn` state is PostgreSQL's sum and average: random values of 0 to 25 decimals up to 10^18, sums past the range,
+/// NaN and the infinities, folded in one to four states merged in any order.
+#[test]
+fn num_dyn_is_pg_s_sum_and_average() {
+    use gravity_abi::breaker::NumDyn;
+    use gravity_fn::agg_final::{num_dyn_image, num_dyn_step};
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let alloc = |n: usize| vec![0u64; n.div_ceil(8)].leak().as_mut_ptr().cast::<u8>();
+    for round in 0..6_000 {
+        let (wide, top) = (next(4) == 0, [2, 6, 11, 18][next(4) as usize]);
+        let parts = 1 + next(4) as usize;
+        let mut states = vec![NumDyn::default(); parts];
+        let (mut sum, rows) = (pg("0"), 1 + next(12));
+        for _ in 0..rows {
+            let text = match next(400) {
+                0 => "NaN".to_string(),
+                1 => "Infinity".to_string(),
+                2 => "-Infinity".to_string(),
+                _ => {
+                    let scale = next(if wide { 26 } else { 11 }) as usize;
+                    let whole = next(10u64.pow(1 + next(top) as u32));
+                    let part: String = (0..scale).map(|_| char::from(b'0' + if next(3) == 0 { 0 } else { next(10) as u8 })).collect();
+                    format!("{}{whole}{}{part}", if next(2) == 0 { "-" } else { "" }, if scale == 0 { "" } else { "." })
+                }
+            };
+            let v = pg(&text);
+            // the payload at an odd address, as behind a 1-byte header
+            let mut odd = vec![0u8; 1];
+            odd.extend_from_slice(&v[4..]);
+            let s = &mut states[next(parts as u64) as usize];
+            assert!(unsafe { num_dyn_step(s, &odd[1..], alloc) }.unwrap());
+            sum = adt_numeric::numeric_add_common(num(&sum), num(&v)).unwrap().as_bytes().to_vec();
+        }
+        while states.len() > 1 {
+            let from = states.swap_remove(next(states.len() as u64) as usize);
+            let into = next(states.len() as u64) as usize;
+            states[into].merge(&from);
+        }
+        let s = &states[0];
+        assert_eq!(s.n, rows);
+        assert_eq!(unsafe { num_dyn_image(s, false) }.unwrap().as_bytes(), sum, "round {round}");
+        assert_eq!(unsafe { num_dyn_image(s, true) }.unwrap().as_bytes(), adt_numeric::numeric_avg_div(num(&sum), rows as i64).unwrap().as_bytes(), "round {round}: avg");
+    }
+}
+
+fn num(image: &[u8]) -> adt_numeric::Num<'_> {
+    adt_numeric::Num::from_payload(&image[4..])
 }

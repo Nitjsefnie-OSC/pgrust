@@ -311,6 +311,7 @@ unsafe fn fold_slots(a: &Rec<'_>, pair: &RecordLayout, s: &Rec<'_>, ns: usize, b
             SlotKind::IntervalMin => a.fold_interval(d, s.interval(j), true),
             SlotKind::IntervalMax => a.fold_interval(d, s.interval(j), false),
             SlotKind::IntervalSum => a.fold_interval_sum(d, &s.interval_sum(j))?,
+            SlotKind::SumNumDyn | SlotKind::AvgNumDyn => a.fold_num_dyn(d, &s.num_dyn(j)),
             SlotKind::AggState => a.move_state(d, s, j)?,
             // N13: an order-key layout (LAYOUT_KEY_TIES) keeps no DISTINCT sibling (decompose settle_keyed: a pair fold is hosted)
             SlotKind::NumSideMin | SlotKind::NumSideMax => unreachable!("an order-key side slot in a DISTINCT pair's riders"),

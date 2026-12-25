@@ -1025,3 +1025,21 @@ fn a_group_of_percentiles_needs_no_sort() {
     let null = half.replace("isnull false", "isnull true") + " :location -1 :constvalue <>}";
     assert_eq!(sorts(&swap(&format!("{half}{value}"), &null)), (true, false), "a NULL fraction");
 }
+
+/// Over an incremental Sort, which no group absorbs, a percentile's groups come one by one (hosted states of 16 KiB each,
+/// freed group by group), and a numeric sum's stay in their table with their state in the record (`Shape::recorded`): a
+/// table of hosted states held them all to the input's end.
+#[test]
+fn a_group_over_an_incremental_sort_holds_no_hosted_state() {
+    let graph = |text: &str| {
+        let ctx = MemoryContext::new("normalize");
+        let fx = gravity_decompose::corpus::load(ctx.mcx(), text).unwrap();
+        let arena = gravity_program::Arena::new(1 << 22);
+        let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the grouping maps");
+        let mut out = String::new();
+        gravity_decompose::dump::dump(&g, &mut out).unwrap();
+        (out.contains("presorted=1"), out.contains("group-run"), out.contains("kind=HashAgg"), out.contains("SumNumDyn"))
+    };
+    assert_eq!(graph(include_str!("standing/percentiles-presorted.plan")), (true, true, false, false));
+    assert_eq!(graph(include_str!("standing/sums-presorted.plan")), (true, false, true, true));
+}

@@ -406,8 +406,9 @@ fn map_agg<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, user_eq: bool) -> Result
         sh.int_text = false;
         sh.eq_op(b, a.grpOperators.get(i).copied().unwrap_or(0));
     }
-    // a sorted group that absorbed its key Sort hashes its rows as a hashed one does
-    (sh.recorded, sh.hashed) = (sh.hashed || absorbed.is_some(), false);
+    // a sorted group that is no stream keeps its groups to the input's end as a hashed one does, its Sort absorbed or not
+    let kept = absorbed.is_some() || a.aggstrategy == AGG_SORTED && ncols > 0 && !keeps && !crate::facts::stream::family_order(b, &child, &sh.keys);
+    (sh.recorded, sh.hashed) = (sh.hashed || kept, false);
     // D461: GROUPING() over a node without grouping sets is 0 (every argument is grouped): the one-set fold of `arm_lists`
     let (tlist, qual) = match [&a.plan.targetlist, &a.plan.qual].iter().any(|l| l.iter().any(has_grouping_func)) {
         true => {

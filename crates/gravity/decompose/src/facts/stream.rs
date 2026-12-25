@@ -566,7 +566,7 @@ pub fn sorts_stream<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
 /// ..), a bit string's, a numeric statistic's, a collect's. The host's states live in the arena's contexts, which nothing
 /// bounds by work_mem. A state of a by-value type is held in its slot (`by_ref_state`: an enum extreme's 4-byte oid), and
 /// a money sum's is a word: no context growth; a call the class table does not know is `ties_free`'s.
-fn hosted_state<'p>(b: &Builder<'p, '_>, a: &Agg<'p>, r: &types_nodes::primnodes::Aggref<'_>) -> bool {
+fn hosted_state<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>, r: &types_nodes::primnodes::Aggref<'_>) -> bool {
     if a.numCols > 0 && super::order::value_listed(b, r) {
         // a percentile's values lie in its group's record, whose nodes have a temp file past the grant, where the group
         // absorbs its Sort; a Sort it must read (an incremental one) brings its groups one by one

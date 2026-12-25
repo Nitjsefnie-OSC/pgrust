@@ -1460,3 +1460,27 @@ fn the_pattern_program_matches_as_spencer() {
     }
     regexp_alt::set_regex_engine(regexp_alt::REGEX_ENGINE_AUTO);
 }
+
+/// `ShortMemo`: texts that come again get the answer of the pattern, flags and collation asked for, whatever ran between.
+#[test]
+fn short_texts_keep_their_answers_apart() {
+    utf8();
+    let cx = MemoryContext::new("test");
+    let m = cx.mcx();
+    let texts: Vec<String> = (0..3000).map(|i| ["a.jpg", "b.JPG", "jpg", "", "x.pn", "é.gif", "longer than fourteen.gif"][i % 7].to_string() + &"g".repeat(i / 7 % 3) + &(i / 40 % 5).to_string().repeat(i % 2)).collect();
+    let want = |t: &str, fold: bool| {
+        let t = if fold { t.to_lowercase() } else { t.to_string() };
+        [".jpg", ".gif", ".jpgg"].iter().any(|e| t.ends_with(e))
+    };
+    for round in 0..3 {
+        for t in &texts {
+            assert_eq!(texticregexeq(m, t.as_bytes(), br"\.(jpg|gif|jpgg)$", C).unwrap(), want(t, true), "{t:?} ~* in round {round}");
+        }
+        for t in &texts {
+            assert_eq!(textregexne(m, t.as_bytes(), br"\.(jpg|gif|jpgg)$", C).unwrap(), !want(t, false), "{t:?} !~ in round {round}");
+        }
+    }
+    assert_eq!(short_word(b""), Some(1 << 8));
+    assert_ne!(short_word(b"a"), short_word(b"a\0"));
+    assert_eq!(short_word(&[b'a'; 15]), None);
+}

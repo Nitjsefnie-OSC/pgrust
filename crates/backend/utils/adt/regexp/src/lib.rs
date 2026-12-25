@@ -184,6 +184,58 @@ fn RE_execute(
     RE_wchar_execute(re, &data, 0, pmatch)
 }
 
+/// The answers of one pattern to short texts, kept a thread: a file's suffix, a status word and the like repeat, and a
+/// match over a few characters is mostly the executor's setup. A pattern gets its table at its `WARM`th short text in a row.
+struct ShortMemo {
+    pat: Vec<u8>,
+    key: Option<(i32, Oid, RegexEnv, i32)>,
+    seen: u32,
+    slots: Vec<u128>,
+}
+
+const WARM: u32 = 64;
+const SHORT_SLOTS: usize = 1024;
+
+thread_local! {
+    static SHORT_MEMO: RefCell<ShortMemo> = const { RefCell::new(ShortMemo { pat: Vec::new(), key: None, seen: 0, slots: Vec::new() }) };
+}
+
+/// A text of up to 14 bytes as a word no other text has, its low bit free for the answer; never 0.
+#[inline(always)]
+fn short_word(dat: &[u8]) -> Option<u128> {
+    if dat.len() > 14 {
+        return None;
+    }
+    let mut b = [0u8; 16];
+    b[2..2 + dat.len()].copy_from_slice(dat);
+    b[1] = dat.len() as u8 + 1;
+    Some(u128::from_le_bytes(b))
+}
+
+impl ShortMemo {
+    #[inline(always)]
+    fn slot(word: u128) -> usize {
+        ((word as u64 ^ (word >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize
+    }
+
+    /// Whether the table is `pattern`'s, which it becomes after `WARM` calls in a row.
+    fn is_of(&mut self, pattern: &[u8], key: (i32, Oid, RegexEnv, i32)) -> bool {
+        if self.key != Some(key) || self.pat != pattern {
+            (self.key, self.seen) = (Some(key), 0);
+            self.pat.clear();
+            self.pat.extend_from_slice(pattern);
+        }
+        if self.seen < WARM {
+            self.seen += 1;
+            if self.seen == WARM {
+                self.slots.clear();
+                self.slots.resize(SHORT_SLOTS, 0);
+            }
+        }
+        self.seen == WARM
+    }
+}
+
 pub fn RE_compile_and_execute(
     mcx: Mcx<'_>,
     pattern: &[u8],
@@ -195,7 +247,17 @@ pub fn RE_compile_and_execute(
     if pmatch.len() < 2 {
         cflags |= REG_NOSUB;
     }
+    let mut short = None;
     if pmatch.len() < 2 && regex_core::regex_compile::check_cflags(cflags).is_ok() {
+        if let (Some(word), true) = (short_word(dat), pmatch.is_empty()) {
+            let key = (cflags, collation, regex_env(collation), regexp_alt::regex_engine());
+            let known = SHORT_MEMO.with_borrow_mut(|m| {
+                m.is_of(pattern, key).then(|| m.slots[ShortMemo::slot(word)]).inspect(|_| short = Some(word))
+            });
+            if let Some(w) = known.filter(|w| w & !1 == word) {
+                return Ok(w & 1 != 0);
+            }
+        }
         regex_core::regex_locale::pg_set_regex_collation(mcx, collation)?;
         // regex_engine dispatch: boolean matches (~, ~*, regexp_like) on
         // RE2-compatible patterns skip the wchar conversion entirely.
@@ -206,7 +268,11 @@ pub fn RE_compile_and_execute(
         }
     }
     let re = RE_compile_and_cache(mcx, pattern, cflags, collation)?;
-    RE_execute(mcx, &re, dat, pmatch)
+    let found = RE_execute(mcx, &re, dat, pmatch)?;
+    if let Some(word) = short {
+        SHORT_MEMO.with_borrow_mut(|m| m.slots[ShortMemo::slot(word)] = word | found as u128);
+    }
+    Ok(found)
 }
 
 pub fn nameregexeq(mcx: Mcx<'_>, n: &[u8], p: &[u8], collation: Oid) -> PgResult<bool> {

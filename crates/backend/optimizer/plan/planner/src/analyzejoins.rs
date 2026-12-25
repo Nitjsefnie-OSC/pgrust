@@ -6,7 +6,7 @@ use types_error::PgResult;
 use types_nodes::parsenodes::Query;
 use types_pathnodes::{
     EcId, JoinlistNode, RelId, Relids, RinfoId, SpecialJoinInfo, UniqueRelInfo, JOIN_INNER,
-    JOIN_LEFT, JOIN_SEMI, RELOPT_BASEREL, RTE_RELATION, RTE_SUBQUERY,
+    JOIN_LEFT, JOIN_SEMI, RELOPT_BASEREL, RTE_CTE, RTE_RELATION, RTE_SUBQUERY,
 };
 
 use crate::relnode::{
@@ -596,27 +596,62 @@ fn rel_is_distinct_for<'mcx>(
         let Some(subquery) = run.rte(relid as usize).subquery else {
             return Ok(false);
         };
-        let mut distinct_cols: PgVec<'_, DistinctColInfo> = PgVec::new_in(run.mcx);
-        for &rid in clause_list {
-            let ri = run.root.rinfo(rid);
-            let clause = *run.root.expr_node(ri.clause);
-            // The caller's mergejoinability test selected only OpExprs.
-            let op = clause.as_op_expr().expect("mergejoinable clause is an OpExpr");
-            let side = if ri.outer_is_left { op.args.nth(1) } else { op.args.nth(0) };
-            let side = side.as_relabel_type().map_or(side, |r| r.arg);
-            let Some(v) = side.as_var() else { continue };
-            if v.varno != relid as i32 || v.varlevelsup != 0 {
-                continue;
-            }
-            distinct_cols.push(DistinctColInfo {
-                colno: v.varattno,
-                opid: op.opno,
-                collid: op.inputcollid,
-            });
-        }
-        return query_is_distinct_for_with_collations(subquery, &distinct_cols);
+        return query_is_distinct_over(run, subquery, relid, clause_list);
     }
     Ok(false)
+}
+
+/// Whether `query`, the relation `relid`, returns at most one row for every set of values its side of `clause_list` takes.
+fn query_is_distinct_over(
+    run: &PlannerRun<'_>,
+    query: &Query<'_>,
+    relid: u32,
+    clause_list: &[RinfoId],
+) -> PgResult<bool> {
+    let mut distinct_cols: PgVec<'_, DistinctColInfo> = PgVec::new_in(run.mcx);
+    for &rid in clause_list {
+        let ri = run.root.rinfo(rid);
+        let clause = *run.root.expr_node(ri.clause);
+        // The callers' clauses are mergejoinable or hashjoinable: OpExprs.
+        let op = clause.as_op_expr().expect("a join clause of an equality operator is an OpExpr");
+        let side = if ri.outer_is_left { op.args.nth(1) } else { op.args.nth(0) };
+        let side = side.as_relabel_type().map_or(side, |r| r.arg);
+        let Some(v) = side.as_var() else { continue };
+        if v.varno != relid as i32 || v.varlevelsup != 0 {
+            continue;
+        }
+        distinct_cols.push(DistinctColInfo {
+            colno: v.varattno,
+            opid: op.opno,
+            collid: op.inputcollid,
+        });
+    }
+    query_is_distinct_for_with_collations(query, &distinct_cols)
+}
+
+/// Whether no two rows of `inner`, a subquery or a CTE, share their hash keys: a GROUP BY or DISTINCT over those columns made
+/// them so. Such columns have no statistics, and `estimate_hash_bucket_stats` takes a tenth of the rows for one bucket.
+pub fn hash_keys_are_distinct(
+    run: &PlannerRun<'_>,
+    inner: RelId,
+    hashclauses: &[RinfoId],
+) -> PgResult<bool> {
+    let rel = run.root.rel(inner);
+    if rel.reloptkind != RELOPT_BASEREL {
+        return Ok(false);
+    }
+    let rte = run.rte(rel.relid as usize);
+    let query = match rel.rtekind {
+        RTE_SUBQUERY => rte.subquery,
+        RTE_CTE if !rte.self_reference => Some(crate::selfuncs::cte_query(run, rte)),
+        _ => None,
+    };
+    match query {
+        Some(q) if q.returningList.is_nil() && query_supports_distinctness(q) => {
+            query_is_distinct_over(run, q, rel.relid, hashclauses)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn get_sortgroupclause_tle<'mcx>(

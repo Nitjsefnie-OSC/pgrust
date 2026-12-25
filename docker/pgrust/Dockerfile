@@ -71,10 +71,14 @@ RUN for b in postgres initdb psql pg_isready; do ln -s /usr/local/pgrust/bin/$b 
 # random_page_cost, cpu_index_tuple_cost: the server's defaults are a spinning disk's page and a row that costs the same however
 # it is read. On an SSD or a cached database a page costs little more in random order, while a row fetched through an index
 # takes this engine about five times the work of a row of a table scan: a few files' rows come through the index, whole tables
-# do not. A cluster takes both at initdb, in its postgresql.conf.
-RUN sed -i -e 's/^#random_page_cost = 4\.0/random_page_cost = 1.1 /' -e 's/^#cpu_index_tuple_cost = 0\.005/cpu_index_tuple_cost = 0.03  /' /usr/local/pgrust/bin/share/postgresql.conf.sample \
+# do not.
+# hash_mem_multiplier: a hash table past its share of memory costs this engine two copies and a file for every row of both
+# sides, about 1,000 instructions a row; at 5 instead of 2 a join of a few million rows under work_mem = 64MB stays in memory.
+# A cluster takes all three at initdb, in its postgresql.conf.
+RUN sed -i -e 's/^#random_page_cost = 4\.0/random_page_cost = 1.1 /' -e 's/^#cpu_index_tuple_cost = 0\.005/cpu_index_tuple_cost = 0.03  /' -e 's/^#hash_mem_multiplier = 2\.0/hash_mem_multiplier = 5.0 /' /usr/local/pgrust/bin/share/postgresql.conf.sample \
  && grep -q '^random_page_cost = 1\.1' /usr/local/pgrust/bin/share/postgresql.conf.sample \
  && grep -q '^cpu_index_tuple_cost = 0\.03' /usr/local/pgrust/bin/share/postgresql.conf.sample \
+ && grep -q '^hash_mem_multiplier = 5\.0' /usr/local/pgrust/bin/share/postgresql.conf.sample \
  && printf '\n# The start-up read of every system catalog into shared buffers (about 20 MiB on a small server); off, the first\n# statements read the pages they need.\npgrust.gravity_prewarm = off\n' >> /usr/local/pgrust/bin/share/postgresql.conf.sample
 
 # RUST_MIN_STACK: the deep-recursion headroom the README asks for on threads; the entrypoint raises

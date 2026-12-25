@@ -940,3 +940,29 @@ fn a_writes_copied_row_is_formed_above_the_join() {
     let below: Vec<i16> = cols.iter().map(|&c| from.iter().find_map(|n| n.as_target_entry().filter(|t| t.resno == c)?.expr.as_var()).unwrap().varattno).collect();
     assert_eq!((&below[..], &names[..]), (&[1, 2, 3, 4, 5][..], &["k", "ord", "amount", "txt", "rn"][..]));
 }
+
+/// `SortKey::hashed`: a window's text partition key is ordered by its fingerprint where nothing shows the order among
+/// partitions: under an UPDATE, but not with a RETURNING list, a user's trigger or a call that acts (nextval numbers rows).
+#[test]
+fn a_partition_text_is_hashed_only_where_no_one_sees_its_order() {
+    let plan = include_str!("../../lowerv4/tests/hashjoin/update-partition.plan");
+    let hashed = |text: &str| {
+        let ctx = MemoryContext::new("normalize");
+        let fx = gravity_decompose::corpus::load(ctx.mcx(), text).unwrap();
+        let arena = gravity_program::Arena::new(1 << 22);
+        let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the update maps");
+        let mut out = String::new();
+        gravity_decompose::dump::dump(&g, &mut out).unwrap();
+        out.contains("#h")
+    };
+    let swap = |from: &str, to: &str| {
+        assert!(plan.contains(from), "{from}");
+        plan.replace(from, to)
+    };
+    assert!(hashed(plan), "an UPDATE shows no order");
+    let one = "{TARGETENTRY :expr {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location -1 :constvalue 4 [ 1 0 0 0 0 0 0 0 ]} :resno 1 :resname c :ressortgroupref 0 :resorigtbl 0 :resorigcol 0 :resjunk false}";
+    assert!(!hashed(&swap(":returningLists <>", &format!(":returningLists (({one}))"))), "RETURNING shows it");
+    assert!(!hashed(&swap("before=-", "before=u")), "a trigger sees it");
+    assert!(hashed(&swap("before=-", "before=d")), "a DELETE's trigger does not run");
+    assert!(!hashed(&swap(":funcid 871 ", ":funcid 1574 ")), "nextval numbers the rows in it");
+}

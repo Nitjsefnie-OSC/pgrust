@@ -180,7 +180,9 @@ pub fn merge_free_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child
 
 /// Whether nothing above `child`, a plan child of `parent`, shows the order of its rows: `order_free` (its
 /// `order_free_under`), and where the statement's own result has none, the rows an UPDATE or DELETE writes with no RETURNING
-/// list and no trigger of a user's; through a subquery scan and what `order_free_under` passes on. `unordered`: `parent`'s own.
+/// list, no trigger of a user's and no call that acts (a nextval numbers the rows as they come); through a subquery scan and
+/// what `order_free_under` passes on. Which of several joined rows an UPDATE takes, PostgreSQL leaves open. `unordered`:
+/// `parent`'s own.
 pub fn unordered_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child: Node<'p>, unordered: bool, order_free: bool) -> bool {
     use gravity_program::Cmd;
     use types_nodes::nodes_enums::CmdType;
@@ -200,7 +202,7 @@ pub fn unordered_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child:
             t.known && t.user & crate::ops::modifytable::trig_facts::cmd_bits(cmd) == 0
         })
     };
-    mt.returningLists.is_nil() && mt.resultRelations.iter().all(quiet)
+    mt.returningLists.is_nil() && mt.resultRelations.iter().all(quiet) && !crate::effects::of_plan(&crate::effects::Cx::new(b.stmt, b.facts, b.arena), child).acts
 }
 
 /// One call with no DISTINCT, ORDER BY or direct argument of its own whose class is `absorb_free`: a count, an exact sum

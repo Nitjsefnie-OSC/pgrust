@@ -12,9 +12,9 @@ use gravity_abi::Ctx;
 
 use crate::ops::sort::cut::{CUT_EXACT, CUT_LENIENT, CUT_NATURAL};
 use crate::ops::sort::entries::{RunShape, DESCRIBED};
-use crate::ops::sort::polled::{Poll, Stopped, SORT_RUN};
+use crate::ops::sort::polled::{Poll, Stopped};
 use crate::ops::sort::rowsort::{polled_scratch, small_on, sort_by_order, sort_by_order_polled, Order, SMALL_SORT_ROWS};
-use crate::host_abi::{full_var_by, last_big, open_big, want_begin, bare, cmp_failed, cmp_rows, hosted_procs, permute_rows, permute_small, tbl_shape, var_alloc, var_shape, Head, RowCmp, SortSpec, CMP_ERR, SEALED, SORT_TBL_HDR};
+use crate::host_abi::{full_var_by, last_big, open_big, want_begin, bare, cmp_failed, hosted_procs, permute_rows, permute_small, tbl_shape, var_alloc, var_shape, Head, RowCmp, SortSpec, CMP_ERR, SEALED, SORT_TBL_HDR};
 use crate::table::emit::{Road, Work};
 use gravity_fn::arena::{Kind, OpArena, Owner};
 use crate::util::spill;
@@ -108,7 +108,7 @@ crate::contract::host! {
                 Order::Images => 0,
             };
             CMP_ERR.with(|c| c.set(false));
-            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | mode, out));
+            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, &cmp, Some(v), n, flags & CUT_NATURAL | mode, out));
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort compare failed") as *mut u8;
             }
@@ -803,7 +803,7 @@ unsafe fn tbl_words(tbl: *const u32) -> usize {
 #[cfg(test)]
 mod small_road_tests {
     use super::*;
-    use crate::host_abi::{sort_image, KFLAG_BPCHAR, VAR_TBL, VAR_WIDTH};
+    use crate::host_abi::{cmp_rows, sort_image, KFLAG_BPCHAR, VAR_TBL, VAR_WIDTH};
     use crate::ops::sort::rowsort::SMALL_SORT_ROW_BYTES;
     use core::cell::Cell;
 

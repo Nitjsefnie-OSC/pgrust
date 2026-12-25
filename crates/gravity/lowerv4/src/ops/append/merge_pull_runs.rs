@@ -15,7 +15,10 @@ use crate::props::Merge;
 /// order. `at` maps a graph pipeline to its program pipeline. Run before frame.rs `renumber_deferred` (which renames a slot
 /// in every reader of its life, so the reader's index stays put). A reader whose consumes an earlier rewrite moved (a LAZY
 /// set's slot taken out) no longer holds a run at the index its cursor was lowered at: refused, never guessed.
-pub(crate) fn rehome(gx: &Gx<'_, '_>, arena: ArenaRef, at: &dyn Fn(usize) -> Option<usize>, pipelines: &mut [Pipeline], node: i32) {
+///
+/// A run whose slot number a pipeline up to the reader takes again (decompose frees it at the arm) gets one no pipeline
+/// uses first.
+pub(crate) fn rehome(gx: &Gx<'_, '_>, arena: ArenaRef, at: &dyn Fn(usize) -> Option<usize>, pipelines: &mut [Pipeline], protos: &mut [gravity_program::protos::Proto], node: i32) {
     let ps = gx.pipelines();
     #[cfg(debug_assertions)]
     let before: PgVec<'_, (PgVec<'_, u8>, PgVec<'_, LifeId>)> = pipelines.iter().map(|p| (mcx::to_vec_in(p.consumes, gx.mcx), mcx::to_vec_in(p.consumes_from, gx.mcx))).collect_in(gx.mcx);
@@ -25,8 +28,18 @@ pub(crate) fn rehome(gx: &Gx<'_, '_>, arena: ArenaRef, at: &dyn Fn(usize) -> Opt
         let Some(m) = Merge::of_reader(gx, r).filter(|m| crate::props::merge_pull(gx, m)) else { continue };
         let mut i = ps[r].desc.consumes.len();
         for &a in &m.arms {
-            let gravity_decompose::Source::Breaker { slot } = ps[a].source else { continue };
+            let gravity_decompose::Source::Breaker { mut slot } = ps[a].source else { continue };
             let (Some(ri), Some(ai)) = (at(r), at(a)) else { crate::refuse!(node, Reason::Bug { payload: "a pull-form run arm or its reader with no program pipeline" }) };
+            if (ai + 1..=ri).any(|q| pipelines[q].produces() == Some(slot)) {
+                let used = |t: u8| pipelines.iter().any(|p| p.produces() == Some(t) || p.consumes.contains(&t));
+                let (Some(x), Some(to)) = (gx.life_of(a, slot).and_then(|l| at(l.0 as usize)), (0..=u8::MAX).find(|&t| !used(t))) else {
+                    crate::refuse!(node, Reason::Width { needed: 257, have: 256 })
+                };
+                crate::frame::frame::rename_slot(arena, pipelines, protos, x, slot, to);
+                slot = to;
+                #[cfg(debug_assertions)]
+                touched.extend_in((0..pipelines.len()).filter(|&q| pipelines[q].consumes.contains(&to)));
+            }
             let d = pipelines[ai];
             let Some(j) = d.consumes.iter().position(|&s| s == slot) else { crate::refuse!(node, Reason::Bug { payload: "a pull-form run arm that does not consume its run" }) };
             // the run's life: the arm's named one, or its slot's last producer before the arm (the admission keeps the slot

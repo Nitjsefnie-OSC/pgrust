@@ -494,7 +494,7 @@ pub(crate) fn pulled_write(gx: &Gx<'_, '_>, k: usize) -> bool {
 
 /// The row the CTE's pipeline `k` hands its end: its projection's entries, the pipeline's LAST op (as nest.spool's end
 /// requires): a projection before a later row-changing op (a join's probe, a set function) is not the stored row.
-fn cols<'g, 'p>(px: &Px<'g, 'p>, k: usize, node: i32) -> &'g NodeList<'p> {
+pub(crate) fn cols<'g, 'p>(px: &Px<'g, 'p>, k: usize, node: i32) -> &'g NodeList<'p> {
     match px.gx.pipelines()[k].ops.last() {
         Some(Op::Project(cols)) => cols,
         _ => shape(node, "a stored CTE row whose pipeline does not end in its projection"),
@@ -1021,7 +1021,9 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
     // D3336 (A2 (iii), `cte.wholefill`): or a reader into a sort's runs (wholefill.rs `sort_reader`), each claim filling
     // its own run, sealed at its section end, as over a wide group emit (`Px::wide`)
     let sort_ok = || !record_row(gx, k) && crate::ops::ctescan::wholefill::sort_reader(px, k);
-    let chunks = fill_site(px, q).filter(|_| filled && rec.is_owned() && k < gx.pipelines().len() && !crate::face::strategy::off().has(CTE_CLAIMS) && (claimable(gx, k) || sort_ok()));
+    // a pull-form merge's arm is read one row at a time, in order (ops/append/merge_pull.rs)
+    let pulled = crate::props::Merge::of_arm(gx, k).is_some_and(|m| crate::props::merge_pull(gx, &m));
+    let chunks = fill_site(px, q).filter(|_| filled && !pulled && rec.is_owned() && k < gx.pipelines().len() && !crate::face::strategy::off().has(CTE_CLAIMS) && (claimable(gx, k) || sort_ok()));
     let sorts = chunks.is_some() && !claimable(gx, k);
     if sorts {
         px.wide.push_in(k);

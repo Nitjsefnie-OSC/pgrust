@@ -1532,9 +1532,9 @@ fn split_selfjoin_quals<'mcx>(
     Ok((sjoinquals, ojoinquals))
 }
 
-// match_unique_clauses (analyzejoins.c): baserestrictinfo-derived uniqueness
-// clauses must match equivalently on both sides of the self join.
-fn match_unique_clauses(
+// match_unique_clauses (analyzejoins.c): each restriction that proved relid
+// unique must stand on outer too, the operator and its collation included.
+pub(crate) fn match_unique_clauses(
     run: &mut PlannerRun<'_>,
     outer: RelId,
     uclauses: &[RinfoId],
@@ -1544,39 +1544,14 @@ fn match_unique_clauses(
     let outer_relid = run.root.rel(outer).relid as i32;
     for &rid in uclauses {
         debug_assert!(outer_relid > 0 && relid > 0);
-        let left_empty = relids_is_empty(&run.root.rinfo(rid).left_relids);
-        debug_assert!(left_empty ^ relids_is_empty(&run.root.rinfo(rid).right_relids));
-
         let clause =
             copyfuncs::copy_object(mcx, *run.root.expr_node(run.root.rinfo(rid).clause))?;
         rewrite_manip::ChangeVarNodesExtendedSJE(mcx, clause, relid, outer_relid, 0)?;
-        let op = clause.as_op_expr().expect("mergejoinable clause is an OpExpr");
-        let (iclause, c1) = if left_empty {
-            (op.args.nth(1), op.args.nth(0))
-        } else {
-            (op.args.nth(0), op.args.nth(1))
-        };
-
-        let mut matched = false;
-        let brestrict = pgvec_clone_shallow(mcx, &run.root.rel(outer).baserestrictinfo);
-        for &orid in brestrict.iter() {
-            if run.root.rinfo(orid).mergeopfamilies.is_empty() {
-                continue;
-            }
-            let oclause_node = *run.root.expr_node(run.root.rinfo(orid).clause);
-            let oop = oclause_node.as_op_expr().expect("mergejoinable clause is an OpExpr");
-            let oleft_empty = relids_is_empty(&run.root.rinfo(orid).left_relids);
-            let (oclause, c2) = if oleft_empty {
-                (oop.args.nth(1), oop.args.nth(0))
-            } else {
-                (oop.args.nth(0), oop.args.nth(1))
-            };
-            if types_nodes::equal(iclause, oclause) && types_nodes::equal(c1, c2) {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
+        let restrictions = &run.root.rel(outer).baserestrictinfo;
+        if !restrictions
+            .iter()
+            .any(|&orid| types_nodes::equal(clause, *run.root.expr_node(run.root.rinfo(orid).clause)))
+        {
             return Ok(false);
         }
     }
@@ -1692,6 +1667,18 @@ fn remove_self_joins_one_group<'mcx>(
     Ok(result)
 }
 
+/// Whether rel `varno` may be merged with another scan of its table. Not with inheritance children: a parent's unique
+/// index says nothing of their rows, and an ONLY scan reads other rows.
+pub(crate) fn self_join_candidate(run: &PlannerRun<'_>, varno: i32) -> bool {
+    let (rte, parse) = (run.rte(varno as usize), run.parse());
+    rte.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION
+        && rte.relkind == types_rel::RELKIND_RELATION
+        && !rte.inh
+        && rte.tablesample.is_none()
+        && varno != parse.resultRelation
+        && varno != parse.mergeTargetRelation
+}
+
 // remove_self_joins_recurse (analyzejoins.c).
 fn remove_self_joins_recurse<'mcx>(
     run: &mut PlannerRun<'mcx>,
@@ -1704,14 +1691,7 @@ fn remove_self_joins_recurse<'mcx>(
         match jl {
             JoinlistNode::Rel(varno) => {
                 let varno = *varno;
-                let rte = run.rte(varno as usize);
-                let parse = run.parse();
-                if rte.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION
-                    && rte.relkind == types_rel::RELKIND_RELATION
-                    && rte.tablesample.is_none()
-                    && varno != parse.resultRelation
-                    && varno != parse.mergeTargetRelation
-                {
+                if self_join_candidate(run, varno) {
                     debug_assert!(!relids_is_member(varno, &relids));
                     relids = relids_add_member(mcx, &relids, varno as u32);
                 }

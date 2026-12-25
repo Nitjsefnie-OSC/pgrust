@@ -324,6 +324,36 @@ fn extension_is_trusted(control: &ExtensionControlFile) -> PgResult<bool> {
     Ok(aclresult == aclchk::ACLCHECK_OK)
 }
 
+// CVE-2026-6467: temporary schemas and "$user" mean something else to search_path.
+fn search_path_element_check(name: &str) -> PgResult<()> {
+    if name.starts_with("pg_temp_") || name.starts_with("pg_toast_temp_") || name == "pg_temp" || name == "$user" {
+        return Err(ereport(ERROR)
+            .errcode(types_error::ERRCODE_RESERVED_NAME)
+            .errmsg(format!("unacceptable extension schema name \"{name}\""))
+            .into_error()
+            .into());
+    }
+    Ok(())
+}
+
+// CVE-2026-120153: quote_identifier alone cannot keep these from escaping the script's own quoting.
+fn check_substitution_name(name: &str, extname: Option<&str>) -> PgResult<()> {
+    let of = match extname {
+        Some(e) => format!("extension \"{e}\" schema"),
+        None => "extension owner".to_string(),
+    };
+    let msg = if strpbrk(name, QUOTING_RELEVANT_CHARS) {
+        format!("invalid character in {of}: must not contain any of \"{QUOTING_RELEVANT_CHARS}\"")
+    } else if strpbrk(name, "\n\r") || ["--", "/*", "*/"].iter().any(|t| name.contains(t)) {
+        format!("invalid string in {of}: must not contain newline, carriage return, \"--\", \"/*\", or \"*/\"")
+    } else if ["@extowner@", "@extschema", "MODULE_PATHNAME"].iter().any(|t| name.contains(t)) {
+        format!("invalid string in {of}: must not contain \"@extowner@\", \"@extschema\", or \"MODULE_PATHNAME\"")
+    } else {
+        return Ok(());
+    };
+    Err(ereport(ERROR).errcode(ERRCODE_INVALID_TEXT_REPRESENTATION).errmsg(msg).into_error().into())
+}
+
 // execute_extension_script (extension.c:1188-1458).
 pub(crate) fn execute_extension_script(
     mcx: Mcx<'_>,
@@ -436,13 +466,17 @@ pub(crate) fn execute_extension_script(
     // search_path: target schema first, then non-pg_catalog prerequisite
     // schemas, then pg_temp.
     let mut pathbuf = String::new();
+    search_path_element_check(schema_name)?;
     pathbuf.push_str(quote_ident(mcx, schema_name)?.as_str());
     for &reqschema in required_schemas {
-        if let Some(reqname) = lsyscache::get_namespace_name(mcx, reqschema)? {
-            if reqname.as_str() != "pg_catalog" {
-                pathbuf.push_str(", ");
-                pathbuf.push_str(quote_ident(mcx, reqname.as_str())?.as_str());
-            }
+        // A skipped schema would let the script find a substitute later in the path.
+        let Some(reqname) = lsyscache::get_namespace_name(mcx, reqschema)? else {
+            return Err(Box::new(PgError::error(format!("cache lookup failed for schema {reqschema}"))));
+        };
+        search_path_element_check(reqname.as_str())?;
+        if reqname.as_str() != "pg_catalog" {
+            pathbuf.push_str(", ");
+            pathbuf.push_str(quote_ident(mcx, reqname.as_str())?.as_str());
         }
     }
     pathbuf.push_str(", pg_temp");
@@ -532,15 +566,7 @@ fn run_script_body(
             .to_string();
         let q_user_name = quote_ident(mcx, &user_name)?;
         t_sql = t_sql.replace("@extowner@", q_user_name.as_str());
-        if strpbrk(&user_name, QUOTING_RELEVANT_CHARS) {
-            return Err(ereport(ERROR)
-                .errcode(ERRCODE_INVALID_TEXT_REPRESENTATION)
-                .errmsg(format!(
-                    "invalid character in extension owner: must not contain any of \"{QUOTING_RELEVANT_CHARS}\""
-                ))
-                .into_error()
-                .into());
-        }
+        check_substitution_name(&user_name, None)?;
     }
 
     if !control.relocatable {
@@ -548,15 +574,8 @@ fn run_script_body(
         let replaced = t_sql.replace("@extschema@", q_schema_name.as_str());
         let changed = replaced != t_sql;
         t_sql = replaced;
-        if changed && strpbrk(schema_name, QUOTING_RELEVANT_CHARS) {
-            return Err(ereport(ERROR)
-                .errcode(ERRCODE_INVALID_TEXT_REPRESENTATION)
-                .errmsg(format!(
-                    "invalid character in extension \"{}\" schema: must not contain any of \"{QUOTING_RELEVANT_CHARS}\"",
-                    control.name
-                ))
-                .into_error()
-                .into());
+        if changed {
+            check_substitution_name(schema_name, Some(&control.name))?;
         }
     }
 
@@ -570,14 +589,8 @@ fn run_script_body(
         let replaced = t_sql.replace(&repltoken, q_schema_name.as_str());
         let changed = replaced != t_sql;
         t_sql = replaced;
-        if changed && strpbrk(&req_schema_name, QUOTING_RELEVANT_CHARS) {
-            return Err(ereport(ERROR)
-                .errcode(ERRCODE_INVALID_TEXT_REPRESENTATION)
-                .errmsg(format!(
-                    "invalid character in extension \"{reqextname}\" schema: must not contain any of \"{QUOTING_RELEVANT_CHARS}\""
-                ))
-                .into_error()
-                .into());
+        if changed {
+            check_substitution_name(&req_schema_name, Some(reqextname))?;
         }
     }
 

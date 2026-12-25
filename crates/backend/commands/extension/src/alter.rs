@@ -54,6 +54,8 @@ pub fn ExecAlterExtensionStmt<'mcx>(
             .into());
     }
 
+    crate::create::lock_extension(mcx, extname, false)?;
+
     let ext_rel = table::table_open(mcx, EXTENSION_RELATION_ID, AccessShareLock)?;
 
     let mut name = types_tuple::NameData::default();
@@ -223,9 +225,10 @@ pub(crate) fn ApplyExtensionUpdates(
             types_tuple::heap_getattr(ext_tup, Anum_pg_extension_extnamespace, desc, &mut isnull)
         }
         .as_oid();
-        let schema_name = lsyscache::get_namespace_name(mcx, schema_oid)?
-            .map(|s| s.as_str().to_string())
-            .unwrap_or_default();
+        crate::create::lock_schema_oid(schema_oid)?;
+        let Some(schema_name) = lsyscache::get_namespace_name(mcx, schema_oid)?.map(|s| s.as_str().to_string()) else {
+            return Err(Box::new(PgError::error(format!("cache lookup failed for schema {schema_oid}"))));
+        };
 
         let version_text = varlena::cstring_to_text(mcx, version_name.as_bytes())?;
         let mut repl_values = [Datum::null(); Natts_pg_extension];
@@ -265,6 +268,7 @@ pub(crate) fn ApplyExtensionUpdates(
                 is_create,
             )?;
             let reqschema = get_extension_schema(reqext)?;
+            crate::create::lock_schema_oid(reqschema)?;
             required_extensions.push(reqext);
             required_schemas.push(reqschema);
         }
@@ -334,7 +338,7 @@ pub fn AlterExtensionNamespace<'mcx>(
     extension_name: &str,
     newschema: &str,
 ) -> PgResult<ObjectAddress> {
-    let extension_oid = crate::get_extension_oid(extension_name, false)?;
+    let extension_oid = crate::create::lock_extension(mcx, extension_name, false)?;
     let nsp_oid = catalog_namespace::LookupCreationNamespace(mcx, newschema)?;
 
     // Permission check: must own extension. C: "we don't bother to check

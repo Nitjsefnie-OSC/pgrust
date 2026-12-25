@@ -51,12 +51,12 @@ pub fn ExecAlterExtensionContentsStmt<'mcx>(
         _ => {}
     }
 
-    // Shared lock on the extension so it can't be dropped concurrently.
+    // Excludes other mutations of the same extension (CVE-2026-6467).
     let (extension, ext_rel) = objectaddress_seams::get_object_address::call(
         mcx,
         ObjectType::OBJECT_EXTENSION,
         Node::mk_string(mcx, extname)?,
-        AccessShareLock,
+        ShareUpdateExclusiveLock,
         false,
     )?;
     debug_assert!(ext_rel.is_none());

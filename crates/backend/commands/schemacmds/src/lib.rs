@@ -14,7 +14,7 @@ use types_error::{
 };
 use types_guc::{PGC_S_SESSION, PGC_USERSET};
 use types_nodes::parsenodes::{CreateSchemaStmt, ObjectType};
-use types_nodes::NodeList;
+use types_nodes::{Node, NodeList};
 use types_rel::{NoLock, Relation, RowExclusiveLock};
 use types_tuple::{HeapTupleData, NameData, TupleDescData};
 
@@ -259,8 +259,18 @@ fn cache_lookup_failed(oid: Oid) -> Box<PgError> {
 // syscache; the by-name oid probe + oid-index scan is this repo's catalog
 // idiom, with the same error surface.
 pub fn RenameSchema<'mcx>(mcx: Mcx<'mcx>, oldname: &str, newname: &str) -> PgResult<Oid> {
+    // CVE-2026-6467: waits for extension scripts that resolve names in this schema.
+    let oldname_node = Node::mk_string(mcx, mcx::slice_borrow_in(mcx, oldname.as_bytes())
+        .map(|b| core::str::from_utf8(b).expect("copy of a &str"))?)?;
+    let (address, _) = objectaddress_seams::get_object_address::call(
+        mcx,
+        ObjectType::OBJECT_SCHEMA,
+        oldname_node,
+        types_rel::AccessExclusiveLock,
+        false,
+    )?;
+    let nsp_oid = address.objectId;
     let rel = table::table_open(mcx, NAMESPACE_RELATION_ID, RowExclusiveLock)?;
-    let nsp_oid = catalog_namespace::get_namespace_oid(oldname, false)?;
     let td = rel.descr();
     let mut scan = begin_oid_scan(mcx, &rel, nsp_oid)?;
     let oldtup = genam::systable_getnext(mcx, &mut scan)?

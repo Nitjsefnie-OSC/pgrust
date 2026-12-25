@@ -11,7 +11,9 @@ use types_error::{
 use parser_small1::ParseState;
 use types_nodes::parsenodes::{CreateSchemaStmt, DefElem};
 use types_nodes::rawnodes::CreateExtensionStmt;
-use types_rel::RowExclusiveLock;
+use types_nodes::parsenodes::ObjectType;
+use types_nodes::Node;
+use types_rel::{AccessShareLock, RowExclusiveLock, ShareUpdateExclusiveLock};
 
 use datum::Datum;
 use pg_depend::ObjectAddress;
@@ -44,6 +46,34 @@ pub struct CreateExtensionOptions<'a> {
     pub schema_name: Option<&'a str>,
     pub version_name: Option<&'a str>,
     pub cascade: bool,
+}
+
+// CVE-2026-6467: ALTER SCHEMA RENAME must wait while a script resolves names in the schema.
+fn lock_schema(mcx: Mcx<'_>, name: &str, missing_ok: bool) -> PgResult<Oid> {
+    let (address, _) = objectaddress_seams::get_object_address::call(
+        mcx,
+        ObjectType::OBJECT_SCHEMA,
+        Node::mk_string(mcx, str_in(mcx, name)?)?,
+        AccessShareLock,
+        missing_ok,
+    )?;
+    Ok(address.objectId)
+}
+
+pub(crate) fn lock_schema_oid(schema_oid: Oid) -> PgResult<()> {
+    lmgr::LockDatabaseObject(NAMESPACE_RELATION_ID, schema_oid, 0, AccessShareLock)
+}
+
+/// The extension's OID, locked against a concurrent ALTER EXTENSION; 0 if `missing_ok` and absent.
+pub(crate) fn lock_extension(mcx: Mcx<'_>, name: &str, missing_ok: bool) -> PgResult<Oid> {
+    let (address, _) = objectaddress_seams::get_object_address::call(
+        mcx,
+        ObjectType::OBJECT_EXTENSION,
+        Node::mk_string(mcx, str_in(mcx, name)?)?,
+        ShareUpdateExclusiveLock,
+        missing_ok,
+    )?;
+    Ok(address.objectId)
 }
 
 // CreateExtensionInternal (extension.c:1784-2017). `parents` guards CASCADE
@@ -103,7 +133,7 @@ fn CreateExtensionInternal(
 
     let mut schema_name: Option<String> = schema_name.map(str::to_string);
     if let Some(name) = &schema_name {
-        schema_oid = catalog_namespace::get_namespace_oid(name, false)?;
+        schema_oid = lock_schema(mcx, name, false)?;
     }
 
     if let Some(control_schema) = &control.schema {
@@ -122,7 +152,7 @@ fn CreateExtensionInternal(
 
         schema_name = Some(control_schema.clone());
         let name = schema_name.as_ref().expect("just set");
-        schema_oid = catalog_namespace::get_namespace_oid(name, true)?;
+        schema_oid = lock_schema(mcx, name, true)?;
 
         if schema_oid == InvalidOid {
             let stmt = CreateSchemaStmt {
@@ -135,7 +165,7 @@ fn CreateExtensionInternal(
             // for event triggers itself (schemacmds.c:187), as C does here.
             schemacmds::CreateSchemaCommand(mcx, &stmt, &mut |_, _, _| Ok(()))?;
             // CreateSchemaCommand includes CommandCounterIncrement.
-            schema_oid = catalog_namespace::get_namespace_oid(name, false)?;
+            schema_oid = lock_schema(mcx, name, false)?;
         }
     } else if schema_oid == InvalidOid {
         let search_path = catalog_namespace::fetch_search_path(mcx, false)?;
@@ -143,6 +173,7 @@ fn CreateExtensionInternal(
             return Err(no_schema_selected());
         }
         schema_oid = search_path[0];
+        lock_schema_oid(schema_oid)?;
         let name = lsyscache::get_namespace_name(mcx, schema_oid)?;
         match name {
             Some(n) => schema_name = Some(n.as_str().to_string()),
@@ -168,6 +199,7 @@ fn CreateExtensionInternal(
             is_create,
         )?;
         let reqschema = get_extension_schema(reqext)?;
+        lock_schema_oid(reqschema)?;
         required_extensions.push(reqext);
         required_schemas.push(reqschema);
     }
@@ -239,7 +271,7 @@ pub(crate) fn get_required_extension(
     parents: &[&str],
     is_create: bool,
 ) -> PgResult<Oid> {
-    let req_extension_oid = get_extension_oid(req_extension_name, true)?;
+    let req_extension_oid = lock_extension(mcx, req_extension_name, true)?;
     if req_extension_oid != InvalidOid {
         return Ok(req_extension_oid);
     }

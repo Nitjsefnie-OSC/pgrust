@@ -1075,6 +1075,73 @@ fn flatten_tlist_join_aliases<'mcx>(
     Ok(Some(out))
 }
 
+/// The targetlist's and, in a LATERAL subquery, the jointree quals' join alias Vars flattened before the
+/// `is_simple_subquery` recheck: once the join's inputs are pulled up an alias can stand for lateral references to the
+/// outer query, which the recheck must see.
+pub(crate) fn flatten_subquery_join_aliases<'mcx>(
+    run: &mut crate::run::PlannerRun<'mcx>,
+    sub: &mut Query<'mcx>,
+    lateral: bool,
+) -> PgResult<()> {
+    let Some(tl) = flatten_tlist_join_aliases(run, sub)? else { return Ok(()) };
+    sub.targetList = tl;
+    if !lateral {
+        return Ok(());
+    }
+    let mcx = run.mcx;
+    let last_ph_id = core::cell::Cell::new(run.glob.last_ph_id);
+    let root = vars::FjavRoot { last_ph_id: &last_ph_id };
+    let flatten = |quals: Node<'mcx>| {
+        vars::flatten_join_alias_vars(mcx, &sub.rtable, sub.jointree, Some(&root), quals)
+    };
+    let jt = sub.jointree.expect("jointree is a FromExpr");
+    let mut fromlist = NodeList::nil();
+    for child in &jt.fromlist {
+        fromlist.lappend(mcx, map_jointree_quals(mcx, child, &flatten)?)?;
+    }
+    let quals = jt.quals.map(flatten).transpose()?;
+    sub.jointree = Some(mcx::alloc_leak_in(mcx, FromExpr { fromlist, quals })?);
+    run.glob.last_ph_id = last_ph_id.get();
+    Ok(())
+}
+
+/// A copy of the jointree `node` with every qual replaced by `f` of it.
+fn map_jointree_quals<'mcx>(
+    mcx: Mcx<'mcx>,
+    node: Node<'mcx>,
+    f: &dyn Fn(Node<'mcx>) -> PgResult<Node<'mcx>>,
+) -> PgResult<Node<'mcx>> {
+    match node.node_tag() {
+        NodeTag::T_RangeTblRef => Ok(node),
+        NodeTag::T_FromExpr => {
+            let from = node.as_from_expr().unwrap();
+            let mut fromlist = NodeList::nil();
+            for child in &from.fromlist {
+                fromlist.lappend(mcx, map_jointree_quals(mcx, child, f)?)?;
+            }
+            Node::mk(mcx, FromExpr { fromlist, quals: from.quals.map(f).transpose()? })
+        }
+        NodeTag::T_JoinExpr => {
+            let j = node.as_join_expr().unwrap();
+            Node::mk(
+                mcx,
+                types_nodes::JoinExpr {
+                    jointype: j.jointype,
+                    isNatural: j.isNatural,
+                    larg: map_jointree_quals(mcx, j.larg, f)?,
+                    rarg: map_jointree_quals(mcx, j.rarg, f)?,
+                    usingClause: j.usingClause.clone_in(mcx)?,
+                    join_using_alias: j.join_using_alias,
+                    quals: j.quals.map(f).transpose()?,
+                    alias: j.alias,
+                    rtindex: j.rtindex,
+                },
+            )
+        }
+        other => panic!("flatten_join_alias_vars_in_jointree (prepjointree.c): {other:?}"),
+    }
+}
+
 // pull_up_simple_subquery (prepjointree.c). C copyObject's rte->subquery and
 // mutates the copy; here the offset pass rebuilds the pieces functionally, so
 // the shared tree is never written. PlaceHolderVar wrapping is structurally
@@ -1147,6 +1214,7 @@ fn pull_up_simple_subquery<'mcx>(
             run.append_rel_base = saved_base;
             result?;
         }
+        flatten_subquery_join_aliases(run, &mut sub_local, rte.lateral)?;
         // C rechecks after hacking on the copy; on failure the copy is
         // discarded and the RTE stays for set_subquery_pathlist.
         if !is_simple_subquery_sub(
@@ -1162,9 +1230,6 @@ fn pull_up_simple_subquery<'mcx>(
             // discarded copy or they dangle with sub-local relids.
             run.root.append_rel_list.truncate(appinfo_snap);
             return Ok(false);
-        }
-        if let Some(tl) = flatten_tlist_join_aliases(run, &sub_local)? {
-            sub_local.targetList = tl;
         }
         let sealed = Node::mk(mcx, sub_local)?;
         rewrite_manip::OffsetVarNodes(mcx, sealed, rtoffset, 0)?;
@@ -1198,6 +1263,7 @@ fn pull_up_simple_subquery<'mcx>(
             run.append_rel_base = saved_base;
             result?;
         }
+        flatten_subquery_join_aliases(run, &mut sub_local, rte.lateral)?;
         // C rechecks unconditionally after the recursive pull_up_subqueries:
         // nested pull-ups can leave the member's jointree bottoming out at a
         // JoinExpr or multiple RTEs, which is_safe_append_member must reject
@@ -1221,9 +1287,6 @@ fn pull_up_simple_subquery<'mcx>(
             // the functional offset passes below do not descend into SubLink
             // bodies, so take the sealed in-place route (deep copy first: the
             // cells copy still shares expression nodes with the plancache).
-            if let Some(tl) = flatten_tlist_join_aliases(run, &sub_local)? {
-                sub_local.targetList = tl;
-            }
             let sealed = Node::mk(mcx, sub_local)?;
             let deep = rewrite_manip::copy_query_node(mcx, sealed.as_query().expect("Query"))?;
             rewrite_manip::OffsetVarNodes(mcx, deep, rtoffset, 0)?;
@@ -1759,6 +1822,40 @@ impl<'a, 'mcx> nodes_core::NodeWalker<'mcx> for FindDependentPhvs<'a, 'mcx> {
     }
 }
 
+/// find_nested_dependent_phvs_walker (prepjointree.c): a PHV evaluated at some but not all of `siblings` that holds a PHV
+/// evaluated at the RESULT rel alone. With the RESULT rel gone the inner one is evaluated at the join of all siblings, too
+/// late for the outer one.
+struct FindNestedDependentPhvs<'a, 'mcx> {
+    inner: FindDependentPhvs<'a, 'mcx>,
+    siblings: types_nodes::Bitmapset<'mcx>,
+}
+impl<'a, 'mcx> nodes_core::NodeWalker<'mcx> for FindNestedDependentPhvs<'a, 'mcx> {
+    fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+        if let Some(phv) = node.as_place_holder_var() {
+            if phv.phlevelsup == self.inner.sublevels_up {
+                let at = phv.phrels.intersect(self.inner.baserels, self.inner.mcx)?;
+                if !self.inner.relids.is_subset(&at)
+                    && at.overlap(&self.siblings)
+                    && !self.siblings.is_subset(&at)
+                    && self.inner.visit(phv.phexpr)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        match node.as_query() {
+            Some(q) => self.visit_query_ref(q),
+            None => nodes_core::expression_tree_walker(node, self),
+        }
+    }
+    fn visit_query_ref(&mut self, q: &'mcx Query<'mcx>) -> PgResult<bool> {
+        self.inner.sublevels_up += 1;
+        let r = nodes_core::query_tree_walker(q, self, 0)?;
+        self.inner.sublevels_up -= 1;
+        Ok(r)
+    }
+}
+
 // find_dependent_phvs (prepjointree.c): any PHV anywhere in the Query (or the
 // append_rel_list) whose relids are exactly {varno}?
 pub(crate) fn find_dependent_phvs<'mcx>(
@@ -1870,7 +1967,13 @@ pub(crate) fn find_dependent_phvs_in_jointree<'mcx>(
             }
         }
     }
-    Ok(false)
+    // The outer PHV can stand anywhere in the query, as in its targetlist.
+    subrelids.del_member(varno);
+    nodes_core::query_tree_walker(
+        parse,
+        &mut FindNestedDependentPhvs { inner: w, siblings: subrelids },
+        0,
+    )
 }
 
 // remove_result_refs (prepjointree.c): retarget PHVs that were evaluated at

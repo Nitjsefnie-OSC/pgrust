@@ -402,7 +402,7 @@ fn pair_end(gx: &crate::graph::Gx<'_, '_>, q: usize, via_drain: bool) -> Result<
 /// Whether the fold of group `g` (pipeline `q`'s end) takes `P'`. A code register (MinCode / MaxCode) never does: its cells
 /// are a scan lane's codes, which `P'` does not carry. D4053 (D3119-L): a numeric register (SumNum / AvgNum / MinNum / MaxNum)
 /// does, its kept rows' datums folded through their mantissa at the register's scale (pair.rs, num_word.rs `word`), unless
-/// G1 the end is reached through a seeded drain (`via_drain`, dsx-0065), G2 the probe consumes a rerun set's slot (rnd-1062)
+/// G1 the end is reached through a seeded drain (`via_drain`) in a statement of several sets (`g1_sets`), G2 the probe consumes a rerun set's slot (rnd-1062)
 /// or G3 an Fp128 group key past the probe reaches a scan column (PS1-16's outer_kept keys it by its code; without G3 such
 /// a fold measured 11 % more instructions at W8).
 fn regs_take_pair(gx: &crate::graph::Gx<'_, '_>, q: usize, g: &gravity_decompose::ops::shared::agg::GroupDecl<'_>, via_drain: bool) -> bool {
@@ -410,7 +410,14 @@ fn regs_take_pair(gx: &crate::graph::Gx<'_, '_>, q: usize, g: &gravity_decompose
     if g.aggs.iter().any(|a| matches!(a.reg, Register::MinCode | Register::MaxCode)) {
         return false;
     }
-    !g.aggs.iter().any(|a| scan_register(a.reg)) || (!via_drain && !g2_rerun_slot(gx, q) && !g3_fp_key(gx, q, g))
+    !g.aggs.iter().any(|a| scan_register(a.reg)) || (!(via_drain && g1_sets(gx)) && !g2_rerun_slot(gx, q) && !g3_fp_key(gx, q, g))
+}
+
+/// G1 (D4053): a statement with grouping sets, a streamed union or a rerun set, where the pair would ask a seeded drain for
+/// a form lowerv4 refuses (dsx-0065: a ROLLUP over a UNION ALL of left joins). A lone keyed group behind the drain takes
+/// `P'` as its next arm like any other.
+fn g1_sets(gx: &crate::graph::Gx<'_, '_>) -> bool {
+    !gx.graph.unions.is_empty() || !gx.graph.reruns.is_empty() || gx.graph.groups.iter().any(|g| g.set.is_some())
 }
 
 /// G2 (D4053): probe pipeline `q` consumes a slot a rerun set holds (rnd-1062: `P'` copies `q`'s consumed slots and would open

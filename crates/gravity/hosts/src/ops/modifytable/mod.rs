@@ -3,6 +3,7 @@ pub(crate) mod index_later;
 pub mod index_maint;
 /// W6-D1112: the family's raw home (R6): write_check.rs's left sides evaluated in the row's context.
 pub(crate) mod raw;
+pub(crate) mod rows_later;
 pub mod trigger;
 pub mod trigger_before;
 pub mod trigger_stmt;

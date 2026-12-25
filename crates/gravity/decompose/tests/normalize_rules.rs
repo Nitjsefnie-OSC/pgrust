@@ -920,12 +920,13 @@ fn an_integer_identity_is_its_operand() {
     assert_eq!(identity_class(n), None);
 }
 
-/// `late_row`: an UPDATE joined to a grouped subquery (`.. FROM (SELECT v, sum(cost) ..) x WHERE x.v = o.v`) forms the
-/// subquery's whole row, its COPY mark's junk column, above the join from the row's columns, and not below it.
+/// `late_row`: an UPDATE whose windowed subquery probes the target's hash table (`.. FROM (SELECT k, .., row_number() ..) w
+/// WHERE w.k = lt.k AND w.rn = 1 AND lt.v < w.rn + w.amount`: every column read above) forms the subquery's whole row, its COPY mark's junk column, above the join from the row's
+/// columns, and not below it.
 #[test]
 fn a_writes_copied_row_is_formed_above_the_join() {
     let ctx = MemoryContext::new("normalize");
-    let fx = gravity_decompose::corpus::load(ctx.mcx(), include_str!("../../lowerv4/tests/hashjoin/update-resident.plan")).unwrap();
+    let fx = gravity_decompose::corpus::load(ctx.mcx(), include_str!("../../lowerv4/tests/hashjoin/update-probe.plan")).unwrap();
     let arena = gravity_program::Arena::new(1 << 22);
     let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the update maps");
     let ops = g.pipelines.iter().find(|p| p.ops.iter().any(|o| matches!(o, gravity_decompose::Op::Write(_)))).expect("the write's pipeline").ops.iter();
@@ -936,5 +937,6 @@ fn a_writes_copied_row_is_formed_above_the_join() {
     let row = to.iter().find_map(|n| n.as_target_entry()?.expr.as_row_expr()).expect("the row above it");
     let cols: Vec<i16> = row.args.iter().map(|a| a.as_var().unwrap().varattno).collect();
     let names: Vec<&str> = row.colnames.iter().map(|c| c.as_string().unwrap().sval).collect();
-    assert_eq!((&cols[..], &names[..]), (&[1, 2][..], &["v", "cost"][..]));
+    let below: Vec<i16> = cols.iter().map(|&c| from.iter().find_map(|n| n.as_target_entry().filter(|t| t.resno == c)?.expr.as_var()).unwrap().varattno).collect();
+    assert_eq!((&below[..], &names[..]), (&[1, 2, 3, 4, 5][..], &["k", "ord", "amount", "txt", "rn"][..]));
 }

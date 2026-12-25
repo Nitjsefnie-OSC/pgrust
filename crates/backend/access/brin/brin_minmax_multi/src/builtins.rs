@@ -69,17 +69,28 @@ fn fc_dist_int8(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datu
 fn fc_dist_tid(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     // SAFETY: tid args are live 6-byte ItemPointerData images.
     let (a, b) = unsafe { (arg_fixed::<6>(fcinfo, 0), arg_fixed::<6>(fcinfo, 1)) };
-    // C computes block*MaxHeapTuplesPerPage+off in uint32 (wraps) before the
-    // double conversion.
-    let tid_map = |t: [u8; 6]| -> f64 {
-        let bi_hi = u16::from_ne_bytes([t[0], t[1]]) as u32;
-        let bi_lo = u16::from_ne_bytes([t[2], t[3]]) as u32;
-        let posid = u16::from_ne_bytes([t[4], t[5]]) as u32;
-        ((bi_hi << 16 | bi_lo)
-            .wrapping_mul(MaxHeapTuplesPerPage as u32)
-            .wrapping_add(posid)) as f64
-    };
     ret_f64(tid_map(b) - tid_map(a))
+}
+
+fn tid_map(t: [u8; 6]) -> f64 {
+    let bi_hi = u16::from_ne_bytes([t[0], t[1]]) as u32;
+    let bi_lo = u16::from_ne_bytes([t[2], t[3]]) as u32;
+    let posid = u16::from_ne_bytes([t[4], t[5]]);
+    // in double: the product of a high block number overflows uint32
+    (bi_hi << 16 | bi_lo) as f64 * MaxHeapTuplesPerPage as f64 + posid as f64
+}
+
+#[test]
+fn tid_map_grows_with_the_block_number() {
+    let tid = |block: u32| {
+        let mut t = [0u8; 6];
+        t[0..2].copy_from_slice(&((block >> 16) as u16).to_ne_bytes());
+        t[2..4].copy_from_slice(&(block as u16).to_ne_bytes());
+        t[4..6].copy_from_slice(&1u16.to_ne_bytes());
+        tid_map(t)
+    };
+    assert_eq!(tid(14_759_339) - tid(14_759_338), MaxHeapTuplesPerPage as f64);
+    assert!(tid(u32::MAX - 1) > tid(20_000_000));
 }
 
 // C's PG_GETARG_NUMERIC: a 1B-short image (stored BRIN bounds keep the heap
@@ -100,8 +111,17 @@ fn fc_dist_numeric(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<D
     let (p1, p2) = unsafe { (arg_numeric_payload(fcinfo, 0)?, arg_numeric_payload(fcinfo, 1)?) };
     let a1 = ::adt_numeric::Num::from_payload(p1);
     let a2 = ::adt_numeric::Num::from_payload(p2);
-    let d = ::adt_numeric::ops::numeric_sub_common(a2, a1)?;
-    ret_f64(::adt_numeric::ops::numeric_float8(d.num())?)
+    // as float8's distance: two NaNs are the same, one is infinitely far
+    match (::adt_numeric::ops::numeric_is_nan(a1), ::adt_numeric::ops::numeric_is_nan(a2)) {
+        (true, true) => return ret_f64(0.0),
+        (false, false) => {}
+        _ => return ret_f64(f64::INFINITY),
+    }
+    // a difference that overflows numeric or float8 is infinite: an error would stop the summarization
+    ret_f64(match ::adt_numeric::ops::numeric_sub_common(a2, a1) {
+        Ok(d) => ::adt_numeric::ops::numeric_float8_no_overflow(d.num()),
+        Err(_) => f64::INFINITY,
+    })
 }
 
 fn fc_dist_uuid(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {

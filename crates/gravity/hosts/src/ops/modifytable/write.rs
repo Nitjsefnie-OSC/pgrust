@@ -1331,6 +1331,12 @@ impl WriteHost {
             let mut conflict_tid = ItemPointerData::default();
             let state_mcx = crate::ops::modifytable::index_maint::state_mcx(oc, bind_mcx, mcx)?;
             if !execindexing::ExecCheckIndexConstraints(state_mcx, mcx, oc, heap, slot, existing, &invalid, &self.recipe.arbiters, &mut conflict_tid)? {
+                // The conflicting row decides the outcome, so for SSI it has been read, also when nothing is written. The
+                // probe's dirty snapshot recorded no read: this one, under the statement's snapshot, does.
+                if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
+                    tableam::table_tuple_fetch_row_version(mcx, heap, &conflict_tid, &self.snapshot, existing)?;
+                    exectuples::exec_clear_tuple(existing, host_mcx);
+                }
                 match self.recipe.conflict {
                     Conflict::Update => {
                         // ExecOnConflictUpdate: the row locked (the executor's mode), a concurrent update or delete

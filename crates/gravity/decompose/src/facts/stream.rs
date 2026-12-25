@@ -546,7 +546,7 @@ pub fn sorts_stream<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
             if let Some(r) = x.as_aggref() {
                 plain &= r.aggdistinct.is_nil() && sorts_builtin(b, r);
                 hit |= r.aggkind != AGGKIND_NORMAL || !r.aggorder.is_nil();
-                hosted |= hosted_state(b, r);
+                hosted |= hosted_state(b, a, r);
                 return false;
             }
             true
@@ -566,7 +566,12 @@ pub fn sorts_stream<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
 /// ..), a bit string's, a numeric statistic's, a collect's. The host's states live in the arena's contexts, which nothing
 /// bounds by work_mem. A state of a by-value type is held in its slot (`by_ref_state`: an enum extreme's 4-byte oid), and
 /// a money sum's is a word: no context growth; a call the class table does not know is `ties_free`'s.
-fn hosted_state<'p>(b: &Builder<'p, '_>, r: &types_nodes::primnodes::Aggref<'_>) -> bool {
+fn hosted_state<'p>(b: &Builder<'p, '_>, a: &Agg<'p>, r: &types_nodes::primnodes::Aggref<'_>) -> bool {
+    if a.numCols > 0 && super::order::value_listed(b, r) {
+        // a percentile's values lie in its group's record, whose nodes have a temp file past the grant, where the group
+        // absorbs its Sort; a Sort it must read (an incremental one) brings its groups one by one
+        return crate::ops::group::absorb::key_sort(b, &a.plan, &a.grpColIdx[..(a.numCols as usize).min(a.grpColIdx.len())], a.grpCollations).is_none();
+    }
     let Some(row) = crate::ops::agg::trans::table::row(r.aggfnoid) else { return false };
     let arg = r.args.iter().filter_map(|n| n.as_target_entry()).map(|t| t.expr).next();
     let column = arg.is_some_and(|e| e.as_var().is_some() || e.as_relabel_type().is_some_and(|x| x.arg.as_var().is_some()));

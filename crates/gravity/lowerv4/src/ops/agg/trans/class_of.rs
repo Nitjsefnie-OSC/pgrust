@@ -27,6 +27,9 @@ pub(crate) fn class_of(cx: &impl Site, a: &AggDecl<'_>, mcx: Mcx<'_>) -> &'stati
 /// spilled one's datum class.num_wide's, num_carry.rs `datum`). A tree takes it only while road num.window is on: with
 /// the road off (`gravity_road_off`) the end folds the argument's value, which one word cannot hold (D2356).
 pub(crate) fn class_in(cx: &impl Site, a: &AggDecl<'_>, trees: bool, mcx: Mcx<'_>) -> &'static dyn FoldClass {
+    if let Some(list) = crate::ops::agg::trans::value_list::of(a) {
+        return list; // ahead of `num_dyn::of`, which knows a slot of its kind for its own
+    }
     let trees = trees && crate::face::source::on(crate::admit::refusal::Variant::Strategy(crate::face::strategy::NUM_WINDOW));
     if crate::ops::shared::agg::sorted(a) {
         return crate::face::fold::class(cx, KindId::ClassNumVarlena); // D1210: a host-sorted DISTINCT: the hosted fold (fmgr)

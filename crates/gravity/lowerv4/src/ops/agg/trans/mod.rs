@@ -24,4 +24,5 @@ pub(crate) mod kept;
 pub(crate) mod plain;
 pub(crate) mod plain_drain;
 pub(crate) mod slots;
+pub(crate) mod value_list;
 pub mod strategies;

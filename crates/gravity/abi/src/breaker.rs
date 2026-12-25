@@ -277,6 +277,9 @@ impl NumNode {
 }
 
 impl NumDyn {
+    /// The nodes a chain may have.
+    pub const SIDES_MAX: u64 = NUM_DYN_SIDES;
+
     pub fn sum(&self) -> i128 {
         ((self.hi as i128) << 64) | self.lo as i128
     }

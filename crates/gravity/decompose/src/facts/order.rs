@@ -100,19 +100,25 @@ pub fn absorb_order_free<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
     if a.aggsplit != 0 {
         return false;
     }
-    let (mut calls, mut seen) = (true, true);
-    for l in [&a.plan.targetlist, &a.plan.qual] {
-        for n in l.iter() {
-            // a node the walk cannot see into (false) could hide a call: keep the Sort
-            seen &= crate::expr::walk(n, &mut |x: Node<'p>| {
-                if let Some(r) = x.as_aggref() {
-                    calls &= call_order_free(b, r);
-                }
-                true
-            });
+    a.plan.targetlist.iter().chain(a.plan.qual.iter()).all(|n| calls_order_free(b, a, n))
+}
+
+/// Every aggregate call of `a` within `x` is `call_order_free` or a percentile kept as its values (`value_listed`); a node
+/// the walk cannot see into could hide one: false.
+fn calls_order_free<'p>(b: &Builder<'p, '_>, a: &Agg<'p>, x: Node<'p>) -> bool {
+    crate::walk::stack_check(); // D3748
+    if let Some(r) = x.as_aggref() {
+        if a.numCols > 0 && value_listed(b, r) {
+            // its ORDER BY clause is no node the walk knows, and holds no call
+            return r.args.iter().chain(r.aggfilter).all(|k| calls_order_free(b, a, k));
+        }
+        if !call_order_free(b, r) {
+            return false;
         }
     }
-    calls && seen
+    let mut free = true;
+    let known = crate::expr::kids(x, &mut |k| free &= calls_order_free(b, a, k));
+    free && known
 }
 
 /// Whether `child`, a plan child (`lefttree` / `righttree`) of `parent` (the node whose mapping runs, `free` its own
@@ -209,6 +215,21 @@ pub fn unordered_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child:
 /// or average (integer, numeric, money, interval), an integer / tid / byte-identical min or max, a bool or bit fold.
 pub(crate) fn call_order_free(b: &Builder<'_, '_>, r: &Aggref<'_>) -> bool {
     r.agglevelsup == 0 && r.aggorder.is_nil() && r.aggdistinct.is_nil() && r.aggdirectargs.is_nil() && class_absorb_free(b, r)
+}
+
+/// percentile_cont(float8) WITHIN GROUP (ORDER BY float8, ascending) at one constant fraction, folded whole: its
+/// answer is the group's values' alone, so a group that hashes its rows keeps them as a list in its record (road
+/// `agg.value_list`) and needs no Sort. A group without keys has no record: its caller asks for
+/// `numCols > 0`, and its call keeps the hosted state.
+pub(crate) fn value_listed(b: &Builder<'_, '_>, r: &Aggref<'_>) -> bool {
+    const PERCENTILE_CONT_FLOAT8: u32 = 3974;
+    const FLOAT8_LT: u32 = 672;
+    r.aggfnoid == PERCENTILE_CONT_FLOAT8
+        && (r.agglevelsup, r.aggsplit, r.args.len(), r.aggorder.len(), r.aggdirectargs.len()) == (0, 0, 1, 1, 1)
+        && r.aggdistinct.is_nil()
+        && r.aggorder.nth(0).as_sort_group_clause().is_some_and(|c| c.sortop == FLOAT8_LT)
+        && r.aggdirectargs.nth(0).as_const().is_some_and(|c| !c.constisnull)
+        && b.facts.default_on_road_on(crate::ops::shared::agg::VALUE_LIST_ROAD)
 }
 
 /// A DISTINCT call with no ORDER BY or direct argument whose distinct set folds the same in any row order: a count

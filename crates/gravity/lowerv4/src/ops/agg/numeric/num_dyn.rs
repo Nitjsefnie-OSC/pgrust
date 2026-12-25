@@ -26,7 +26,7 @@ crate::strategies! {
 pub(crate) const ROWS: Table = Table { strategies: &[(NUM_SIDE, &())], ..crate::ops::NONE };
 
 pub(crate) struct NumDynSum;
-static SUM: NumDynSum = NumDynSum;
+pub(crate) static SUM: NumDynSum = NumDynSum;
 
 /// The class of `a` where decompose gave it such a slot.
 pub(crate) fn of(a: &AggDecl<'_>) -> Option<&'static dyn FoldClass> {
@@ -40,7 +40,7 @@ fn avg(a: &AggDecl<'_>) -> bool {
     matches!(a.trans, Trans::Abi(SlotKind::AvgNumDyn))
 }
 
-fn load(b: &mut FunctionBuilder<'_>, env: &Env, a: &AggDecl<'_>, acc: &Acc<'_>) -> [Value; WORDS] {
+pub(crate) fn load(b: &mut FunctionBuilder<'_>, env: &Env, a: &AggDecl<'_>, acc: &Acc<'_>) -> [Value; WORDS] {
     match acc {
         Acc::Regs(r) => [r[0], r[1], r[2], r[3]],
         Acc::Slot { base, off, valid } => {
@@ -100,6 +100,17 @@ fn row(b: &mut FunctionBuilder<'_>, env: &Env, slot: Value, d: Value, counted: b
     b.switch_to(l_ok);
 }
 
+/// The `words` words of a slot no row has reached, set to the identity's.
+pub(crate) fn zero_new(b: &mut FunctionBuilder<'_>, env: &Env, base: Value, off: i32, valid: gravity_expr::emit::CellValid, words: i32) {
+    let held = crate::ops::shared::slots::slot_ok(b, env, base, valid);
+    let (l_new, l_add) = (b.create_block(&[]), b.create_block(&[]));
+    b.cond_br(held, (l_add, &[]), (l_new, &[]));
+    b.switch_to(l_new);
+    (0..words).for_each(|k| b.store(base, off + 8 * k, env.zero));
+    b.br(l_add, &[]);
+    b.switch_to(l_add);
+}
+
 /// `step` with the end's image cursor (dict/minmax_code.rs `step_with`), which the side values are copied to.
 pub(crate) fn step_with(b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>, args: &[CellRef<'_>], images: Option<Value>) {
     if args.len() != 1 {
@@ -113,14 +124,7 @@ pub(crate) fn step_with(b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<
             b.cond_br(ok, (l_do, &[]), (l_out, &[]));
             b.switch_to(l_do);
             if !env.rec_zeroed {
-                // the words of a slot no row has reached are the identity's
-                let held = crate::ops::shared::slots::slot_ok(b, env, base, valid);
-                let (l_new, l_add) = (b.create_block(&[]), b.create_block(&[]));
-                b.cond_br(held, (l_add, &[]), (l_new, &[]));
-                b.switch_to(l_new);
-                (0..if avg(a) { 4 } else { 3 }).for_each(|k| b.store(base, off + 8 * k, env.zero));
-                b.br(l_add, &[]);
-                b.switch_to(l_add);
+                zero_new(b, env, base, off, valid, if avg(a) { 4 } else { 3 });
             }
             let slot = b.ptr_add(base, env.zero, 1, off);
             row(b, env, slot, d, avg(a), images);

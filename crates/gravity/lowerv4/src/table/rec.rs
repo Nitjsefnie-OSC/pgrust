@@ -350,7 +350,7 @@ impl<'g, 'p> GroupRec<'g, 'p> {
     /// varlena key keeps its output copy (M6 L0-l); `None` when none does.
     pub fn images(&self, b: &mut FunctionBuilder<'_>, env: &Env, t: &TableDecl) -> Option<Value> {
         // N13: a keyed numeric extreme's side copies take the cursor too, as a numeric sum's side values (num_dyn.rs)
-        let keyed = self.aggs.iter().any(|a| crate::ops::shared::agg::order_keyed(&a.d) || crate::ops::agg::numeric::num_dyn::of(&a.d).is_some());
+        let keyed = self.aggs.iter().any(|a| crate::ops::shared::agg::order_keyed(&a.d) || crate::ops::agg::numeric::num_dyn::of(&a.d).is_some() || crate::ops::agg::trans::value_list::listed(&a.d));
         let (copies, at) = (keyed || self.aggs.iter().any(|a| crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode) || (0..self.reps.len()).any(|i| crate::table::emit_key::copies(self, i)), core::mem::offset_of!(gravity_kernels::host_abi::AggState, arena_cur));
         copies.then(|| crate::table::bypass::state(b, env, t)).map(|st| b.ptr_add(st, env.zero, 1, at as i32))
     }
@@ -580,11 +580,17 @@ impl<'g, 'p> GroupRec<'g, 'p> {
     /// state: a sum of `a`'s `aggtransno` (the planner's find_compatible_trans: one transition function, equal arguments
     /// and FILTER) in this record, `a` over one bare column, both simple calls (no DISTINCT, ORDER BY or split) in record
     /// slots of their own (no hosted state), in a group whose emit finishes the record (`finals_of`: a hashed or sorted
-    /// group, no pair set). Then `a` steps its count alone (`step`) and finishes over the sum's slot and its own. A pure
+    /// group, no pair set). Then `a` steps its count alone (`step`) and finishes over the sum's slot and its own. The later
+    /// percentiles of one value list read the first's (value_list.rs) and step nothing. A pure
     /// function of the declarations: the producer's record and the emit's view decide alike.
     pub fn share(&self, a: &Agg<'p>) -> Option<&Agg<'p>> {
         if !matches!(self.g.form, GroupForm::Hashed | GroupForm::Sorted | GroupForm::Group) {
             return None;
+        }
+        if crate::ops::agg::trans::value_list::listed(&a.d) {
+            // the first of the calls PostgreSQL gives this one's state (equal arguments, WITHIN GROUP order and FILTER)
+            let tno = |d: &AggDecl<'p>| d.node.as_aggref().map(|r| r.aggtransno).filter(|&t| t >= 0);
+            return self.aggs.iter().find(|s| crate::ops::agg::trans::value_list::listed(&s.d) && (s.d.aggno == a.d.aggno || tno(&s.d).is_some() && tno(&s.d) == tno(&a.d))).filter(|s| s.d.aggno != a.d.aggno);
         }
         if self.g.aggs.iter().any(|d| matches!(d.final_, FinalForm::Distinct | FinalForm::PairCount | FinalForm::PairFold)) {
             return None;

@@ -145,6 +145,7 @@ pub(crate) fn step_with(class: &'static dyn FoldClass, b: &mut FunctionBuilder<'
         // N13: a keyed numeric extreme's side copies take the cursor too
         KindId::ClassNumPacked if crate::ops::shared::agg::order_keyed(a) => crate::ops::agg::numeric::class_num::step_keyed(b, env, a, acc, args, images),
         KindId::ClassNumVarlena if crate::ops::agg::numeric::num_dyn::of(a).is_some() => crate::ops::agg::numeric::num_dyn::step_with(b, env, a, acc, args, images),
+        KindId::ClassOrdered if crate::ops::agg::trans::value_list::listed(a) => crate::ops::agg::trans::value_list::step_with(b, env, a, acc, args, images),
         _ => class.step(b, env, a, acc, args),
     }
 }

@@ -1193,10 +1193,61 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
             let v = if use_or { self.f } else { self.t };
             return Ok(Lowered { value: self.word(v), valid: self.t, err });
         }
+        // `x IN (texts)` and `x NOT IN (texts)`: one call over the list, not one an element
+        if hosted && elems.len() > 1 && use_or == !host::leaf_ne(call) && host::leaf_eq(call) {
+            return self.text_list(n, scalar, &elems, err);
+        }
+        self.any_all(n, scalar, &elems, err)
+    }
+
+    /// `scalar_array` over a list of texts whose bytes decide their equality: `host::text_in` answers for the whole list;
+    /// a NULL among the elements, a raise before them or an image that is not plain takes the elements one by one.
+    fn text_list(&mut self, n: &ScalarArrayOp, scalar: Lowered, elems: &[Lowered], err: Value) -> Result<Lowered, EmitError> {
+        let [l_some, l_fast, l_slow] = [(); 3].map(|_| self.b.create_block(&[]));
+        let l_join = self.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+        let (z, f, t) = (self.zero, self.f, self.t);
+        // the equality is strict: a NULL scalar over a list that is not empty is NULL
+        self.b.cond_br(scalar.valid, (l_some, &[]), (l_join, &[z, f, err]));
+        self.b.switch_to(l_some);
+        let known = elems.iter().fold(t, |k, e| self.and(k, e.valid));
+        let go = self.go_fresh(known, err);
+        self.b.cond_br(go, (l_fast, &[]), (l_slow, &[]));
+        self.b.switch_to(l_fast);
+        let list = self.b.declare_stack_slot(8 * elems.len() as u32, 8);
+        let list = self.b.stack_addr(list);
+        for (i, e) in elems.iter().enumerate() {
+            self.b.store(list, 8 * i as i32, e.value);
+        }
+        let out = self.b.declare_stack_slot(8, 8);
+        let out = self.b.stack_addr(out);
+        let count = self.b.iconst(Type::I64, elems.len() as i64);
+        let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
+        let h = self.b.declare_host_once("gravity_expr::text_in", &[Type::I64, Type::Ptr, Type::I64, Type::Ptr], Some(Type::I64), host::text_in as *const () as usize, quiet);
+        let status = self.b.call_host(h, &[scalar.value, list, count, out], Some(Type::I64)).unwrap();
+        let hit = self.b.icmp(IntCond::Eq, status, z);
+        let mut value = self.b.load(Type::I64, out, 0);
+        if !n.use_or {
+            let one = self.b.iconst(Type::I64, 1);
+            value = self.b.int_bin(IntBinOp::Xor, value, one);
+        }
+        self.b.cond_br(hit, (l_join, &[value, t, z]), (l_slow, &[]));
+        self.b.switch_to(l_slow);
+        let r = self.any_all(n, scalar, elems, err)?;
+        self.b.br(l_join, &[r.value, r.valid, r.err]);
+        self.b.switch_to(l_join);
+        let ps = self.b.block_params(l_join);
+        Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
+    }
+
+    /// `scalar_array` one element after another, `err` what was raised before them.
+    fn any_all(&mut self, n: &ScalarArrayOp, scalar: Lowered, elems: &[Lowered], mut err: Value) -> Result<Lowered, EmitError> {
+        let (site, use_or) = (n.site, n.use_or);
+        let call = &self.p.sites[site.0 as usize];
+        let hosted = !prim::is_prim(self.p, call, false);
         let mut alive = self.t;
         let mut decided = self.f;
         let mut any_null = self.f;
-        for e in elems {
+        for &e in elems {
             // GV-D1: PG stops at the first decided element and at a raise; a hosted compare past either never runs (its
             // error would stay in the site's cell for the row's raise to report)
             let r = if hosted {

@@ -1576,6 +1576,17 @@ fn reconsider_full_join_clause<'mcx>(
     let right_relids = relids_copy(mcx, &run.root.rinfo(rinfo).right_relids);
     let mergeopfamilies = run.root.rinfo(rinfo).mergeopfamilies;
 
+    // LEFTVAR need not come from the join's lefthand input ("a FULL JOIN b ON b.y = a.x"); a clause that does not relate
+    // one input to the other says nothing (PostgreSQL 50cbffb).
+    let (lhs, rhs) = (&sjinfo.syn_lefthand, &sjinfo.syn_righthand);
+    let (left_side, right_side) = if relids_is_subset(&left_relids, lhs) && relids_is_subset(&right_relids, rhs) {
+        (lhs, rhs)
+    } else if relids_is_subset(&left_relids, rhs) && relids_is_subset(&right_relids, lhs) {
+        (rhs, lhs)
+    } else {
+        return Ok(false);
+    };
+
     for i in 0..run.root.eq_classes.len() {
         let cur_ec = EcId(i as u32);
         {
@@ -1637,7 +1648,7 @@ fn reconsider_full_join_clause<'mcx>(
                     relids_copy(mcx, &left_relids),
                     min_security,
                 )?;
-                let jdomain = find_join_domain(run, &sjinfo.syn_lefthand)?;
+                let jdomain = find_join_domain(run, left_side)?;
                 if process_equivalence(run, &mut newrinfo, jdomain)? {
                     matchleft = true;
                 }
@@ -1653,7 +1664,7 @@ fn reconsider_full_join_clause<'mcx>(
                     relids_copy(mcx, &right_relids),
                     min_security,
                 )?;
-                let jdomain = find_join_domain(run, &sjinfo.syn_righthand)?;
+                let jdomain = find_join_domain(run, right_side)?;
                 if process_equivalence(run, &mut newrinfo, jdomain)? {
                     matchright = true;
                 }

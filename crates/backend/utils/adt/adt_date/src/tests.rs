@@ -196,6 +196,27 @@ fn date_timestamp_conversions() {
     );
 }
 
+/// The local day by division in zones of one offset, against the broken-down time, around midnights and both range ends.
+#[test]
+fn timestamptz_date_in_fixed_zones() {
+    gmt_session();
+    for off in [0, 19_800, -12_600, 45_296, -1] {
+        pgtz::set_session_timezone(pgtz::pg_tzset_offset(off).unwrap());
+        assert!(off == 0 || adt_timestamp::session_fixed_offset().is_some_and(|o| o.abs() == off.abs()));
+        let day = USECS_PER_DAY;
+        let near = [MIN_TIMESTAMP, MIN_TIMESTAMP + day, -8_000 * day, 0, 8_931 * day, END_TIMESTAMP - 2 * day, END_TIMESTAMP - 1];
+        for ts in near.into_iter().flat_map(|n| (-30..=30).map(move |h| n + h * 3_600_000_000)).flat_map(|t| [t - 1, t, t + 45_295_999_999]) {
+            if !IS_VALID_TIMESTAMP(ts) {
+                continue;
+            }
+            let (mut tm, mut fsec, mut z) = (pg_tm::default(), 0, 0);
+            timestamp2tm(ts, Some(&mut z), &mut tm, &mut fsec, None, None).unwrap();
+            assert_eq!(timestamptz_date(ts).unwrap(), date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE, "{ts} at {off}");
+        }
+    }
+    tz::pg_timezone_initialize().unwrap();
+}
+
 #[test]
 fn date_cross_type_comparisons() {
     gmt_session();

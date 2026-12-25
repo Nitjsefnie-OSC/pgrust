@@ -24,7 +24,7 @@ use adt_datetime::{
 };
 use adt_timestamp::{
     interval, timestamp2tm, DecodeTimezoneName, DetermineTimeZoneAbbrevOffsetTS, GetEpochTime,
-    PartValue, TzLookup, DT_NOBEGIN, DT_NOEND, IS_VALID_TIMESTAMP, MIN_TIMESTAMP,
+    PartValue, TzLookup, DT_NOBEGIN, DT_NOEND, END_TIMESTAMP, IS_VALID_TIMESTAMP, MIN_TIMESTAMP,
     TIMESTAMP_IS_NOBEGIN, TIMESTAMP_IS_NOEND, TIMESTAMP_NOT_FINITE,
 };
 use numeric::{int64_div_fast_to_numeric, int64_to_numeric, numeric_in};
@@ -606,6 +606,13 @@ pub fn timestamptz_date(timestamp: TimestampTz) -> PgResult<DateADT> {
     }
     if TIMESTAMP_IS_NOEND(timestamp) {
         return Ok(DATEVAL_NOEND);
+    }
+    // a zone of one offset (SET TimeZone takes none with leap seconds): the local day by division. The first and the
+    // last days of the range, where the local day may lie outside it, go the long way.
+    if (MIN_TIMESTAMP + USECS_PER_DAY..END_TIMESTAMP - USECS_PER_DAY).contains(&timestamp) {
+        if let Some(off) = adt_timestamp::session_fixed_offset() {
+            return Ok((timestamp + off * USECS_PER_SEC).div_euclid(USECS_PER_DAY) as DateADT);
+        }
     }
     let mut tm = pg_tm::default();
     let mut fsec: fsec_t = 0;

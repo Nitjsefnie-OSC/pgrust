@@ -35,7 +35,12 @@ pub(crate) mod carry {
         let neg4 = |m: [u64; 4]| { let mut o = [0u64; 4]; let mut k = true; for i in 0..4 { let (v, c) = (!m[i]).overflowing_add(k as u64); o[i] = v; k = c; } o };
         let mut m = [lo, w1, w2, w3];
         if neg { m = neg4(m); }
-        (d.min(scale)..scale).for_each(|_| _ = agg_final::wide_divrem(&mut m, 10));
+        let mut down = scale.saturating_sub(d) as u32;
+        while down != 0 {
+            let k = down.min(19);
+            agg_final::wide_divrem(&mut m, 10u64.pow(k));
+            down -= k;
+        }
         if neg { m = neg4(m); }
         let mut e = ErrSlot::NONE;
         let v = match n {

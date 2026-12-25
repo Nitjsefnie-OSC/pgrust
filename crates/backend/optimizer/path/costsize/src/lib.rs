@@ -2850,7 +2850,9 @@ fn cost_tuplesort(
     let input_bytes = relation_byte_size(tuples, width);
     let sort_mem_bytes = sort_mem as i64 * 1024;
     let tuples = tuples.max(2.0);
-    let comparison_cost = comparison_cost + 2.0 * gucs::cpu_operator_cost();
+    static OPS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let ops = *OPS.get_or_init(|| std::env::var("PGRUST_SORT_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0));
+    let comparison_cost = comparison_cost + ops * gucs::cpu_operator_cost();
 
     let (output_tuples, output_bytes) = if limit_tuples > 0.0 && limit_tuples < tuples {
         (limit_tuples, relation_byte_size(limit_tuples, width))

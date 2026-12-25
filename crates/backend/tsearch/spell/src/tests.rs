@@ -548,3 +548,16 @@ fn af_count_int_max_reports_wrapped_alloc_size() {
     };
     assert_eq!(e, "invalid memory alloc request size 18446744056529682432");
 }
+
+#[test]
+fn compound_flags_before_the_flag_line_take_its_mode() {
+    let _ = ::stack_depth::set_stack_base();
+    let path = std::env::temp_dir().join(format!("pgrust_spell_late_flag_{}.aff", std::process::id()));
+    std::fs::write(&path, b"COMPOUNDFLAG 101\nFLAG num\nCOMPOUNDBEGIN 102\n").expect("stage affix fixture");
+    let mut obj = crate::IspellDict::new(static_mcx());
+    obj.ni_start_build().expect("ni_start_build");
+    obj.ni_import_affixes(path.as_os_str().as_encoded_bytes()).expect("import");
+    std::fs::remove_file(&path).expect("remove fixture");
+    assert_eq!(obj.compound_affix_flags.len(), 2);
+    assert!(obj.compound_affix_flags.iter().all(|f| matches!(f.flag, crate::FlagKey::Num(_))));
+}

@@ -100,7 +100,7 @@ impl<'mcx> IspellDict<'mcx> {
                 FlagMode::Num => {
                     let rest = &sflagset[*pos..];
                     let (raw, consumed, valid) = strtol(rest);
-                    let s_val = raw as i32;
+                    let s_val = raw.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                     if consumed == 0 || !valid {
                         return Err(config_file_error(format!(
                             "invalid affix flag \"{}\"",
@@ -547,7 +547,7 @@ impl<'mcx> IspellDict<'mcx> {
     ) -> PgResult<()> {
         if self.flag_mode == FlagMode::Num {
             let (raw, consumed, valid) = strtol(s);
-            let i = raw as i32;
+            let i = raw.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             if consumed == 0 || !valid {
                 return Err(config_file_error(format!(
                     "invalid affix flag \"{}\"",
@@ -588,17 +588,30 @@ impl<'mcx> IspellDict<'mcx> {
             p += clen;
         }
 
-        let mut entry = CompoundAffixFlag {
-            flag: FlagKey::Num(0),
+        // A string until the file is read: a FLAG line may still follow and change the mode.
+        let entry = CompoundAffixFlag {
+            flag: FlagKey::Str(sflag),
             flag_mode: self.flag_mode,
-            value: 0,
+            value: val,
         };
-        self.set_compound_affix_flag_value(&mut entry, &sflag, val)?;
 
         let mcx = self.mcx;
         reserve_one(mcx, &mut self.compound_affix_flags)?;
         self.compound_affix_flags.push(entry);
         self.usecompound = true;
+        Ok(())
+    }
+
+    // Every compound flag converted by the final flag mode.
+    fn convert_compound_affix_flags(&mut self) -> PgResult<()> {
+        for i in 0..self.compound_affix_flags.len() {
+            let mut entry = self.compound_affix_flags[i].clone();
+            if let FlagKey::Str(s) = &entry.flag {
+                let (s, val) = (s.clone(), entry.value);
+                self.set_compound_affix_flag_value(&mut entry, &s, val)?;
+                self.compound_affix_flags[i] = entry;
+            }
+        }
         Ok(())
     }
 
@@ -650,7 +663,7 @@ impl<'mcx> IspellDict<'mcx> {
                 ))
                 .into());
             }
-            let curaffix = raw as i32;
+            let curaffix = raw.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             if curaffix > 0 && curaffix < self.affix_data.len() as i32 {
                 // upstream 4689ea9ceee3 (18.6): Fix memory-safety bugs in the ispell/hunspell dictionary loader.
                 if curaffix >= filled {
@@ -692,6 +705,7 @@ impl<'mcx> IspellDict<'mcx> {
             rd.with_context(r)?;
         }
         drop(rd);
+        self.convert_compound_affix_flags()?;
 
         if self.compound_affix_flags.len() > 1 {
             let tmp: Vec<CompoundAffixFlag> =
@@ -922,6 +936,7 @@ impl<'mcx> IspellDict<'mcx> {
             }
         }
         if !isnewformat {
+            self.convert_compound_affix_flags()?;
             return Ok(());
         }
 

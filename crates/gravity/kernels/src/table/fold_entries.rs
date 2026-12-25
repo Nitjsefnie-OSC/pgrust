@@ -149,8 +149,8 @@ fn estimate_asks_bypass(t: &T1, groups: u64, width: u16) -> bool {
 /// Below it: `ADAPT_FACTOR`, the rule before. One owner folds every appended row, and keys with locality fold in the
 /// table at about a record a key: an early bypass appended every row, count(DISTINCT) of ~200k such keys at W0 1.62-1.70x
 /// and a one-worker GROUP BY of 28.5k order keys over its 171k items 1.135x (posture DEV t1l / cliff rnd-2746), where
-/// spread keys gained 0.73-0.84x (24-byte GROUP BY, 24k..128k keys). Telling the two apart needs a sign that an evicted
-/// key came back (DESIGN-OPEN, HITS9-E5).
+/// spread keys gained 0.73-0.84x (24-byte GROUP BY, 24k..128k keys). At the confirmation the rows its records hold tell the
+/// two apart (`T1::folds`).
 fn est_bypass_load(width: u16) -> u64 {
     if width >= gravity_abi::breaker::PARTITION_WIDE_WIDTH { 1 } else { ADAPT_FACTOR }
 }
@@ -451,6 +451,11 @@ pub(crate) unsafe fn locate(ctx: *mut Ctx, st: *mut AggState, keys: &[u64]) -> R
         return Ok(p);
     }
     if (*t).flags & T1_EST != 0 && (*t).evictions >= EST_CONFIRM && 2 * (*t).len as u64 >= (*t).cap as u64 {
+        if (*t).folds() {
+            // the keys come in runs the table folds: the estimate is dropped, `observe` watches from here on
+            (*t).flags &= !T1_EST;
+            return locate(ctx, st, keys);
+        }
         // the estimate's bypass, confirmed by evictions: the table drained, the claim's row loop told (its bypass word), this record appended
         while !T1::drain(t) {
             agg_flush(ctx, st)?;
@@ -467,7 +472,7 @@ pub(crate) unsafe fn locate(ctx: *mut Ctx, st: *mut AggState, keys: &[u64]) -> R
     let r = T1::open_at_hashed(t, home, keys, hash);
     let size = (*(*st).layout.ptr()).size() as usize;
     // a record wider than the copy below stays in table mode
-    if size <= 256 && (*t).flags & T1_EST == 0 && (*t).observe() && !hosted_layout(&*(*st).layout.ptr()) {
+    if size <= 256 && (*t).flags & T1_EST == 0 && (*t).observe() && !hosted_layout(&*(*st).layout.ptr()) && !(*t).folds() {
         // the observation says bypass: the table drained, this record moved to its partition's buffer
         let mut tmp = [0u8; 256];
         core::ptr::copy_nonoverlapping(r, tmp.as_mut_ptr(), size);

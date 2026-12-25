@@ -186,3 +186,38 @@ fn a_hosted_table_stays_keyed_where_a_plain_one_takes_the_bypass() {
         }
     }
 }
+
+/// Keys past the table's slots that come in runs (four rows each, the next key only then) fold in the table: every key evicts
+/// one, so neither the estimate's confirmation nor the observed window may take that for thrash. The same keys with a row
+/// each take the bypass on both roads. The sentinel counts from 1 (implicit) or from 0 (the group's own count).
+#[test]
+fn a_table_that_folds_its_runs_is_kept_past_its_slots() {
+    use gravity_abi::breaker::T1_EST;
+    const IMPLICIT: RecordLayout = RecordLayout::with_sentinel(&[KeyKind::I64], &[SlotKind::MaxI64], true, None);
+    const COUNTED: RecordLayout = RecordLayout::with_sentinel(&[KeyKind::I64], &[SlotKind::Count], true, Some(0));
+    for (layout, base) in [(&IMPLICIT, 1), (&COUNTED, 0)] {
+        for (run, groups) in [(4u64, 5_000_000u64), (4, 64), (1, 5_000_000), (1, 64)] {
+            let mut b = Bound::new();
+            let ctx = b.ctx();
+            let mut st = [0u64; AGG_STATE_BYTES as usize / 8 + 2]; // the append count and the bypass word behind it
+            let mut img = [0u8; 256];
+            unsafe {
+                assert_eq!(agg_open(ctx, st.as_mut_ptr() as *mut u8, layout, 0, groups), 0);
+                let t = partial(ctx) as *mut T1;
+                assert_eq!((*t).flags & T1_EST != 0, groups > 64, "the estimate asks");
+                // past the confirmation (half the slots and 64 evictions), or past the window (`adapt_win`)
+                let keys = if groups > 64 { (*t).cap as u64 * 5 / 4 } else { 6 * (*t).cap as u64 };
+                for x in 0..run * keys {
+                    img.fill(0);
+                    let src = Rec::at(img.as_mut_ptr(), layout);
+                    src.open(&[(x / run + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1]);
+                    src.add_count(layout.sentinel_slot(), 1);
+                    assert_eq!(src.count(layout.sentinel_slot()), base + 1, "a row's image");
+                    assert_eq!(agg_miss(ctx, st.as_mut_ptr() as *mut u8, img.as_ptr()), 0, "row {x}");
+                }
+                assert!((*t).evictions > 0 || run == 1, "the keys outran the slots");
+                assert_eq!((*t).flags & T1_BYPASS != 0, run == 1, "{run} rows a key, estimate {groups}: the bypass");
+            }
+        }
+    }
+}

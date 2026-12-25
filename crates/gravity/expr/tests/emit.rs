@@ -2858,6 +2858,39 @@ fn datetime_part_and_trunc_match_the_incumbent() {
     assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
 
+/// `date_bin` (6177) and `timestamp + / - interval` (2032, 2033) by a constant interval, over the timestamp rows and the
+/// words where an origin's difference, a bin or a sum leaves the range: values and errors, through the four evaluators.
+#[test]
+fn constant_spans_match_the_incumbent() {
+    const EPOCH: i64 = -946_684_800_000_000;
+    const HOUR: i64 = USECS_DAY / 24;
+    let mut rows = ts_rows();
+    for at in [TS_MIN, TS_MIN + HOUR, TS_END, i64::MAX + EPOCH, EPOCH, 0, 777] {
+        rows.extend((-3..=3).map(|d| vec![Some(at.saturating_add(d) as u64)]));
+    }
+    let mut cases = Vec::new();
+    let mut spans = 0;
+    for (time, day, month) in [(HOUR, 0, 0), (6 * HOUR, 0, 0), (0, 1, 0), (HOUR, 7, 0), (1, 0, 0), (777, 0, 0), (1 << 20, 0, 0), (i64::MAX / 2, 0, 0), (1 << 61, 0, 0), (0, 0, 0), (-HOUR, 0, 0), (0, 0, 1), (i64::MIN, i32::MIN, i32::MIN), (i64::MAX, i32::MAX, i32::MAX)] {
+        for origin in [EPOCH, 0, 777, TS_MIN, TS_END - 1, i64::MAX] {
+            cases.push(tc(leak(format!("date_bin {time} {day} {month} #{spans}")), &[TIMESTAMPOID], &rows, TIMESTAMPOID, move |m| funcexpr(m, 6177, TIMESTAMPOID, 0, &[interval_const(m, time, day, month), scan_var(m, 1, TIMESTAMPOID), konst(m, TIMESTAMPOID, 8, true, Some(Datum::from_i64(origin)))])));
+            spans += 1;
+        }
+        for f in [2032, 2033] {
+            cases.push(tc(leak(format!("{f} {time} {day} {month}")), &[TIMESTAMPOID], &rows, TIMESTAMPOID, move |m| funcexpr(m, f, TIMESTAMPOID, 0, &[scan_var(m, 1, TIMESTAMPOID), interval_const(m, time, day, month)])));
+        }
+    }
+    let mut bad = Vec::new();
+    for c in &cases {
+        let r = run_case(c);
+        for i in 0..c.rows.len() {
+            if !(r.incumbent[i] == r.interp[i] && r.incumbent[i] == r.tpde[i] && r.eval[i] == r.incumbent[i]) {
+                bad.push(format!("{} row {i} {:?}: eval {:?} incumbent {:?} interp {:?} tpde {:?}", c.name, c.rows[i], r.eval[i], r.incumbent[i], r.interp[i], r.tpde[i]));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+}
+
 /// The sqlstate in the status word (lane one-refuser): a raising row's mask names the incumbent's
 /// sqlstate and message, byte for byte, through every evaluator.
 #[test]

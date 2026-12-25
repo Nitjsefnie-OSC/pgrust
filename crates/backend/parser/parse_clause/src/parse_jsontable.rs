@@ -103,12 +103,15 @@ pub(crate) fn transformJsonTable<'mcx>(
                 location: jt.location,
             },
         )?;
-        tf.docexpr = Some(parse_expr::transformExpr(
+        let docexpr = parse_expr::transformExpr(
             mcx,
             pstate,
             jfe,
             ParseExprKind::EXPR_KIND_FROM_FUNCTION,
-        )?);
+        )?;
+        // assign_query_collations skips the range table; before the PASSING copies below.
+        parse_collate::assign_expr_collations(mcx, pstate, docexpr)?;
+        tf.docexpr = Some(docexpr);
 
         let plan = transformJsonTableColumns(
             mcx,

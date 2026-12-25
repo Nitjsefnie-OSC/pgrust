@@ -671,6 +671,12 @@ fn report_concurrent_index(idx: &ReindexIndexInfo, phase: i64) {
     );
 }
 
+// CVE-2026-116336: a session lock does not stop its own session, so index functions are
+// kept from dropping or altering these by holding each open (CheckTableNotInUse).
+fn pin_relations<'mcx>(mcx: Mcx<'mcx>, locks: &[LockRelId]) -> PgResult<Vec<types_rel::Relation<'mcx>>> {
+    locks.iter().map(|l| relation_seams::relation_open::call(mcx, l.relId, types_rel::NoLock)).collect()
+}
+
 fn ReindexRelationConcurrently<'mcx>(
     mcx: Mcx<'mcx>,
     relationOid: Oid,
@@ -935,7 +941,9 @@ fn ReindexRelationConcurrently<'mcx>(
 
         report_concurrent_index(newidx, PROGRESS_CREATEIDX_PHASE_BUILD);
 
+        let pinned = pin_relations(mcx, &relation_locks)?;
         catalog_index::index_concurrently_build(mcx, newidx.table_id, newidx.index_id)?;
+        drop(pinned);
 
         snapmgr::PopActiveSnapshot()?;
         xact::CommitTransactionCommand()?;
@@ -965,7 +973,9 @@ fn ReindexRelationConcurrently<'mcx>(
 
         report_concurrent_index(newidx, PROGRESS_CREATEIDX_PHASE_VALIDATE_IDXSCAN);
 
+        let pinned = pin_relations(mcx, &relation_locks)?;
         catalog_index::validate_index(mcx, newidx.table_id, newidx.index_id, &snapshot)?;
+        drop(pinned);
 
         let limit_xmin = snapshot.xmin;
         snapmgr::PopActiveSnapshot()?;

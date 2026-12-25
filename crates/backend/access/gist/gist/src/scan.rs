@@ -102,6 +102,11 @@ pub fn gistrescan(
         crate::non_gist_opaque()
     };
 
+    // killed items still pending describe the last scan's page
+    so.numKilled = 0;
+    so.curBlkno = InvalidBlockNumber;
+    so.curPageLSN = 0;
+
     // queue reuse replaces C's scanCxt/queueCxt dance: reset + reuse slots;
     // gistscan.c:157: the queue context exists from the second rescan on.
     if so.queue_allocated && so.queue_cxt.is_none() {

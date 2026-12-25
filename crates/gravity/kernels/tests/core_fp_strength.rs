@@ -1,5 +1,5 @@
 //! Hash contract S0 (docs/gravity/hash-contract.md §3.6): the kernels' fingerprint host `text_fp` (`host_abi.rs:1754`) is full
-//! strength — SipHash-2-4-128 under the installed key over the WHOLE payload, in both header forms, at every length to 4096 and
+//! strength — the process's Fp128 over the WHOLE payload, in both header forms, at every length to 4096 and
 //! for keys differing at any one byte.
 use gravity_kernels::host_abi::text_fp;
 
@@ -23,7 +23,6 @@ fn fp(img: &[u8]) -> [u64; 2] {
 #[test]
 fn text_fp_hashes_every_byte_of_the_payload() {
     let _ = gravity_dict::fp::install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
-    let (k0, k1) = gravity_dict::fp::seed().unwrap();
     let mut x = 0x2545_F491_4F6C_DD1Du64;
     let mut lens: Vec<usize> = (0..=300).collect();
     lens.extend((301..=4096).step_by(61));
@@ -37,7 +36,7 @@ fn text_fp_hashes_every_byte_of_the_payload() {
                 x as u8
             })
             .collect();
-        let want = gravity_dict::fp::siphash128(k0, k1, &bytes);
+        let want = gravity_dict::fp::fp128(&bytes).unwrap();
         for short in [true, false] {
             if short && len > 126 {
                 continue;

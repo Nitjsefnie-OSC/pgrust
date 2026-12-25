@@ -57,10 +57,9 @@ fn the_seed_installs_once_and_the_table_carries_the_seeded_fingerprints() {
     }
     install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
     assert!(!install(1, 2), "the first seed stays");
-    let (k0, k1) = seed().unwrap();
     let t = Fp128::build(&d, &mut r, &mut |v| Ok(v)).unwrap();
     for (i, e) in d.entries.iter().enumerate() {
-        assert_eq!(unsafe { t.get(i as u32) }, siphash128(k0, k1, e), "code {i}");
+        assert_eq!(unsafe { t.get(i as u32) }, keys().unwrap().fp_bytes(e), "code {i}");
         assert_eq!(fp128(e), Some(unsafe { t.get(i as u32) }));
     }
     assert_ne!(unsafe { t.get(1) }, unsafe { t.get(2) });

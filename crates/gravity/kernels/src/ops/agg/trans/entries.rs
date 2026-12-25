@@ -1,5 +1,5 @@
 //! The agg family's host entries for varlena keys and values: the detoast of a compressed or external key
-//! (`m6_detoast`), the fingerprint seed (`m6_fp_seed`), a numeric's exact image (`m6_num_fp`), a hosted key's canonical
+//! (`m6_detoast`), a payload's fingerprint (`m6_fp`), a numeric's exact image (`m6_num_fp`), a hosted key's canonical
 //! image (`m6_hosted_fp`), an integral extract's group key word (`m6_extract_word`) and the ICU sort-key prefix
 //! (`m6_coll_prefix`). Each is listed in the `hosts:` rows of the lowerv4 file that calls it. The entries are written in
 //! the raw child as `contract::host` functions, each body under the one landing pad (PG's error stashed, `ERROR`
@@ -8,7 +8,7 @@
 //! hosts crate's dependencies is reached through a handle word (hosted.rs's `AggHead`).
 mod raw;
 
-pub use raw::{m6_coll_prefix, m6_detoast, m6_extract_word, m6_fp_seed, m6_hosted_fp, m6_num_fp};
+pub use raw::{m6_coll_prefix, m6_detoast, m6_extract_word, m6_fp, m6_hosted_fp, m6_num_fp};
 
 use gravity_abi::status::ERROR;
 use gravity_fn::PgError;
@@ -196,12 +196,12 @@ mod tests {
     }
 
     #[test]
-    fn m6_fp_seed_hands_back_the_installed_seed() {
+    fn m6_fp_is_the_payloads_fp128() {
         let _ = gravity_dict::fp::install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
         let mut out = [0u64; 2];
-        assert_eq!(unsafe { m6_fp_seed(out.as_mut_ptr() as u64) }, 0);
-        let (k0, k1) = gravity_dict::fp::seed().expect("installed");
-        assert_eq!(out, [k0, k1]);
+        let b = b"a text of more than one block";
+        assert_eq!(unsafe { m6_fp(b.as_ptr() as u64, b.len() as u64, out.as_mut_ptr() as u64) }, 0);
+        assert_eq!(Some(out), gravity_dict::fp::fp128(b));
     }
 
     /// A long-form numeric payload: `n_sign_dscale` (0x4000 when `neg`), the weight, the base-10000 digits.

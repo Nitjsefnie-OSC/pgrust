@@ -602,13 +602,13 @@ pub struct Fp128 {
 impl Fp128 {
     /// `NoSeed` when the process seed is not installed (`fp::install`).
     pub fn build(dict: &dyn Dict, region: &mut Region, f: &mut dyn FnMut(View) -> Result<View, Fault>) -> Result<Fp128, BuildError> {
-        let (k0, k1) = crate::fp::seed().ok_or(BuildError::NoSeed)?;
+        let keys = crate::fp::keys().ok_or(BuildError::NoSeed)?;
         let mut b = Build::start(dict, region, crate::lane::ELEM_FP128)?;
         let vals = region.alloc_zeroed(b.ncodes() as usize * 16, 8)? as *mut [u64; 2];
         sweep(dict, region, &mut b, &mut |code, v, _| {
             let d = f(v)?;
             // SAFETY: `code < ncodes`; `d` is the caller's live view.
-            unsafe { *vals.add(code as usize) = crate::fp::siphash128(k0, k1, d.bytes()) };
+            unsafe { *vals.add(code as usize) = keys.fp_bytes(d.bytes()) };
             Ok(())
         })?;
         // SAFETY: the header this build wrote.
@@ -642,7 +642,7 @@ impl Fp128 {
     /// The fingerprints of `f(code)`'s bytes over a code range (a derived value per code: the bytes
     /// need only live through the call); a faulting code is a fault bit.
     pub fn build_by_code(codes: &Codes, region: &mut Region, f: &mut dyn FnMut(u32) -> Result<View, Fault>) -> Result<Fp128, BuildError> {
-        let (k0, k1) = crate::fp::seed().ok_or(BuildError::NoSeed)?;
+        let keys = crate::fp::keys().ok_or(BuildError::NoSeed)?;
         let mut b = Build::start(codes, region, crate::lane::ELEM_FP128)?;
         let vals = region.alloc_zeroed(b.ncodes() as usize * 16, 8)? as *mut [u64; 2];
         for code in 0..b.ncodes() {
@@ -651,7 +651,7 @@ impl Fp128 {
             }
             match f(code) {
                 // SAFETY: `code < ncodes`; `d` is live for the call.
-                Ok(d) => unsafe { *vals.add(code as usize) = crate::fp::siphash128(k0, k1, d.bytes()) },
+                Ok(d) => unsafe { *vals.add(code as usize) = keys.fp_bytes(d.bytes()) },
                 Err(_) => b.fault(region, code)?,
             }
         }
@@ -660,10 +660,10 @@ impl Fp128 {
     }
 
     /// `build_by_code` over values known equal by a canonical index (`Derived::canonical`): the
-    /// SipHash runs once per distinct value (`ndistinct` of them), every other code copies its
+    /// hash runs once per distinct value (`ndistinct` of them), every other code copies its
     /// canonical's fingerprint. `canon(code)` is `u32::MAX` for a faulting code.
     pub fn build_by_canon(codes: &Codes, region: &mut Region, ndistinct: u32, canon: &mut dyn FnMut(u32) -> u32, f: &mut dyn FnMut(u32) -> View) -> Result<Fp128, BuildError> {
-        let (k0, k1) = crate::fp::seed().ok_or(BuildError::NoSeed)?;
+        let keys = crate::fp::keys().ok_or(BuildError::NoSeed)?;
         let mut b = Build::start(codes, region, crate::lane::ELEM_FP128)?;
         let vals = region.alloc_zeroed(b.ncodes() as usize * 16, 8)? as *mut [u64; 2];
         let nd = ndistinct as usize;
@@ -692,7 +692,7 @@ impl Fp128 {
                 let w = seen.add(c as usize / 64);
                 if *w >> (c % 64) & 1 == 0 {
                     *w |= 1 << (c % 64);
-                    *by.add(c as usize) = crate::fp::siphash128(k0, k1, f(code).bytes());
+                    *by.add(c as usize) = keys.fp_bytes(f(code).bytes());
                 }
                 *vals.add(code as usize) = *by.add(c as usize);
             }
@@ -703,14 +703,14 @@ impl Fp128 {
     }
 
     /// A derived key's fingerprint table in one sweep: `f` maps each entry to its derived bytes, a subslice
-    /// of `over` (the part's resident payload: the in-place plan), and each code's `siphash128` goes straight into the
+    /// of `over` (the part's resident payload: the in-place plan), and each code's fingerprint goes straight into the
     /// table. Entries come in byte order, so a derived value repeats in runs: a code whose bytes equal the code before's
     /// copies its fingerprint, and a run hashes once. No derived views, hashes or canonical indexes are kept
     /// (`Derived::build_over` then `Fp128::build_by_canon` kept 20 bytes a code and walked the codes twice more), and the
     /// table is the statement's like any other (built per statement, dropped with it). A code `f` faults stays [0, 0] and
     /// is recorded as a fault; the null code stays [0, 0].
     pub fn build_derived_over(dict: &dyn Dict, region: &mut Region, over: &[u8], f: &mut dyn FnMut(View, &mut Region) -> Result<View, Halt>) -> Result<Fp128, BuildError> {
-        let (k0, k1) = crate::fp::seed().ok_or(BuildError::NoSeed)?;
+        let keys = crate::fp::keys().ok_or(BuildError::NoSeed)?;
         let mut b = Build::start(dict, region, crate::lane::ELEM_FP128)?;
         let vals = region.alloc_zeroed(b.ncodes() as usize * 16, 8)? as *mut [u64; 2];
         let (lo, hi) = (over.as_ptr() as usize, over.as_ptr() as usize + over.len());
@@ -725,7 +725,7 @@ impl Fp128 {
             let bytes = unsafe { d.bytes() };
             let fp = match prev {
                 Some((pb, pf)) if pb == bytes => pf,
-                _ => crate::fp::siphash128(k0, k1, bytes),
+                _ => keys.fp_bytes(bytes),
             };
             // SAFETY: `code < ncodes`; the table holds `ncodes` cells.
             unsafe { *vals.add(code as usize) = fp };
@@ -743,7 +743,7 @@ impl Fp128 {
     /// its caller's (D3424).
     #[inline(never)]
     pub fn build_derived_seq<'o>(dict: &dyn Dict, region: &mut Region, over: &'o [u8], mut next: impl FnMut() -> Option<Result<(u32, &'o [u8], bool), BuildError>>) -> Result<Fp128, BuildError> {
-        let (k0, k1) = crate::fp::seed().ok_or(BuildError::NoSeed)?;
+        let keys = crate::fp::keys().ok_or(BuildError::NoSeed)?;
         let null = dict.null_code();
         let b = Build::start(dict, region, crate::lane::ELEM_FP128)?;
         let n = b.ncodes();
@@ -775,7 +775,7 @@ impl Fp128 {
             let fp = match prev {
                 Some((_, pf)) if same => pf,
                 Some((pb, pf)) if pb == bytes => pf,
-                _ => crate::fp::siphash128(k0, k1, bytes),
+                _ => keys.fp_bytes(bytes),
             };
             // SAFETY: `code < ncodes`; the table holds `ncodes` cells.
             unsafe { *vals.add(code as usize) = fp };

@@ -1,7 +1,7 @@
 //! Kind `rep.varlena.hash` (`HashArm`: text / varchar / bpchar / bytea / inet / cidr / heap numeric key images; L3, first
 //! runnable) (M6-plan §3.1, cards/M6.md). Owner M6-TEXT.
 //! - `image`: the roads first (face/varkey.rs: key.surrogate, key.tagged, key.coll, each while on), then the exact Fp128
-//!   of the payload (M6 Decision 3a): SipHash-2-4-128 under the process seed, the function every dictionary's Fp128 table
+//!   of the payload (M6 Decision 3a) under the process seed (`m6_fp`), what every dictionary's Fp128 table
 //!   holds for an entry (`gravity_dict::fp`), so a heap key and a pgrc code of the same bytes have one image and equal
 //!   images are equal keys (D247; the bytes-verify of long keys dropped on purpose). The payload: 1-byte and 4-byte
 //!   uncompressed headers decoded inline (`gravity_expr::siphash::varlena`), a compressed or external value through
@@ -14,14 +14,13 @@
 //! - join.payload_fp (ops/hashjoin/strategies/payload_fp.rs): a record's plain text value a hash probe (or drain) handed on
 //!   with the Fp128 words its build stored (`Lx::fps`) images as those words, the image above taken once a build row.
 //! Keys under a nondeterministic collation never reach this arm by the bytes (coderep.rs / join keys / WITH TIES refuse
-//! them by key.coll's name until that road's image lands). The seed is read per image (`m6_fp_seed`, no immediate: the
-//! code cache is keyed by content); hoisting it to the function's open is a perf row (M6 fold-in 7 timings first).
+//! them by key.coll's name until that road's image lands).
 use gravity_abi::ctx::hdr;
 use gravity_decompose::catalog::typefacts::{KeyColl, TypeFacts};
 use gravity_expr::siphash;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{ConvOp, HostFlags, IntBinOp, IntCond, Type, Value};
-use gravity_kernels::ops::agg::trans::entries::{m6_detoast, m6_fp_seed, m6_num_fp};
+use gravity_kernels::ops::agg::trans::entries::{m6_detoast, m6_fp, m6_num_fp};
 
 use crate::face::kinds::KindId;
 use crate::admit::refusal::Reason;
@@ -127,7 +126,7 @@ pub(crate) fn payload(lx: &mut Lx<'_, '_, '_>, p: Value, tf: &TypeFacts) -> (Val
 /// key in its per-tuple memory: kept to the Call's end, a copy per row held what the group table no longer does (100K
 /// ~4.8 KB compressed keys: +212 MB VmHWM against the rowexec's +28 MB). The cursor goes back only while the window is
 /// the one the copy came from (`end` unchanged: no chunk was taken under it); nothing is bumped between the copy and here
-/// (the image is IR over the bytes, `m6_fp_seed` takes no scratch).
+/// (`m6_fp` takes no scratch).
 pub(crate) fn release(lx: &mut Lx<'_, '_, '_>, m: Mark) {
     let zero = lx.b.iconst(Type::I64, 0);
     let copied = lx.b.icmp(IntCond::Ne, m.cur, zero);
@@ -144,17 +143,13 @@ pub(crate) fn release(lx: &mut Lx<'_, '_, '_>, m: Mark) {
     lx.b.switch_to(l_done);
 }
 
-/// The Fp128 `[lo, hi]` of the `len` bytes at `bytes` under the process seed (`gravity_dict::fp::siphash128`).
+/// The Fp128 `[lo, hi]` of the `len` bytes at `bytes` under the process seed (`gravity_dict::fp::fp128`).
 pub(crate) fn fp(lx: &mut Lx<'_, '_, '_>, bytes: Value, len: Value) -> [Value; 2] {
     let out = out2(lx.b);
-    let f = lx.b.declare_host_once("m6_fp_seed", &[Type::Ptr], Some(Type::I64), m6_fp_seed as *const () as usize, err());
-    let st = lx.b.call_host(f, &[out], Some(Type::I64)).expect("m6_fp_seed returns its status");
+    let f = lx.b.declare_host_once("m6_fp", &[Type::Ptr, Type::I64, Type::Ptr], Some(Type::I64), m6_fp as *const () as usize, err());
+    let st = lx.b.call_host(f, &[bytes, len, out], Some(Type::I64)).expect("m6_fp returns its status");
     raise_on(lx, st);
-    let (k0, k1) = (lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8));
-    let n0 = lx.b.num_blocks();
-    let (lo, hi) = siphash::siphash128(lx.b, bytes, len, k0, k1);
-    lx.memo.bounded_since(lx.b, n0);
-    [lo, hi]
+    [lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8)]
 }
 
 /// Equality against a stored image: the two Fp128 words.

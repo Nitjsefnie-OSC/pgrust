@@ -24,18 +24,16 @@ crate::contract::host! {
         detoast(ctx, datum, out)
     }
 
-    /// `m6_fp_seed`: the process fingerprint seed `(k0, k1)` at `out[0..2]` (read once per function open, never an
-    /// immediate: the code cache is keyed by content), 0; `ERROR` before it is installed. The varlena hash image is the
-    /// Fp128 of the payload under this seed, in IR (the same image as a pgrc code's Fp128 table).
-    /// # Safety — `out` is writable for two words.
+    /// `m6_fp`: the Fp128 of the `len` payload bytes at `bytes` under the process seed at `out[0..2]`, 0; `ERROR` before
+    /// the seed is installed. The varlena hash image: the same as a pgrc code's Fp128 table holds.
+    /// # Safety — `bytes` is readable for `len` bytes, `out` is writable for two words.
     #[guard(ERROR)]
-    pub unsafe fn m6_fp_seed(out: u64) -> i64 {
+    pub unsafe fn m6_fp(bytes: u64, len: u64, out: u64) -> i64 {
         // the host ABI takes every pointer as a 64-bit word (gravity_abi::host; wasm32: the word, not an i32)
-        let out = out as *mut u64;
-        match gravity_dict::fp::seed() {
-            Some((k0, k1)) => {
-                out.write_unaligned(k0);
-                out.add(1).write_unaligned(k1);
+        let (bytes, out) = (bytes as *const u8, out as *mut [u64; 2]);
+        match gravity_dict::fp::fp128(core::slice::from_raw_parts(bytes, len as usize)) {
+            Some(fp) => {
+                out.write_unaligned(fp);
                 0
             }
             None => failed(Box::new(PgError::error("gravity: a fingerprint seed before it is installed"))), // alloc: Cold

@@ -1,34 +1,29 @@
-//! The per-row text key face (lower.md §15.11) on both backends: `siphash::text_key` over varlena images
-//! with 1-byte and 4-byte headers of every length up to a few words and beyond, under random process
-//! keys, equals `gravity_dict::fp::siphash128` word for word through TPDE and the interpreter; a
-//! compressed inline image and a TOAST pointer set `bad` and hash nothing.
-use gravity_expr::siphash::text_key;
+//! The payload of a by-reference datum (lower.md §15.11) on both backends: `siphash::varlena` over images with 1-byte and
+//! 4-byte headers finds the payload's bytes through TPDE and the interpreter; a compressed inline image and a TOAST
+//! pointer set `bad`.
+use gravity_expr::siphash::varlena;
 use gravity_ir::builder::ProgramBuilder;
 use gravity_ir::{Func, Type};
 
-/// The ctx the test function reads: the datum pointer and the keys in, the words and the verdict out.
+/// The ctx the test function reads: the datum pointer in, the payload and the verdict out.
 #[repr(C)]
 struct Frame {
     datum: u64,
-    k0: u64,
-    k1: u64,
-    lo: u64,
-    hi: u64,
+    ptr: u64,
+    len: u64,
     bad: u64,
 }
 
 fn ir() -> (gravity_ir::Program, Func) {
     let mut pb = ProgramBuilder::new();
-    let f = pb.declare_func("text_key", &[Type::Ptr], &[Type::I64]);
+    let f = pb.declare_func("payload", &[Type::Ptr], &[Type::I64]);
     let mut b = pb.define(f);
     let ctx = b.params()[0];
     let datum = b.load(Type::Ptr, ctx, 0);
-    let k0 = b.load(Type::I64, ctx, 8);
-    let k1 = b.load(Type::I64, ctx, 16);
-    let (lo, hi, bad) = text_key(&mut b, datum, k0, k1);
-    b.store(ctx, 24, lo);
-    b.store(ctx, 32, hi);
-    b.store(ctx, 40, bad);
+    let v = varlena(&mut b, datum);
+    b.store(ctx, 8, v.ptr);
+    b.store(ctx, 16, v.len);
+    b.store(ctx, 24, v.bad);
     let zero = b.iconst(Type::I64, 0);
     b.ret(&[zero]);
     drop(b);
@@ -50,63 +45,44 @@ fn image(bytes: &[u8], short: bool, flag: u8) -> Vec<u8> {
     v
 }
 
-fn run(code: &gravity_program::Code, img: &[u8], k0: u64, k1: u64) -> (u64, u64, u64) {
-    let mut fr = Frame { datum: img.as_ptr() as u64, k0, k1, lo: 0, hi: 0, bad: 0 };
+/// The payload's offset in the image, its length and the verdict.
+fn run(code: &gravity_program::Code, img: &[u8]) -> (u64, u64, u64) {
+    let mut fr = Frame { datum: img.as_ptr() as u64, ptr: 0, len: 0, bad: 0 };
     // SAFETY: the frame is the ctx the function reads; the image is live for the call.
     let r = unsafe { code.call((&mut fr as *mut Frame).cast()) };
     assert_eq!(r, 0);
-    (fr.lo, fr.hi, fr.bad)
+    (fr.ptr - fr.datum, fr.len, fr.bad)
 }
 
 #[test]
-fn the_text_key_equals_the_reference_on_both_backends() {
+fn both_headers_give_the_payload_on_both_backends() {
     let (ir, f) = ir();
     gravity_ir::verify::verify(&ir).unwrap_or_else(|e| panic!("{e:?}"));
     let codes = [("tpde", gravity_backend::mapped(&ir, f).unwrap_or_else(|e| panic!("tpde: {}", e.message()))), ("interp", gravity_backend::interp(ir.clone(), f).unwrap())];
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let lens: Vec<usize> = (0..=40).chain([63, 64, 100, 122, 123, 127, 128, 200, 1000, 4097]).collect();
-    for &len in &lens {
-        let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-        let (k0, k1) = (next(), next());
-        let want = gravity_dict::fp::siphash128(k0, k1, &bytes);
+    for len in (0..=40usize).chain([63, 64, 100, 122, 123, 126, 127, 128, 200, 1000, 4097]) {
         for short in [true, false] {
             if short && len + 1 > 127 {
                 continue;
             }
-            let img = image(&bytes, short, 0);
+            let img = image(&vec![0xff; len], short, 0);
             for (arm, code) in &codes {
-                let (lo, hi, bad) = run(code, &img, k0, k1);
-                assert_eq!(bad, 0, "{arm} len {len} short {short}");
-                assert_eq!([lo, hi], want, "{arm} len {len} short {short}");
+                assert_eq!(run(code, &img), (if short { 1 } else { 4 }, len as u64, 0), "{arm} len {len} short {short}");
             }
-        }
-    }
-    // the empty string under both headers, keys zero: the reference's words
-    for short in [true, false] {
-        let img = image(&[], short, 0);
-        for (arm, code) in &codes {
-            assert_eq!(run(code, &img, 0, 0), (gravity_dict::fp::siphash128(0, 0, &[])[0], gravity_dict::fp::siphash128(0, 0, &[])[1], 0), "{arm} empty short {short}");
         }
     }
 }
 
 #[test]
-fn a_compressed_or_external_image_is_bad_and_hashes_nothing() {
+fn a_compressed_or_external_image_is_bad() {
     let (ir, f) = ir();
     let codes = [("tpde", gravity_backend::mapped(&ir, f).unwrap_or_else(|e| panic!("tpde: {}", e.message()))), ("interp", gravity_backend::interp(ir.clone(), f).unwrap())];
     let compressed = image(b"twelve bytes", false, 2);
     let mut toast = vec![0x01u8, 18];
     toast.extend_from_slice(&[0u8; 24]);
     for (arm, code) in &codes {
-        let (_, _, bad) = run(code, &compressed, 1, 2);
+        let (_, _, bad) = run(code, &compressed);
         assert_eq!(bad, 1, "{arm}: a compressed inline image");
-        let (_, _, bad) = run(code, &toast, 1, 2);
+        let (_, _, bad) = run(code, &toast);
         assert_eq!(bad, 1, "{arm}: a TOAST pointer");
     }
 }
@@ -119,7 +95,7 @@ extern "C" {
 }
 
 /// A 1-byte-header datum whose last byte is a mapping's last byte (the next page PROT_NONE): the header
-/// read stays inside the image — no 4-byte load at a short datum — and the key is the reference's.
+/// read stays inside the image: no 4-byte load at a short datum.
 #[test]
 fn a_short_datum_at_a_page_edge_reads_no_byte_past_its_image() {
     let (ir, f) = ir();
@@ -143,9 +119,8 @@ fn a_short_datum_at_a_page_edge_reads_no_byte_past_its_image() {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), at.add(1), len);
             core::slice::from_raw_parts(at, n)
         };
-        let want = gravity_dict::fp::siphash128(7, 9, &bytes);
         for (arm, code) in &codes {
-            assert_eq!(run(code, img, 7, 9), (want[0], want[1], 0), "{arm} len {len}");
+            assert_eq!(run(code, img), (1, len as u64, 0), "{arm} len {len}");
         }
     }
     // SAFETY: the mapping made above; no image outlives it.

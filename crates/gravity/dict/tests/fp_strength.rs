@@ -1,6 +1,6 @@
-//! Hash contract S0 (docs/gravity/hash-contract.md §3.1, §3.6): every Fp128 producer is full strength, i.e. SipHash-2-4-128
-//! under the one key over ALL of the key's bytes. Checked against a reference written from the SipHash paper (not the
-//! crate's code) at every length 0..=4096 and for keys differing at every byte. The registry names every producer call
+//! Hash contract S0 (docs/gravity/hash-contract.md §3.1, §3.6): every Fp128 producer is full strength, i.e. the process's
+//! fingerprint (four AES rounds a block, or SipHash-2-4-128 on a CPU without AES-NI) under the one key over ALL of the
+//! key's bytes. Checked against references written from FIPS 197 and the SipHash paper (not the crate's code) at every length 0..=4096 and for keys differing at every byte. The registry names every producer call
 //! site in the tree; a new unregistered site fails the test.
 mod common;
 use common::{Buf, VecDict};
@@ -64,6 +64,50 @@ fn rng(mut x: u64) -> impl FnMut() -> u64 {
     }
 }
 
+/// One AES round (FIPS 197 §5.1: SubBytes, ShiftRows, MixColumns, AddRoundKey), what AESENC does.
+fn aes_round(s: [u8; 16], key: [u8; 16]) -> [u8; 16] {
+    let times = |a: u8, b: u8| (0..8).fold(0u8, |r, i| {
+        let x = (0..i).fold(a, |x, _| x << 1 ^ (x >> 7) * 0x1b);
+        r ^ x * (b >> i & 1)
+    });
+    let sub = |x: u8| {
+        let inv = (0..=255u8).find(|&y| times(x, y) == 1).unwrap_or(0);
+        (0..5).fold(0x63, |r, i| r ^ inv.rotate_left(i))
+    };
+    core::array::from_fn(|i| {
+        let at = |r: usize| sub(s[(i / 4 * 4 + r + 4 * r) % 16]);
+        [2u8, 3, 1, 1].iter().enumerate().fold(key[i], |x, (j, &m)| x ^ times(at((i + j) % 4), m))
+    })
+}
+
+/// The fingerprint `install` picks for this CPU, written from its definition: the CBC-MAC over the 16-byte blocks, the last
+/// 16 bytes (or the short key's pieces) and the length, the keys SipHash's words of 0..5.
+fn fingerprint(k0: u64, k1: u64, m: &[u8]) -> [u64; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        let bytes = |w: [u64; 2]| (w[0] as u128 | (w[1] as u128) << 64).to_le_bytes();
+        let keys: Vec<[u8; 16]> = (0..5u8).map(|i| bytes(reference(k0, k1, &[i]))).collect();
+        let n = m.len();
+        let mut blocks: Vec<[u8; 16]> = m.chunks_exact(16).map(|c| c.try_into().unwrap()).collect();
+        let mut last = [0u8; 16];
+        match n {
+            0 => {}
+            1..4 => last[..3].copy_from_slice(&[m[0], m[n / 2], m[n - 1]]),
+            4..8 => (last[..4].copy_from_slice(&m[..4]), last[4..8].copy_from_slice(&m[n - 4..])).0,
+            8..16 => (last[..8].copy_from_slice(&m[..8]), last[8..].copy_from_slice(&m[n - 8..])).0,
+            _ => last.copy_from_slice(&m[n - 16..]),
+        }
+        if n % 16 != 0 {
+            blocks.push(last);
+        }
+        blocks.push((n as u128).to_le_bytes());
+        let s = blocks.iter().fold(keys[0], |s, b| keys[1..].iter().fold(core::array::from_fn(|i| s[i] ^ b[i]), |s, &k| aes_round(s, k)));
+        let w = u128::from_le_bytes(s);
+        return [w as u64, (w >> 64) as u64];
+    }
+    reference(k0, k1, m)
+}
+
 fn lengths() -> Vec<usize> {
     let mut v: Vec<usize> = (0..=300).collect();
     v.extend((301..=4096).step_by(61));
@@ -95,7 +139,7 @@ fn siphash128_and_fp128_are_full_strength_at_every_length() {
     let (k0, k1) = seed().unwrap();
     for len in lengths() {
         let bytes: Vec<u8> = (0..len).map(|_| r() as u8).collect();
-        assert_eq!(fp128(&bytes), Some(reference(k0, k1, &bytes)), "fp128 len {len}");
+        assert_eq!(fp128(&bytes), Some(fingerprint(k0, k1, &bytes)), "fp128 len {len}");
     }
 }
 
@@ -103,6 +147,7 @@ fn siphash128_and_fp128_are_full_strength_at_every_length() {
 #[test]
 fn a_change_at_any_byte_changes_the_fingerprint() {
     let (k0, k1) = (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+    install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
     for len in [1usize, 8, 9, 16, 17, 24, 31, 64, 300, 2049] {
         let base: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
         let f0 = siphash128(k0, k1, &base);
@@ -112,19 +157,20 @@ fn a_change_at_any_byte_changes_the_fingerprint() {
             let f = siphash128(k0, k1, &v);
             assert_ne!(f, f0, "len {len} byte {i}");
             assert_eq!(f, reference(k0, k1, &v));
+            assert_ne!(fp128(&v), fp128(&base), "len {len} byte {i}");
         }
         // a longer key sharing the prefix, and trailing spaces (bpchar padding is the caller's canonicalisation, §3.6 F1)
         let mut longer = base.clone();
         longer.push(b' ');
         assert_ne!(siphash128(k0, k1, &longer), f0, "len {len} + ' '");
+        assert_ne!(fp128(&longer), fp128(&base), "len {len} + ' '");
     }
 }
 
-/// The dictionary's Fp128 table (`Fp128::build`, table.rs:498): every entry's fingerprint is the reference over the whole entry.
+/// The dictionary's Fp128 table (`Fp128::build`, table.rs:498): every entry's fingerprint is the process's over the whole entry.
 #[test]
 fn the_dictionary_fp128_table_is_full_strength() {
     install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
-    let (k0, k1) = seed().unwrap();
     let mut entries: Vec<Vec<u8>> = Vec::new();
     for len in [0usize, 1, 8, 9, 16, 17, 40, 127, 128, 300, 2049, 4096] {
         let base: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
@@ -144,30 +190,29 @@ fn the_dictionary_fp128_table_is_full_strength() {
     let mut seen = std::collections::HashSet::new();
     for (i, e) in entries.iter().enumerate() {
         let f = unsafe { t.get(i as u32) };
-        assert_eq!(f, reference(k0, k1, e), "code {i} len {}", e.len());
+        assert_eq!(Some(f), fp128(e), "code {i} len {}", e.len());
         assert!(seen.insert(f), "code {i}: two entries share a fingerprint");
     }
 }
 
 /// Every Fp128 producer call site in the tree, with its verdict (§3.6). A site not listed here fails: register it with its
-/// check, or fix it. `Full` = SipHash-128 under the one key over the whole canonical payload, checked where named.
+/// check, or fix it. `Full` = the process's Fp128 under the one key over the whole canonical payload, checked where named.
 const REGISTRY: &[(&str, &str, &str)] = &[
-    ("crates/gravity/dict/src/fp.rs", "Full", "fp128 / Keys::fp_bytes / siphash128: this file's tests"),
+    ("crates/gravity/dict/src/fp.rs", "Full", "fp128 / Keys::fp_bytes / siphash128 / aes128: this file's tests"),
     ("crates/gravity/abi/src/hash.rs", "Full", "fp128 / siphash128: the one Fp128 family (hash-contract.md §3.5, lowerv4 M0); dict/tests/hash_quality.rs checks it against dict's siphash128"),
     ("crates/gravity/dict/src/table.rs", "Full; F1", "Fp128::build (this file) / build_by_code / build_by_canon: the rendered entry's bytes; a bpchar entry is hashed padded"),
-    ("crates/gravity/expr/src/siphash.rs", "Full", "text_key: IR twin, expr/tests/siphash.rs (lengths 0..4097, TPDE + interp)"),
     ("crates/gravity/kernels/src/typesem/keyimg.rs", "Full; F2", "fp_out / text_fp: kernels/tests/core_fp_strength.rs; text_strnxfrm: the whole sort key, F2 = `big[..m.min(n)]` edge"),
-    ("crates/gravity/lowerv4/src/rep/varlena/hash.rs", "Full", "fp: siphash128 in IR (gravity_expr::siphash) over a varlena key's payload under the process seed (m6_fp_seed), the image every dictionary's Fp128 table holds; a bpchar trimmed first (hashbpchar)"),
+    ("crates/gravity/lowerv4/src/rep/varlena/hash.rs", "Full", "fp: the host m6_fp (fp128) over a varlena key's payload, the image every dictionary's Fp128 table holds; a bpchar trimmed first (hashbpchar)"),
     ("crates/gravity/hosts/examples/frontcode.rs", "Lab", "an example binary, not the server"),
     ("crates/backend/executor/sqe/src/fp.rs", "Full; own key", "SQE's entry_fp128: SipHash-2-4-128, a per-process random key, never persisted (the oracle; outside Gravity's tables)"),
     ("crates/gravity/hosts/src/ops/scan/pgrc/cond_cache.rs", "Full", "fingerprint: Keys::fp_bytes over \"gravity.v4.cond-words.2\", the shape and the bound words; the condition cache keeps no bytes (V4R-15)"),
     ("crates/gravity/lowerv4/src/ops/scan/pgrc/verdict_cond.rs", "Full", "finish: fp128 over \"gravity.v4.cond.2\" and the covered quals' shape; none before the seed (V4R-15)"),
     ("crates/gravity/kernels/src/ops/agg/trans/entries.rs", "Full", "m6_num_fp (M6-HOSTS H2): Keys::fp_bytes over a numeric's canonical image (class byte; a finite nonzero one's sign, weight and digits without leading or trailing zeros), exact under numeric_eq: this file's tests"),
-    ("crates/gravity/kernels/src/ops/agg/trans/entries/raw.rs", "Full", "m6_hosted_fp (rep.hosted.hash): Keys::fp_bytes over the key's canonical form (gravity_fn typesem `canonical`: array / composite / range walked, floats, numerics, intervals, names and bpchars folded to one image per equal value), exact under the type's =: gravity_fn typesem's canon tests"),
+    ("crates/gravity/kernels/src/ops/agg/trans/entries/raw.rs", "Full", "m6_fp: fp128 over a varlena key's payload; m6_hosted_fp (rep.hosted.hash): Keys::fp_bytes over the key's canonical form (gravity_fn typesem `canonical`: array / composite / range walked, floats, numerics, intervals, names and bpchars folded to one image per equal value), exact under the type's =: gravity_fn typesem's canon tests"),
     ("crates/gravity/kernels/src/typesem/userfp.rs", "Full", "m6_user_fp (semantics USEROP, D1604): Keys::fp_bytes over the user key's spec id and its class number (the class found by the type's own hash support proc and confirmed by its = through fmgr), exact under that =: the e2e witness v4/m4_sem_userop_keys"),
 ];
 
-const PRODUCERS: &[&str] = &["siphash128(", "fp_bytes(", "fp128(", "text_key(", "fp_out("];
+const PRODUCERS: &[&str] = &["siphash128(", "fp_bytes(", "fp128(", "fp_out("];
 
 fn scan(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, usize, String)>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };

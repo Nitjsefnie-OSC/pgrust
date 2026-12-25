@@ -387,7 +387,7 @@ fn the_pulled_derived_table_zeroes_every_unprinted_code_over_a_dirty_region() {
         for c in 0..200u32 {
             let printed = c != 3 && (c < 10 || (20..150).contains(&c));
             let (s, e) = d.spans[c as usize];
-            let want = if printed { gravity_dict::fp::siphash128(k0, k1, &d.payload[s..e]) } else { [0, 0] };
+            let want = if printed { gravity_dict::fp::keys().unwrap().fp_bytes(&d.payload[s..e]) } else { [0, 0] };
             assert_eq!(unsafe { t.get(c) }, want, "fill {fill:#x} code {c}");
         }
     }

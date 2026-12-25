@@ -100,6 +100,8 @@ pub struct WritePlan {
     pub checks_of: u32,
     /// PGRCSERVE M1: an INSERT whose rows a table AM may place at statement end (decompose `insert_defer`, host `defer_rows`).
     pub defer: bool,
+    /// A DELETE of every row of its target that the statement's snapshot sees (decompose `deletes_all`).
+    pub whole: bool,
 }
 
 /// One admitted leaf of a routed write: the host re-reads it under the leaf's lock at the first row routed there.
@@ -130,7 +132,7 @@ pub enum Conflict {
 }
 
 impl WritePlan {
-    pub const SELECT: WritePlan = WritePlan { target_rel: 0, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock: LockKind::None, wait: WaitPolicy::Block, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false };
+    pub const SELECT: WritePlan = WritePlan { target_rel: 0, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock: LockKind::None, wait: WaitPolicy::Block, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false, whole: false };
 
     pub fn write(a: ArenaRef, cmd: Cmd, target_rel: u32, indexes: &[IndexPlan]) -> WritePlan {
         let mut ix = ArenaVec::with_capacity_in(indexes.len(), a);
@@ -141,7 +143,7 @@ impl WritePlan {
     }
 
     pub const fn locking(target_rel: u32, lock: LockKind, wait: WaitPolicy) -> WritePlan {
-        WritePlan { target_rel, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock, wait, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false }
+        WritePlan { target_rel, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock, wait, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false, whole: false }
     }
 
     /// The same plan with an ON CONFLICT action over `arbiters`.
@@ -182,7 +184,7 @@ impl WritePlan {
         for i in self.indexes.iter() {
             ix.push(i.copy_in(a));
         }
-        WritePlan { target_rel: self.target_rel, indexes: ix, cmd: self.cmd, lock: self.lock, wait: self.wait, conflict: self.conflict, arbiters: copy_vec(&self.arbiters, a), route: self.route.as_ref().map(|r| RoutePlan { root: r.root, leaves: copy_vec(&r.leaves, a), moves: copy_vec(&r.moves, a) }), old: self.old, sys: self.sys, sys_header: self.sys_header, cte: self.cte, sys_old: self.sys_old, epq_ir: self.epq_ir, checks_of: self.checks_of, defer: self.defer }
+        WritePlan { target_rel: self.target_rel, indexes: ix, cmd: self.cmd, lock: self.lock, wait: self.wait, conflict: self.conflict, arbiters: copy_vec(&self.arbiters, a), route: self.route.as_ref().map(|r| RoutePlan { root: r.root, leaves: copy_vec(&r.leaves, a), moves: copy_vec(&r.moves, a) }), old: self.old, sys: self.sys, sys_header: self.sys_header, cte: self.cte, sys_old: self.sys_old, epq_ir: self.epq_ir, checks_of: self.checks_of, defer: self.defer, whole: self.whole }
     }
 
     pub fn arena_bytes(&self) -> usize {

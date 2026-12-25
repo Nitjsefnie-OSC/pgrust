@@ -64,6 +64,7 @@ const XLH_UPDATE_CONTAINS_NEW_TUPLE: u8 = 1 << 4;
 const XLH_DELETE_CONTAINS_OLD_TUPLE: u8 = 1 << 1;
 const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
 const XLH_DELETE_IS_SUPER: u8 = 1 << 3;
+const XLH_DELETE_MORE: u8 = 1 << 5;
 const XLH_TRUNCATE_CASCADE: u8 = 1 << 0;
 const XLH_TRUNCATE_RESTART_SEQS: u8 = 1 << 1;
 
@@ -1338,6 +1339,10 @@ fn DecodeDelete(ctx: &mut LogicalDecodingContext, buf: XLogRecordBuffer) -> PgRe
     let data = ctx.reader.XLogRecGetData();
     validate_heap_main_data_len(data.len(), SizeOfHeapDelete, "XLOG_HEAP_DELETE", "DecodeDelete")?;
     let flags = data[7];
+    if flags & XLH_DELETE_MORE != 0 {
+        // heap_delete_page writes none while logical decoding is possible (heap_deletes_pages)
+        return Ok(());
+    }
 
     // The super-delete of an undecoded speculative insert (see UNDECODED_SPEC).
     if flags & XLH_DELETE_IS_SUPER != 0 && spec_key(ctx, u16_at(data, 4)).is_some_and(take_undecoded_spec) {

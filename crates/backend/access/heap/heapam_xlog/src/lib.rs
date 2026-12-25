@@ -59,6 +59,7 @@ pub const XLH_DELETE_CONTAINS_OLD_TUPLE: u8 = 1 << 1;
 pub const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
 pub const XLH_DELETE_IS_SUPER: u8 = 1 << 3;
 pub const XLH_DELETE_IS_PARTITION_MOVE: u8 = 1 << 4;
+pub const XLH_DELETE_MORE: u8 = 1 << 5;
 pub const XLH_LOCK_ALL_FROZEN_CLEARED: u8 = 1 << 0;
 
 // upstream f581fa729d8e (18.5): Fix VM clear WAL logging by registering VM blocks
@@ -323,7 +324,6 @@ fn heap_xlog_delete(record: &mut XLogReaderState) -> PgResult<()> {
     let flags = xlrec[7];
 
     let (target_locator, _fork, blkno) = record.block_tag(0)?;
-    let target_tid = ItemPointerData::new(blkno, offnum);
 
     if flags & XLH_DELETE_ALL_VISIBLE_CLEARED != 0 {
         heap_xlog_vm_clear(
@@ -339,46 +339,47 @@ fn heap_xlog_delete(record: &mut XLogReaderState) -> PgResult<()> {
     if action == BLK_NEEDS_REDO {
         // SAFETY: pin + exclusive lock per the redo protocol (module contract).
         let mut pm = unsafe { page_mut(buffer) };
-        let page = pm.as_ref();
+        let more = if flags & XLH_DELETE_MORE != 0 { &main_data(record)[8..] } else { &[] };
+        for offnum in core::iter::once(offnum).chain(more.chunks_exact(2).map(|o| u16::from_ne_bytes([o[0], o[1]]))) {
+            let page = pm.as_ref();
+            let lp = if page.max_offset_number() >= offnum {
+                Some(page.item_id(offnum))
+            } else {
+                None
+            };
+            let Some(lp) = lp.filter(|id| id.is_normal()) else {
+                return Err(panic_err("invalid lp".into()));
+            };
 
-        let lp = if page.max_offset_number() >= offnum {
-            Some(page.item_id(offnum))
-        } else {
-            None
-        };
-        let Some(lp) = lp.filter(|id| id.is_normal()) else {
-            return Err(panic_err("invalid lp".into()));
-        };
+            let (ptr, len) = page.item_raw(lp);
+            // SAFETY: header-length checked; in-page tuple image under the pin+lock,
+            // exclusive for this arm.
+            let htup = unsafe { &mut *checked_item_header_ptr(ptr, len, "heap_xlog_delete")? };
 
-        let (ptr, len) = page.item_raw(lp);
-        // SAFETY: header-length checked; in-page tuple image under the pin+lock,
-        // exclusive for this arm.
-        let htup = unsafe { &mut *checked_item_header_ptr(ptr, len, "heap_xlog_delete")? };
-
-        htup.t_infomask &= !(HEAP_XMAX_BITS | HEAP_MOVED);
-        htup.t_infomask2 &= !HEAP_KEYS_UPDATED;
-        htup.clear_hot_updated();
-        let (mut im, mut im2) = (htup.t_infomask, htup.t_infomask2);
-        fix_infomask_from_infobits(infobits_set, &mut im, &mut im2);
-        htup.t_infomask = im;
-        htup.t_infomask2 = im2;
-        if flags & XLH_DELETE_IS_SUPER == 0 {
-            htup.set_xmax(xmax);
-        } else {
-            htup.set_xmin(0);
+            htup.t_infomask &= !(HEAP_XMAX_BITS | HEAP_MOVED);
+            htup.t_infomask2 &= !HEAP_KEYS_UPDATED;
+            htup.clear_hot_updated();
+            let (mut im, mut im2) = (htup.t_infomask, htup.t_infomask2);
+            fix_infomask_from_infobits(infobits_set, &mut im, &mut im2);
+            htup.t_infomask = im;
+            htup.t_infomask2 = im2;
+            if flags & XLH_DELETE_IS_SUPER == 0 {
+                htup.set_xmax(xmax);
+            } else {
+                htup.set_xmin(0);
+            }
+            htup.set_cmax(FirstCommandId, false);
+            if flags & XLH_DELETE_IS_PARTITION_MOVE != 0 {
+                htup.set_moved_partitions();
+            } else {
+                htup.t_ctid = ItemPointerData::new(blkno, offnum);
+            }
         }
-        htup.set_cmax(FirstCommandId, false);
 
         page_set_prunable(&mut pm, record_xid(record));
 
         if flags & XLH_DELETE_ALL_VISIBLE_CLEARED != 0 {
             pm.clear_all_visible();
-        }
-
-        if flags & XLH_DELETE_IS_PARTITION_MOVE != 0 {
-            htup.set_moved_partitions();
-        } else {
-            htup.t_ctid = target_tid;
         }
         pm.set_lsn(lsn);
         bufmgr_seams::mark_buffer_dirty::call(buffer)?;

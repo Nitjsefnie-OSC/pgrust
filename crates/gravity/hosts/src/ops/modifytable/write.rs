@@ -63,12 +63,23 @@ pub struct WriteRecipe {
     pub conflict: Conflict,
     pub arbiters: Vec<Oid>,
     pub defer: bool,
+    /// `WritePlan::whole`.
+    pub whole: bool,
 }
 
 impl WriteRecipe {
     pub fn from_plan(p: &WritePlan) -> WriteRecipe {
-        WriteRecipe { heap: p.target_rel, cmd: p.cmd, conflict: p.conflict, arbiters: p.arbiters.to_vec(), defer: p.defer } // alloc: Node
+        WriteRecipe { heap: p.target_rel, cmd: p.cmd, conflict: p.conflict, arbiters: p.arbiters.to_vec(), defer: p.defer, whole: p.whole } // alloc: Node
     }
+}
+
+/// A DELETE of every row its snapshot sees deletes a page's at the first of them (`heapam::heap_delete_page`); each of
+/// the others' calls finds its row done. What that left alone is deleted at its own call.
+struct PageDeletes {
+    block: types_core::primitive::BlockNumber,
+    /// The offsets deleted whose calls are still to come, a bit each.
+    due: [u64; 32],
+    offsets: Vec<types_core::primitive::OffsetNumber>,
 }
 
 pub struct WriteHost {
@@ -78,6 +89,8 @@ pub struct WriteHost {
     maint: IndexMaint,
     /// This execution's rows held back (rows_later.rs), from its first on.
     bulk: Option<Rc<RefCell<HeldRows>>>,
+    /// A whole table's DELETE: its page at hand.
+    page: Option<PageDeletes>,
     slot: Option<SlotData<'static>>,
     cid: CommandId,
     recheck_pos: ScanPos,
@@ -273,7 +286,7 @@ fn tm_error(what: &'static str, r: TM_Result, tmfd: &TM_FailureData, cid: Comman
 
 impl WriteHost {
     pub fn new(plan: &WritePlan) -> WriteHost {
-        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), bulk: None, slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
+        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), bulk: None, page: None, slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
     }
 
     /// H-f: THIS statement's MERGE subcommands (`fireBSTriggers`' set; a view's per-action INSTEAD OF hosts).
@@ -646,6 +659,7 @@ impl WriteHost {
         }
         self.epq_ready = false;
         self.clear_deleted();
+        self.page = None;
         self.snapshot = None;
         self.lockmode = None;
         self.triggers = None;
@@ -1508,21 +1522,53 @@ impl WriteHost {
     }
 }
 
+impl WriteHost {
+    /// Whether the row at `pos` went with its page; the first row of a page takes the page. A row version found by a
+    /// recheck is not the snapshot's and takes none.
+    #[inline]
+    fn page_deleted(&mut self, pos: ScanPos) -> Result<bool> {
+        let (block, off) = (pos.block, pos.off as usize);
+        let p = self.page.as_mut().expect("a whole table's DELETE");
+        if p.block != block {
+            if self.epq_ready {
+                return Ok(false);
+            }
+            let (heap, snapshot) = (self.heap.as_ref().expect("bound"), self.snapshot.as_ref().expect("a whole table's DELETE keeps it"));
+            heapam::heap_delete_page(heap, block, self.cid, snapshot, &mut p.offsets).map_err(crate::stash)?;
+            (p.block, p.due) = (block, [0; 32]);
+            for &o in &p.offsets {
+                p.due[o as usize / 64] |= 1 << (o % 64);
+            }
+        }
+        let (word, bit) = (&mut p.due[off / 64], 1 << (off % 64));
+        let done = *word & bit != 0;
+        *word &= !bit;
+        Ok(done)
+    }
+}
+
 impl Writer for WriteHost {
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.words = crate::ops::modifytable::write_check::ParamWords::of(b.params);
         // ON CONFLICT's visibility checks; a move's destination hosts bind under it too (H-e (c))
-        if self.recipe.conflict != Conflict::None || self.mover.is_some() {
+        if self.recipe.conflict != Conflict::None || self.mover.is_some() || self.recipe.whole {
             self.snapshot = Some(snapshot_of(b));
         }
         match self.bind_pg(b.command_id.0, Some(snapshot_of(b))) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                let whole = self.recipe.whole && self.triggers.is_none() && self.crosscheck.is_none() && self.heap.as_ref().is_some_and(|h| heap_rel(h) && heapam::heap_deletes_pages(h));
+                self.page = whole.then(|| PageDeletes { block: types_core::primitive::InvalidBlockNumber, due: [0; 32], offsets: Vec::new() }); // alloc: Exec
+                Ok(())
+            }
             Ok(false) => Err(crate::unsupported()),
             Err(e) => Err(crate::stash(e)),
         }
     }
 
     fn write(&mut self, op: WriteOp, pos: ScanPos, values: &[Word], isnull: &[u8]) -> Result<Outcome> {
+        if self.page.is_some() && self.page_deleted(pos)? {
+            return Ok(Outcome::Done);
+        }
         self.sys.op(op == WriteOp::Insert);
         if self.park != Park::None {
             self.unpark();

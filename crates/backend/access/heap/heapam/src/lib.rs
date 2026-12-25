@@ -46,7 +46,7 @@ pub mod inplace;
 pub mod sample;
 pub(crate) mod wal;
 pub use dml::{
-    heap_abort_speculative, heap_delete, heap_finish_speculative, heap_insert, heap_lock_tuple,
+    heap_abort_speculative, heap_delete, heap_delete_page, heap_deletes_pages, heap_finish_speculative, heap_insert, heap_lock_tuple,
     heap_insert_many, heap_multi_insert, heap_update, heap_wants_toast, relation_is_accessible_in_logical_decoding,
     relation_is_logically_logged, relation_needs_wal, simple_heap_delete, simple_heap_insert,
     simple_heap_update, ParallelWriteGuard,

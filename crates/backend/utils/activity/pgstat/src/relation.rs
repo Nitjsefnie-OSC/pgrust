@@ -176,10 +176,14 @@ pub fn pgstat_count_heap_update(relid: Oid, relisshared: bool, hot: bool, newpag
 }
 
 pub fn pgstat_count_heap_delete(relid: Oid, relisshared: bool) {
+    pgstat_count_heap_deletes(relid, relisshared, 1);
+}
+
+pub fn pgstat_count_heap_deletes(relid: Oid, relisshared: bool, n: i64) {
     pending::with_state(|st| {
         ensure_tabstat_xact_level(st, relid, relisshared);
         let t = table_mut(st, relation_key(relid, relisshared));
-        t.trans.last_mut().unwrap().tuples_deleted += 1;
+        t.trans.last_mut().unwrap().tuples_deleted += n;
     });
 }
 

@@ -263,7 +263,7 @@ impl RouteHost {
             fires::fire("route.lazy_leaf");
             let leaf = r.router.leaf_rel(idx);
             let recipes = revalidate(mcx, leaf)?;
-            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: *conflict, arbiters: leaf_arbiters(mcx, leaf, arbiters)?, defer: *defer }; // alloc: Node
+            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: *conflict, arbiters: leaf_arbiters(mcx, leaf, arbiters)?, defer: *defer, whole: false }; // alloc: Node
             // the mapped quals live in the statement's context (reset at unbind, where the leaf hosts drop). G2(d): with
             // `checks_of` set, the leaf host maps the first result relation's list onto the leaf at its bind (WriteHost
             // `checks_onto`, as for an INSERT into an inheritance root)
@@ -305,7 +305,7 @@ impl RouteHost {
         }
         if hosts[0].is_none() {
             let recipes = revalidate(mcx, root)?;
-            let recipe = WriteRecipe { heap: root.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: root.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false, whole: false }; // alloc: Node
             let (wco, of) = match *checks_of {
                 0 => (leaf_checks(exec, checks, root, root)?, 0),
                 first => (first_list(checks), first),
@@ -909,7 +909,7 @@ impl MultiTargetHost {
                 }
                 false => Vec::new(), // alloc: Node
             };
-            let recipe = WriteRecipe { heap: admitted.relid, cmd: self.cmd, conflict: Conflict::None, arbiters: Vec::new(), defer: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: admitted.relid, cmd: self.cmd, conflict: Conflict::None, arbiters: Vec::new(), defer: false, whole: false }; // alloc: Node
             let wco = self.target_checks(idx);
             let mut host = WriteHost::for_leaf(recipe, indexes, alias, self.stmt.clone()).with_merge(self.merge).with_modified(self.modified).with_mover(self.mover.clone()).with_checks(wco).with_sys(self.sys.0, self.sys.1).with_old(self.old).with_sys_old(self.sys_old); // alloc: Node
             if !host.bind_leaf(self.cid, self.snapshot.clone(), self.words)? {

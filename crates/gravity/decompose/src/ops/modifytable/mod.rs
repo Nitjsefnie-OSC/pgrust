@@ -669,6 +669,7 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
     serial_after(&mut open, Reason::Write);
     let (site, mut wplan) = (targets[0].site.clone(), targets[0].plan.clone());
     wplan.defer = cmd == Cmd::Insert && insert_defer(b, mt);
+    wplan.whole = cmd == Cmd::Delete && deletes_all(mt) && route.is_none() && merge.is_none();
     open.push(Op::Write(WriteDesc { cmd, rti, site, plan: wplan, set, returning, on_conflict, epq: mt.epqParam, marks: &mt.rowMarks, merge, targets: targets.leak(), tableoid_col, checks: checks.leak(), route, leaves: leaves.leak(), leaves_known, old_new, mark_descs: mark_descs.leak(), copy_arms: copy_arms.leak(), members: c.set, old_cols: old_cols.leak() }));
     if let Some(r) = returning {
         ops::project(&mut open, r);
@@ -678,6 +679,17 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
     }
     b.graph.note(k);
     Ok(open)
+}
+
+/// Whether DELETE `mt` takes every row of its one target: a sequential scan without a condition feeds it, and nothing reads
+/// the rows it deletes (`WritePlan::whole`).
+fn deletes_all(mt: &ModifyTable<'_>) -> bool {
+    mt.resultRelations.len() == 1
+        && mt.returningLists.is_nil()
+        && mt.withCheckOptionLists.is_nil()
+        && mt.rowMarks.is_nil()
+        && mt.plan.initPlan.is_nil()
+        && mt.plan.lefttree.and_then(|n| n.as_seq_scan()).is_some_and(|s| s.scan.plan.qual.is_nil() && s.scan.plan.initPlan.is_nil())
 }
 
 /// PGRCSERVE M1 (`WritePlan::defer`, PGRCSERVE.md §1.4): not for a one-row source, RETURNING of a system column but tableoid,

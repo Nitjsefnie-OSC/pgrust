@@ -8,6 +8,7 @@ use ::tableam_vocab::{
     BulkInsertStateData, LockTupleMode, LockWaitPolicy, TM_FailureData, TM_Result, TU_UpdateIndexes,
 };
 use ::types_core::xact::{InvalidTransactionId, InvalidXLogRecPtr, TransactionIdIsValid};
+use ::types_core::primitive::OffsetNumber;
 use ::types_core::{CommandId, InvalidBlockNumber, MultiXactId, TransactionId};
 use ::types_error::{PgError, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 use ::types_rel::{
@@ -28,6 +29,7 @@ use ::types_tuple::{
     HEAP_LOCKED_UPGRADED, HEAP_LOCK_MASK, HEAP_MOVED, HEAP_UPDATED, HEAP_XACT_MASK, HEAP_XMAX_BITS,
     HEAP_XMAX_COMMITTED, HEAP_XMAX_EXCL_LOCK, HEAP_XMAX_INVALID, HEAP_XMAX_IS_LOCKED_ONLY,
     HEAP_XMAX_IS_MULTI, HEAP_XMAX_KEYSHR_LOCK, HEAP_XMAX_LOCK_ONLY, HEAP_XMAX_SHR_LOCK,
+    HEAP_XMIN_COMMITTED,
 };
 use ::xloginsert_seams::{REGBUF_KEEP_DATA, REGBUF_STANDARD, REGBUF_WILL_INIT};
 
@@ -56,6 +58,8 @@ pub const XLH_DELETE_CONTAINS_OLD_TUPLE: u8 = 1 << 1;
 pub const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
 pub const XLH_DELETE_IS_SUPER: u8 = 1 << 3;
 pub const XLH_DELETE_IS_PARTITION_MOVE: u8 = 1 << 4;
+/// The offsets of further tuples of the page, deleted as the first, follow xl_heap_delete (`heap_delete_page`).
+pub const XLH_DELETE_MORE: u8 = 1 << 5;
 pub const XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED: u8 = 1 << 0;
 pub const XLH_UPDATE_NEW_ALL_VISIBLE_CLEARED: u8 = 1 << 1;
 pub const XLH_UPDATE_CONTAINS_OLD_TUPLE: u8 = 1 << 2;
@@ -1567,6 +1571,136 @@ fn extract_replica_identity(
 
 /// `heap_delete` core. Concurrent-updater wait lanes past the self-update
 /// case reach lmgr/XactLockTableWait; MultiXact conflicts panic unported.
+/// Whether `heap_delete_page` may serve `relation` in this transaction: no row's deletion is a matter of its own, for
+/// logical decoding, a serializable conflict or the catalogs' caches.
+pub fn heap_deletes_pages(relation: &RelationData<'_>) -> bool {
+    (relation.rd_rel.relkind == RELKIND_RELATION || relation.rd_rel.relkind == RELKIND_MATVIEW)
+        && !transam_xlog_seams::xlog_logical_info_active::call()
+        && !catalog_seams::is_catalog_relation::call(relation)
+        && !xact_seams::isolation_is_serializable::call()
+        && !xact_seams::is_in_parallel_mode::call()
+}
+
+/// `heap_delete` of the tuples of a page that `snapshot` sees and nobody has touched since they were committed, under one
+/// lock and one WAL record; their offsets go to `deleted`. A tuple with an xmax, of this transaction or with toasted
+/// values is left to `heap_delete`. The relation is one of `heap_deletes_pages`.
+pub fn heap_delete_page(
+    relation: &RelationData<'_>,
+    block: ::types_core::BlockNumber,
+    cid: CommandId,
+    snapshot: &SnapshotData<'_>,
+    deleted: &mut Vec<OffsetNumber>,
+) -> PgResult<()> {
+    deleted.clear();
+    let xid = xact_seams::get_current_transaction_id::call()?;
+    multixact_seams::multi_xact_id_set_oldest_member::call()?;
+    let pin = BufferPin::adopt(bufmgr_seams::read_buffer::call(relation, block)?)
+        .expect("ReadBuffer returned InvalidBuffer");
+    // As in heap_delete: the VM page is pinned before the content lock.
+    let mut vmb = visibilitymap::VmBuffer::new();
+    loop {
+        if !vmb.is_valid() && pin.page().is_all_visible() {
+            visibilitymap::visibilitymap_pin(relation, block, &mut vmb)?;
+        }
+        bufmgr_seams::lock_buffer::call(pin.buffer(), BUFFER_LOCK_EXCLUSIVE)?;
+        if vmb.is_valid() || !pin.page().is_all_visible() {
+            break;
+        }
+        bufmgr_seams::lock_buffer::call(pin.buffer(), BUFFER_LOCK_UNLOCK)?;
+    }
+
+    let mut stamp = None;
+    for off in 1..=pin.page().max_offset_number() {
+        let lp = pin.page().item_id(off);
+        if !lp.is_normal() {
+            continue;
+        }
+        // SAFETY: pin + exclusive lock held.
+        let mut tp = unsafe { page_tuple(pin.page(), lp, ItemPointerData::new(block, off), relation) };
+        let mask = tp.t_data().t_infomask;
+        if mask & (HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID) != HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID
+            || mask & HEAP_MOVED != 0
+            || tp.has_external()
+            || !hv_seam::heap_tuple_satisfies_visibility::call(&mut tp, snapshot, pin.buffer())?
+        {
+            continue;
+        }
+        if stamp.is_none() {
+            // the same for every tuple without an xmax
+            let h = tp.t_data();
+            stamp = Some(compute_new_xmax_infomask(h.xmax_raw(), mask, h.t_infomask2, xid, LockTupleMode::LockTupleExclusive, true)?);
+        }
+        deleted.push(off);
+    }
+    let Some((new_xmax, new_infomask, new_infomask2)) = stamp else {
+        bufmgr_seams::lock_buffer::call(pin.buffer(), BUFFER_LOCK_UNLOCK)?;
+        pin.release();
+        vmb.release();
+        return Ok(());
+    };
+    debug_assert_eq!(new_xmax, xid);
+
+    let clear_all_visible = pin.page().is_all_visible();
+    if clear_all_visible {
+        bufmgr_seams::lock_buffer::call(vmb.buffer(), BUFFER_LOCK_EXCLUSIVE)?;
+    }
+    CritSection::run(|| {
+        // SAFETY: pin + exclusive lock held.
+        let mut pm = unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
+        page_set_prunable(&mut pm, xid);
+        let mut vmbuffer_modified = false;
+        if clear_all_visible {
+            vmbuffer_modified = visibilitymap::visibilitymap_clear_locked(relation, block, &vmb, visibilitymap::VISIBILITYMAP_VALID_BITS)?;
+            pm.clear_all_visible();
+        }
+        for &off in deleted.iter() {
+            // SAFETY: pin + exclusive lock held.
+            let mut tp = unsafe { page_tuple(pin.page(), pin.page().item_id(off), ItemPointerData::new(block, off), relation) };
+            let hdr = tp.t_data_mut();
+            hdr.t_infomask &= !(HEAP_XMAX_BITS | HEAP_MOVED);
+            hdr.t_infomask2 &= !HEAP_KEYS_UPDATED;
+            hdr.t_infomask |= new_infomask;
+            hdr.t_infomask2 |= new_infomask2;
+            hdr.clear_hot_updated();
+            hdr.set_xmax(new_xmax);
+            hdr.set_cmax(cid, false);
+            hdr.t_ctid = ItemPointerData::new(block, off);
+        }
+        bufmgr_seams::mark_buffer_dirty::call(pin.buffer())?;
+
+        if relation_needs_wal(relation) {
+            let mut xlrec = [0u8; 8];
+            xlrec[0..4].copy_from_slice(&new_xmax.to_ne_bytes());
+            xlrec[4..6].copy_from_slice(&deleted[0].to_ne_bytes());
+            xlrec[6] = compute_infobits(new_infomask, new_infomask2);
+            xlrec[7] = (if clear_all_visible { XLH_DELETE_ALL_VISIBLE_CLEARED } else { 0 }) | (if deleted.len() > 1 { XLH_DELETE_MORE } else { 0 });
+            // SAFETY: the offsets' own bytes.
+            let more = unsafe { core::slice::from_raw_parts(deleted[1..].as_ptr().cast::<u8>(), 2 * (deleted.len() - 1)) };
+            let rloc = relation.rd_locator.get();
+            let blocks = [
+                crate::wal::reg_block(0, rloc, block, pin.buffer(), REGBUF_STANDARD, &[]),
+                if vmbuffer_modified { crate::wal::reg_vm_block(HEAP_DELETE_BLKREF_VM, rloc, &vmb) } else { crate::wal::reg_block(0, rloc, block, pin.buffer(), REGBUF_STANDARD, &[]) },
+            ];
+            let recptr = crate::wal::insert_record(RM_HEAP_ID, XLOG_HEAP_DELETE, XLOG_INCLUDE_ORIGIN, &[&xlrec, more], &blocks[..1 + vmbuffer_modified as usize])?;
+            pm.set_lsn(recptr);
+            if vmbuffer_modified {
+                vm_page_set_lsn(&vmb, recptr);
+            }
+        }
+        Ok(())
+    })?;
+    if clear_all_visible {
+        bufmgr_seams::lock_buffer::call(vmb.buffer(), BUFFER_LOCK_UNLOCK)?;
+    }
+    bufmgr_seams::lock_buffer::call(pin.buffer(), BUFFER_LOCK_UNLOCK)?;
+    vmb.release();
+    pin.release();
+    if relation.pgstat_enabled.get() {
+        pgstat::relation::pgstat_count_heap_deletes(relation.rd_id, relation.rd_rel.relisshared, deleted.len() as i64);
+    }
+    Ok(())
+}
+
 pub fn heap_delete(
     relation: &RelationData<'_>,
     tid: &ItemPointerData,

@@ -103,8 +103,11 @@ enum Act<'g> {
     Delete,
 }
 
-/// One WHEN MATCHED action: its quals, ANDed in order, and what it does.
+/// One WHEN MATCHED or NOT MATCHED BY SOURCE action: its quals, ANDed in order, and what it does.
 pub(super) struct Action<'g> {
+    /// WHEN MATCHED: where its target row is gone the source row still wants the NOT MATCHED [BY TARGET] actions. A BY
+    /// SOURCE action has no source row, so nothing is left to do (PostgreSQL ce9bd10).
+    matched: bool,
     quals: PgVec<'g, ExId>,
     act: Act<'g>,
 }
@@ -315,7 +318,8 @@ fn merge_of<'g>(px: &mut Px<'g, '_>, k: usize) -> MergeEnd<'g> {
             }
             Some(_) => crate::refuse!(node, Reason::Bug { payload: "a WHEN MATCHED action that is not UPDATE / DELETE / DO NOTHING" }),
         };
-        if a.kind == MergeMatchKind::MERGE_WHEN_MATCHED { &mut actions } else { &mut bs }.push_in(Action { quals, act });
+        let matched = a.kind == MergeMatchKind::MERGE_WHEN_MATCHED;
+        if matched { &mut actions } else { &mut bs }.push_in(Action { matched, quals, act });
     }
     crate::step::expr::ext(px).tableoid = None;
     let cond = crate::ops::modifytable::merge::nm::cond(px, m, ex, node, &check);
@@ -527,12 +531,12 @@ impl MergeEnd<'_> {
                     _ => r.carry.copy_in(env.mcx),
                 }
             };
-            // W6: a target row concurrently deleted falls through to the NOT MATCHED actions (merge/nm.rs `chain`); under
+            // W6: a MATCHED action's target row concurrently deleted falls through to the NOT MATCHED actions (merge/nm.rs `chain`); under
             // RETURNING (14a) the INSERT it runs returns its row as any NOT MATCHED INSERT does (ExecMergeNotMatched)
             let (nm, fx) = (&self.nm[..], (&self.nm[..], self.ex, self.node, self.atts.len(), self.mt));
             let mut fall = |b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, r: &RowVals| crate::ops::modifytable::merge::nm::chain(b, env, fx, (r, arm), op, ret, &mut **next.borrow_mut());
             let mut call = |b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, w: u32, r: RowOpRow<'_>, done: Next<'_, 'e>| {
-                let fall = (!nm.is_empty()).then_some(&mut fall as Next<'_, 'e>);
+                let fall = (a.matched && !nm.is_empty()).then_some(&mut fall as Next<'_, 'e>);
                 op.call_op(b, env, at, w, r, done, match redo { Some(l) => Arm::MergeEpq(fall, l), None => Arm::Merge(fall) })
             };
             let c = match &a.act {

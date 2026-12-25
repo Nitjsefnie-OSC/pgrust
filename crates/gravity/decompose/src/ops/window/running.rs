@@ -1,6 +1,6 @@
 //! Road `win.running`: a WindowAgg whose functions need no row but the current and the last one keeps no partition: over
 //! an input in its order each row goes on with its values as it comes (lowerv4 ops/window/running.rs, `Op::Running`).
-//! row_number(), lag() of a by-value column, and count() over `ROWS UNBOUNDED PRECEDING` are such functions. Anything
+//! row_number(), lag() of by-value columns, and count() over `ROWS UNBOUNDED PRECEDING` are such functions. Anything
 //! else, and every shape this file does not name, keeps the partition buffer.
 use types_nodes::primnodes::{ParamKind, OUTER_VAR};
 use types_nodes::Node;
@@ -33,10 +33,27 @@ pub struct RunningDesc<'p> {
     pub whole: bool,
 }
 
-/// The column `lag` hands on, a by-value one of the input.
-pub fn lag_column(f: &WinFn<'_>) -> Option<i16> {
-    let v = f.func.args.iter().next()?.as_var()?;
-    (v.varno == OUTER_VAR && v.varlevelsup == 0 && v.varattno > 0).then_some(v.varattno)
+/// The most columns a lag's argument is kept as.
+const LAG_COLUMNS: usize = 8;
+
+/// The input's columns `lag`'s argument reads, each once with its type, and how many; `None` where it reads anything else.
+pub fn lag_columns(f: &WinFn<'_>) -> Option<([(i16, u32); LAG_COLUMNS], usize)> {
+    let (mut cols, mut n) = ([(0, 0); LAG_COLUMNS], 0);
+    let mut plain = true;
+    let known = crate::expr::walk(f.func.args.iter().next()?, &mut |x| {
+        if let Some(v) = x.as_var() {
+            plain &= v.varno == OUTER_VAR && v.varlevelsup == 0 && v.varattno > 0;
+            if plain && !cols[..n].iter().any(|&(c, _)| c == v.varattno) {
+                plain = n < LAG_COLUMNS;
+                if plain {
+                    cols[n] = (v.varattno, v.vartype);
+                    n += 1;
+                }
+            }
+        }
+        plain
+    });
+    (known && plain).then_some((cols, n))
 }
 
 /// WindowAgg `w` over `open` as a step without a buffer: its partition keys and `RunningDesc::whole`, `None` for the
@@ -57,7 +74,10 @@ pub(super) fn part<'p>(b: &Builder<'p, '_>, w: &'p WindowAgg<'p>, open: &Open<'p
     }
     let plain = |f: &WinFn<'p>| match f.kind {
         WinFnKind::RowNumber => true,
-        WinFnKind::Lag => f.func.winfnoid == LAG && lag_column(f).is_some() && facts_of(b.facts, f.func.wintype).is_some_and(|t| t.byval && t.typlen > 0),
+        WinFnKind::Lag => {
+            let word = |typ: u32| facts_of(b.facts, typ).is_some_and(|t| t.byval && t.typlen > 0);
+            f.func.winfnoid == LAG && word(f.func.wintype) && lag_columns(f).is_some_and(|(c, n)| c[..n].iter().all(|&(_, typ)| word(typ)))
+        }
         WinFnKind::Aggregate => {
             let c = &f.cursor;
             COUNT.contains(&f.func.winfnoid) && matches!((c.mode, &c.start, &c.end, c.exclude), (FrameMode::Rows, FrameBound::UnboundedPreceding, FrameBound::CurrentRow, Exclude::None))

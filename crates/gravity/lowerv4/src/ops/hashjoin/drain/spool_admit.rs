@@ -907,7 +907,7 @@ mod tests {
     /// included, is not this name's.)
     #[test]
     fn a_sort_key_comparator_is_not_user() {
-        let key = |opno: u32, own_family: bool| SortKey { resno: 1, opno, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: KeyColl { oid: 0, bytes_eq: true, bytes_order: true }, own_family, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let key = |opno: u32, own_family: bool| SortKey { resno: 1, opno, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: KeyColl { oid: 0, bytes_eq: true, bytes_order: true }, own_family, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         assert_eq!(whole_with(Volatility::Immutable, false, None), (None, None, false), "the plain sort end");
         for (k, what) in [(key(2990, false), "record <"), (key(1072, false), "anyarray <"), (key(97, true), "a user family's int4 <")] {
             let v = whole_with(Volatility::Immutable, false, Some(k));

@@ -267,6 +267,8 @@ pub fn DoCopy<'mcx>(
         }
         let qual = clauses::eval_const_expressions(mcx, qual)?;
         let qual = planner::prepqual::canonicalize_qual(mcx, qual, false)?;
+        // A negated operator comes out of the folding without its opfuncid.
+        nodes_core::fix_opfuncids(qual)?;
         where_clause = clauses::make_ands_implicit(mcx, Some(qual))?;
         parser_small1::free_parsestate(pstate)?;
     }

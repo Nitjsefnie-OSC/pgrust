@@ -208,6 +208,7 @@ fn set_subquery_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> Pg
         return set_dummy_rel_pathlist(run, rel);
     }
 
+    crate::lone_rows::estimate(run, rel)?;
     crate::costsize::set_subquery_size_estimates(run, rel)?;
 
     // C compares against subquery->targetList (allpaths.c:2715) AFTER

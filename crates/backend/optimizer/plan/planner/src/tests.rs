@@ -5519,6 +5519,37 @@ mod window {
         assert_eq!(marked(23, true, 85), [0i16; 0], "another operator");
     }
 
+    /// lone_rows.rs `estimate`: SELECT .. FROM (SELECT pk IS NULL AS c, .. row_number() OVER (PARTITION BY val) IS NOT NULL AS
+    /// first FROM t) w WHERE c IS DISTINCT FROM first: pk is never NULL and val has 200 groups without statistics, so the 200 first
+    /// rows of 10,000 differ, where PostgreSQL says a half.
+    #[test]
+    fn a_test_against_a_partitions_first_row_keeps_few_rows() {
+        use types_nodes::primnodes::{Alias, DistinctExpr, NullTest, NullTestType};
+        let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cx = cx();
+        let mcx = cx.mcx();
+        let var = |no, at, typ| Node::mk_var(mcx, no, at, typ, -1, 0, 0).unwrap();
+        let null = |v, nulltesttype| Node::mk(mcx, NullTest { arg: Some(v), nulltesttype, argisrow: false, location: -1 }).unwrap();
+        let entry = |e, n| Node::mk_target_entry(mcx, e, n, None, false).unwrap();
+        let mut sub = window_query(mcx);
+        let rank = sub.targetList.nth(1).as_target_entry().unwrap().expr;
+        let mut tlist = NodeList::make2(mcx, entry(null(var(1, 1, 23), NullTestType::IS_NULL), 1), entry(null(rank, NullTestType::IS_NOT_NULL), 2)).unwrap();
+        tlist.lappend(mcx, sub.targetList.nth(2)).unwrap();
+        sub.targetList = tlist;
+        let colnames = NodeList::make2(mcx, Node::mk_string(mcx, "c").unwrap(), Node::mk_string(mcx, "first").unwrap()).unwrap();
+        let mut w = Node::build::<types_nodes::parsenodes::RangeTblEntry>(mcx).unwrap();
+        (w.rtekind, w.subquery) = (RTEKind::RTE_SUBQUERY, Some(alloc_leak_in(mcx, sub).unwrap()));
+        w.eref = Some(alloc_leak_in(mcx, Alias { aliasname: Some("w"), colnames }).unwrap());
+        let args = NodeList::make2(mcx, var(1, 1, 16), var(1, 2, 16)).unwrap();
+        let differs = Node::mk(mcx, DistinctExpr { opno: 91, opfuncid: INT4EQ_PROC, opresulttype: 16, args, location: -1, ..DistinctExpr::default() }).unwrap();
+        let mut q = table_query(mcx, None);
+        q.rtable = NodeList::make1(mcx, w.seal()).unwrap();
+        q.targetList = NodeList::make1(mcx, entry(var(1, 1, 16), 1)).unwrap();
+        q.jointree = Some(alloc_leak_in(mcx, FromExpr { fromlist: NodeList::make1(mcx, Node::mk_range_tbl_ref(mcx, 1).unwrap()).unwrap(), quals: Some(differs) }).unwrap());
+        let p = planner(mcx, leak_q(mcx, q), "SELECT c FROM (SELECT .. FROM t) w WHERE c IS DISTINCT FROM first", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap();
+        assert_eq!(p.planTree.unwrap().as_plan().unwrap().plan_rows, 200.0);
+    }
+
     #[test]
     fn window_plans_to_windowagg_over_sort() {
         let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());

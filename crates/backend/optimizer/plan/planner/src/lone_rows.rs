@@ -18,6 +18,8 @@
 //! - every window function is `row_number`, `rank` or `dense_rank`;
 //! - every partition key is a column of the scan whose type's equality is the equality of its bytes;
 //! - every expression on the way is raise-free (decorrelate.rs `eager_safe`): a dropped row does not evaluate it.
+//!
+//! [`estimate`] tells the planner before that how few rows such a test keeps, so that the join above looks them up.
 use types_error::PgResult;
 use types_nodes::list::NodeList;
 use types_nodes::plannodes::SeqScan;
@@ -26,6 +28,7 @@ use types_nodes::Node;
 use types_nodes::jointype::JoinType::{JOIN_INNER, JOIN_LEFT};
 
 use crate::decorrelate::eager_safe;
+use crate::run::PlannerRun;
 
 const BOOL: u32 = 16;
 const BOOL_EQ: u32 = 91;
@@ -119,4 +122,76 @@ pub(crate) fn mark<'mcx>(mcx: mcx::Mcx<'mcx>, subplan: Node<'mcx>, relid: u32, q
         }
     }
     Ok(())
+}
+
+/// The value an output holds in its partition's first row, and the number of the window it ranks by.
+fn at_first<'mcx>(mcx: mcx::Mcx<'mcx>, e: Node<'mcx>) -> PgResult<Option<(bool, u32)>> {
+    struct Winref(Option<u32>);
+    impl<'m> nodes_core::NodeWalker<'m> for Winref {
+        fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
+            if let Some(w) = n.as_window_func() {
+                self.0 = Some(w.winref);
+                return Ok(true);
+            }
+            nodes_core::expression_tree_walker(n, self)
+        }
+    }
+    use nodes_core::NodeWalker;
+    let mut w = Winref(None);
+    w.visit(e)?;
+    let (Some(winref), Some(first)) = (w.0, alone(mcx, e)?) else { return Ok(None) };
+    let first = clauses::eval_const_expressions(mcx, first)?;
+    Ok(first.as_const().filter(|c| c.consttype == BOOL && !c.constisnull).map(|c| (c.constvalue.as_bool(), winref)))
+}
+
+/// The selectivity of `w.c IS DISTINCT FROM w.first` over the subquery `rel`, planned already: `first` holds one value in a
+/// partition's first row, of which there are as many as groups of the partition's key, and the other in the rest; `c` is
+/// taken as independent of it. PostgreSQL knows nothing of a computed output and says a half.
+pub(crate) fn estimate(run: &mut PlannerRun<'_>, rel: types_pathnodes::RelId) -> PgResult<()> {
+    let mcx = run.mcx;
+    let relid = run.root.rel(rel).relid as i32;
+    let Some(idx) = run.root.rel(rel).subroot_idx else { return Ok(()) };
+    for i in 0..run.root.rel(rel).baserestrictinfo.len() {
+        let rinfo = run.root.rel(rel).baserestrictinfo[i];
+        let clause = *run.root.expr_node(run.root.rinfo(rinfo).clause);
+        let Some(d) = clause.as_distinct_expr().filter(|d| d.opno == BOOL_EQ) else { continue };
+        let att = |n: Node<'_>| n.as_var().filter(|v| v.varno == relid && v.varlevelsup == 0 && v.varattno > 0).map(|v| v.varattno);
+        let (Some(a), Some(b)) = (att(d.args.nth(0)), att(d.args.nth(1))) else { continue };
+        run.swap_with_rel_subroot(idx);
+        let sel = differ(run, mcx, a, b);
+        run.swap_with_rel_subroot(idx);
+        if let Some(sel) = sel? {
+            run.root.rinfo_mut(rinfo).norm_selec = sel;
+            fires::fire("plan.lone_rows_estimate");
+        }
+    }
+    Ok(())
+}
+
+/// `estimate` inside the subquery, whose outputs `a` and `b` are compared.
+fn differ<'mcx>(run: &mut PlannerRun<'mcx>, mcx: mcx::Mcx<'mcx>, a: i16, b: i16) -> PgResult<Option<f64>> {
+    let parse = run.parse();
+    if parse.setOperations.is_some() || !parse.groupClause.is_nil() || parse.hasAggs || !parse.distinctClause.is_nil() {
+        return Ok(None);
+    }
+    let output = |n: i16| parse.targetList.iter().filter_map(|t| t.as_target_entry()).find(|t| t.resno == n && !t.resjunk).map(|t| t.expr);
+    let (Some(a), Some(b)) = (output(a), output(b)) else { return Ok(None) };
+    let (was, (first, winref)) = match (at_first(mcx, a)?, at_first(mcx, b)?) {
+        (None, Some(f)) if !clauses::contain_window_function(a)? => (a, f),
+        (Some(f), None) if !clauses::contain_window_function(b)? => (b, f),
+        _ => return Ok(None),
+    };
+    let Some(window) = parse.windowClause.iter().filter_map(|w| w.as_window_clause()).find(|w| w.winref == winref) else { return Ok(None) };
+    let mut keys = Vec::with_capacity(window.partitionClause.len()); // alloc: planner
+    for c in &window.partitionClause {
+        let e = crate::pathkeys::get_sortgroupclause_expr(c.as_sort_group_clause().expect("partitionClause cell"), &parse.targetList);
+        keys.push((run.intern_expr(e), e));
+    }
+    let last = crate::planmain::fetch_final_rel(run);
+    let rows = run.root.path(run.root.rel(last).cheapest_total_path.expect("a planned subquery has a cheapest path")).base().rows.max(1.0);
+    let groups = if keys.is_empty() { 1.0 } else { crate::selfuncs::estimate_num_groups(run, &keys, rows)? };
+    let firsts = (groups / rows).clamp(0.0, 1.0);
+    let holds = crate::clausesel::clause_selectivity_node(run, was, 0, types_pathnodes::JOIN_INNER, None)?.clamp(0.0, 1.0);
+    let same = if first { holds } else { 1.0 - holds };
+    Ok(Some((same * (1.0 - firsts) + firsts * (1.0 - same)).clamp(0.0, 1.0)))
 }

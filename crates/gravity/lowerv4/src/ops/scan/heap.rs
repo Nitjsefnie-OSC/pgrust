@@ -489,26 +489,18 @@ pub(crate) fn load_word(b: &mut FunctionBuilder<'_>, p: Value, w: u8) -> Value {
 /// The offset past a varlena at `data + off` (`att_align_pointer` + `att_addlength_pointer` for `attlen` -1; v2
 /// `step_varlena`): a zero first byte is padding, so the offset aligns to `align` and the header is read there; then
 /// `VARSIZE_ANY` by the header's form (1-byte `len << 1 | 1`, external `0x01` + tag: 18 bytes on disk, 10 in memory, 4-byte
-/// `len << 2`). `present`: `(present, tup)` reads the tuple header (a valid address) for an absent attribute. Returns
-/// `(offset past, header address)`.
-pub(crate) fn step_varlena(b: &mut FunctionBuilder<'_>, data: Value, off: Off, align: u8, present: Option<(Value, Value)>) -> (Value, Value) {
+/// `len << 2`). Returns `(offset past, header address)`.
+pub(crate) fn step_varlena(b: &mut FunctionBuilder<'_>, data: Value, off: Off, align: u8) -> (Value, Value) {
     let zero = b.iconst(Type::I64, 0);
     let one = b.iconst(Type::I64, 1);
-    let probe = |b: &mut FunctionBuilder<'_>, off: Value| -> Value {
-        let p = b.ptr_add(data, off, 1, 0);
-        match present {
-            Some((pr, tup)) => b.select(pr, p, tup),
-            None => p,
-        }
-    };
     let o0 = as_value(b, off);
-    let p0 = probe(b, o0);
+    let p0 = b.ptr_add(data, o0, 1, 0);
     let b0 = b.load_zext(Type::I8, p0, 0);
     let pad = b.icmp(IntCond::Eq, b0, zero);
     let oa = align_off(b, off, align as i64);
     let oa = as_value(b, oa);
     let o1 = b.select(pad, oa, o0);
-    let p1 = probe(b, o1);
+    let p1 = b.ptr_add(data, o1, 1, 0);
     let hb = b.load_zext(Type::I8, p1, 0);
     let lo = b.int_bin(IntBinOp::And, hb, one);
     let short = b.icmp(IntCond::Ne, lo, zero);

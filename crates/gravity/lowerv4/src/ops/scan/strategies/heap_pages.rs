@@ -29,7 +29,7 @@ use gravity_abi::site::site;
 use gravity_abi::BreakerKind;
 use gravity_decompose::{Op, Source};
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
-use gravity_ir::{Block, ConvOp, HostFlags, HostFn, IntBinOp, IntCond, Type, Value};
+use gravity_ir::{Block, ConvOp, HostFlags, HostFn, IntBinOp, IntCond, IntUnOp, Type, Value};
 use gravity_kernels::host_abi as abi;
 use gravity_program::{Home, LaneId as SiteLane, Pipeline, Rep, SiteDesc, Until};
 use mcx::{CollectIn, GrowIn, Mcx, PgBox, PgVec};
@@ -55,7 +55,7 @@ pub(crate) const ROWS: Table = Table { strategies: &[(HEAP_PAGES, &())], ..crate
 
 /// One attribute on the walk: a by-value column of 1 / 2 / 4 / 8 bytes (aligned to its length), a by-reference column of
 /// fixed length `len` aligned to its type's `typalign` (`att_align_nominal`), or a varlena of its `typalign`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Att {
     Fixed(u8),
     Ref { len: u16, align: u8 },
@@ -299,6 +299,164 @@ fn word_test(b: &mut FunctionBuilder<'_>, env: &Env, word: Value, want: Option<u
     b.icmp(cond, x, rhs)
 }
 
+/// Word `w` of the null bitmap (attributes `64 w ..`) of a tuple of at least `n` attributes: the 8 bytes that end at the
+/// last one `n` attributes need, so the load stays inside the tuple's header; the bits past `n` may be set.
+fn null_word(b: &mut FunctionBuilder<'_>, tup: Value, w: usize, n: usize) -> Value {
+    let bytes = (n - 64 * w).div_ceil(8).min(8);
+    let raw = b.load_unaligned(Type::I64, tup, T_BITS + (8 * w + bytes) as i32 - 8);
+    shr(b, raw, 64 - 8 * bytes)
+}
+
+fn shr(b: &mut FunctionBuilder<'_>, v: Value, by: usize) -> Value {
+    if by == 0 {
+        return v;
+    }
+    let by = b.iconst(Type::I64, by as i64);
+    b.int_bin(IntBinOp::Ushr, v, by)
+}
+
+/// `v`'s low `k` bits (`1 <= k <= 64`).
+fn low(b: &mut FunctionBuilder<'_>, v: Value, k: usize) -> Value {
+    if k >= 64 {
+        return v;
+    }
+    let m = b.iconst(Type::I64, ((1u64 << k) - 1) as i64);
+    b.int_bin(IntBinOp::And, v, m)
+}
+
+/// `off` past the present ones of `bits`' first `k` attributes, `len` bytes each.
+fn past(b: &mut FunctionBuilder<'_>, off: Value, bits: Value, k: usize, len: i64) -> Value {
+    if k == 0 {
+        return off;
+    }
+    let m = low(b, bits, k);
+    let n = if k == 1 { m } else { b.int_un(IntUnOp::Popcnt, m) };
+    let by = match len {
+        1 => n,
+        l if l.count_ones() == 1 => {
+            let sh = b.iconst(Type::I64, l.trailing_zeros() as i64);
+            b.int_bin(IntBinOp::Shl, n, sh)
+        }
+        l => {
+            let l = b.iconst(Type::I64, l);
+            b.int_bin(IntBinOp::Mul, n, l)
+        }
+    };
+    b.int_bin(IntBinOp::Add, off, by)
+}
+
+/// The cells of a tuple with a null bitmap over attributes `from..` of `walk`, from offset `off` (v2 `deform`'s null walk):
+/// attribute a is present when bit a of `t_bits` is set, and then sits at the running offset aligned to its type. A run
+/// of attributes of one fixed layout is stepped over at once: its start and its present ones' count give every offset in
+/// it, and the alignment is asked for only where the offset may miss it. An absent varlena costs its branch, a short one
+/// its header byte. Each attribute `read` answers (its NOT NULL) goes to `cell` as `(word, null)`; returns the offset past
+/// the walk (without `tail`, unspecified).
+#[allow(clippy::too_many_arguments)]
+fn null_cells(b: &mut FunctionBuilder<'_>, (zero, one): (Value, Value), (tup, hoff): (Value, Value), walk: &[Att], from: usize, off: Off, tail: bool, read: &dyn Fn(usize) -> Option<bool>, cell: &mut dyn FnMut((Value, Value))) -> Value {
+    let fixed = |a: usize| match walk[a] {
+        Att::Fixed(len) => Some((len as i64, len as i64)),
+        Att::Ref { len, align } => Some((len as i64, align as i64)),
+        Att::Varlena(_) => None,
+    };
+    let n = walk.len();
+    let data = b.ptr_add(tup, hoff, 1, 0);
+    // `off` is a multiple of `known`
+    let (mut off, mut known) = match off {
+        Off::K(0) => (zero, 8),
+        o => (as_value(b, o), 1),
+    };
+    let mut word = (usize::MAX, zero);
+    let mut a = from;
+    while a < n {
+        if word.0 != a / 64 {
+            word = (a / 64, null_word(b, tup, a / 64, n));
+        }
+        let bits = shr(b, word.1, a % 64);
+        let set = |b: &mut FunctionBuilder<'_>, i: usize| {
+            let v = shr(b, bits, i);
+            let bit = low(b, v, 1);
+            (b.icmp(IntCond::Ne, bit, zero), b.icmp(IntCond::Eq, bit, zero))
+        };
+        let Some((len, align)) = fixed(a) else {
+            let Att::Varlena(align) = walk[a] else { break };
+            let read = read(a).is_some();
+            let (here, absent) = set(b, 0);
+            let tys = [Type::I64; 2];
+            let (l_here, l_odd, l_short, l_full) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
+            let l_next = b.create_block(&tys[..1 + read as usize]);
+            b.mark_cold(l_full);
+            // the join's values: the offset past the attribute and, read, its datum pointer (never read of an absent one)
+            let to_next = |b: &mut FunctionBuilder<'_>, off: Value, p: Value| {
+                let p = if read { b.conv(ConvOp::PtrToInt, Type::I64, p) } else { zero };
+                [off, p]
+            };
+            let none = to_next(b, off, tup);
+            b.cond_br(here, (l_here, &[]), (l_next, &none[..1 + read as usize]));
+            b.switch_to(l_here);
+            let p = b.ptr_add(data, off, 1, 0);
+            let hb = b.load_zext(Type::I8, p, 0);
+            let odd = b.int_bin(IntBinOp::And, hb, one);
+            let odd = b.icmp(IntCond::Ne, odd, zero);
+            b.cond_br(odd, (l_odd, &[]), (l_full, &[]));
+            b.switch_to(l_odd);
+            let external = b.icmp(IntCond::Eq, hb, one);
+            b.cond_br(external, (l_full, &[]), (l_short, &[]));
+            b.switch_to(l_short);
+            let len = b.int_bin(IntBinOp::Ushr, hb, one);
+            let after = b.int_bin(IntBinOp::Add, off, len);
+            let args = to_next(b, after, p);
+            b.br(l_next, &args[..1 + read as usize]);
+            b.switch_to(l_full);
+            let (after, p) = step_varlena(b, data, Off::V(off), align);
+            let args = to_next(b, after, p);
+            b.br(l_next, &args[..1 + read as usize]);
+            b.switch_to(l_next);
+            off = b.block_params(l_next)[0];
+            if read {
+                let p = b.block_params(l_next)[1];
+                cell((p, absent));
+            }
+            known = 1;
+            a += 1;
+            continue;
+        };
+        let mut end = a + 1;
+        while end < n && end % 64 != 0 && len % align == 0 && fixed(end) == Some((len, align)) {
+            end += 1;
+        }
+        if known < align {
+            let m = low(b, bits, end - a);
+            let any = b.icmp(IntCond::Ne, m, zero);
+            let up = align_off(b, Off::V(off), align);
+            let up = as_value(b, up);
+            off = b.select(any, up, off);
+        }
+        for x in a..end {
+            let Some(notnull) = read(x) else { continue };
+            let at = past(b, off, bits, x - a, len);
+            let mut p = b.ptr_add(data, at, 1, 0);
+            let mut null = None;
+            if !notnull {
+                // an absent one reads the tuple's header, a valid address
+                let (here, absent) = set(b, x - a);
+                (p, null) = (b.select(here, p, tup), Some(absent));
+            }
+            let v = match walk[x] {
+                Att::Fixed(len) => load_word(b, p, len),
+                _ => b.conv(ConvOp::PtrToInt, Type::I64, p),
+            };
+            let null = null.unwrap_or_else(|| b.bconst(false));
+            cell((v, null));
+        }
+        if end < n || tail {
+            off = past(b, off, bits, end - a, len);
+        }
+        known = known.min(len & -len);
+        a = end;
+    }
+    off
+}
+
 impl<'g> PagesMech<'g> {
     fn hosts(&self) -> [HostFn; 3] {
         match self.hosts.get() {
@@ -369,7 +527,7 @@ impl<'g> PagesMech<'g> {
                     off = Off::V(b.int_bin(IntBinOp::Add, o, len));
                 }
                 (Att::Varlena(align), None) => {
-                    let (after, p) = step_varlena(b, data, off, align, None);
+                    let (after, p) = step_varlena(b, data, off, align);
                     if read {
                         out.push_in(b.conv(ConvOp::PtrToInt, Type::I64, p));
                     }
@@ -411,63 +569,11 @@ impl<'g> PagesMech<'g> {
         (out, end)
     }
 
-    /// A tuple with a null bitmap: attribute a is present when bit a - 1 of `t_bits` is set; a present attribute sits at
-    /// the running offset aligned to its length and advances it; an absent one is NULL (v2 `deform`'s null walk). Returns
-    /// `(word, null)` per read column.
+    /// `null_cells` over the part's attributes: `(word, null)` per read column and the offset after them.
     fn null_walk(&self, b: &mut FunctionBuilder<'_>, env: &Env, tup: Value, hoff: Value, p: Part<'_>) -> (PgVec<'g, (Value, Value)>, Value) {
-        let data = b.ptr_add(tup, hoff, 1, 0);
-        let mut off = match p.off {
-            Off::K(0) => env.zero,
-            o => as_value(b, o),
-        };
-        let mut byte = (usize::MAX, env.zero);
         let mut out = mcx::reserved_in(p.idx.len(), self.mcx);
-        for (a, &att) in self.walk.iter().enumerate().take(p.n).skip(p.from) {
-            if byte.0 != a / 8 {
-                byte = (a / 8, b.load_zext(Type::I8, tup, T_BITS + (a / 8) as i32));
-            }
-            let sh = b.iconst(Type::I64, (a % 8) as i64);
-            let bit = b.int_bin(IntBinOp::Ushr, byte.1, sh);
-            let bit1 = b.int_bin(IntBinOp::And, bit, env.one);
-            let present = b.icmp(IntCond::Ne, bit1, env.zero);
-            let absent = b.icmp(IntCond::Eq, bit1, env.zero);
-            let read = self.reads(p, a);
-            let after = match att {
-                Att::Fixed(len) => {
-                    let aligned = align_off(b, Off::V(off), len as i64);
-                    let aligned = as_value(b, aligned);
-                    if read {
-                        let rel = b.select(present, aligned, env.zero);
-                        let base = b.select(present, data, tup);
-                        let p = b.ptr_add(base, rel, 1, 0);
-                        out.push_in((load_word(b, p, len), absent));
-                    }
-                    let l = b.iconst(Type::I64, len as i64);
-                    b.int_bin(IntBinOp::Add, aligned, l)
-                }
-                Att::Ref { len, align } => {
-                    let aligned = align_off(b, Off::V(off), align as i64);
-                    let aligned = as_value(b, aligned);
-                    if read {
-                        // an absent one's pointer is the tuple header's (never read: the cell is NULL)
-                        let rel = b.select(present, aligned, env.zero);
-                        let base = b.select(present, data, tup);
-                        let p = b.ptr_add(base, rel, 1, 0);
-                        out.push_in((b.conv(ConvOp::PtrToInt, Type::I64, p), absent));
-                    }
-                    let l = b.iconst(Type::I64, len as i64);
-                    b.int_bin(IntBinOp::Add, aligned, l)
-                }
-                Att::Varlena(align) => {
-                    let (after, p) = step_varlena(b, data, Off::V(off), align, Some((present, tup)));
-                    if read {
-                        out.push_in((b.conv(ConvOp::PtrToInt, Type::I64, p), absent));
-                    }
-                    after
-                }
-            };
-            off = b.select(present, after, off);
-        }
+        let read = |a: usize| p.idx.iter().map(|&x| &self.cols[x]).find(|c| c.attno as usize == a + 1).map(|c| c.notnull);
+        let off = null_cells(b, (env.zero, env.one), (tup, hoff), &self.walk[..p.n], p.from, p.off, p.tail, &read, &mut |c| out.push_in(c));
         (out, off)
     }
 
@@ -877,5 +983,106 @@ impl<'g> SourceMech for PagesMech<'g> {
         let off = self.tid(b, &w, i);
         let rel = self.set.then(|| set_rel(b, env, self.k(env)));
         Some(Locator { block: b.conv(ConvOp::Zext, Type::I64, w.block), offset: b.conv(ConvOp::Zext, Type::I64, off), pinned: None, rel })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A random tuple of `walk` in PostgreSQL's layout (`heap_fill_tuple`), some attributes NULL: its image (8-aligned), per
+    /// attribute its offset from the tuple's start (`None`: NULL), and the running offset before each and after the last.
+    fn tuple(walk: &[Att], rnd: &mut dyn FnMut(usize) -> usize) -> (Vec<u64>, Vec<Option<usize>>, Vec<usize>) {
+        let hoff = (T_BITS as usize + walk.len().div_ceil(8)).next_multiple_of(8);
+        let (mut img, mut at, mut ends) = (vec![0u8; hoff], Vec::new(), vec![0]);
+        img[T_HOFF as usize] = hoff as u8;
+        let dense = rnd(4);
+        for (a, &att) in walk.iter().enumerate() {
+            if rnd(4) < dense {
+                at.push(None);
+                ends.push(img.len() - hoff);
+                continue;
+            }
+            img[T_BITS as usize + a / 8] |= 1 << (a % 8);
+            let (align, body) = match att {
+                Att::Fixed(len) => (len as usize, vec![0; len as usize]),
+                Att::Ref { len, align } => (align as usize, vec![0; len as usize]),
+                Att::Varlena(align) => match rnd(4) {
+                    0 => { let n = 4 + rnd(200); (align as usize, [&((n as u32) << 2).to_le_bytes()[..], &vec![0; n - 4]].concat()) }
+                    1 => (1, [&[1u8, 18][..], &[0; 16]].concat()),
+                    _ => { let n = 1 + rnd(126); (1, [&[(n as u8) << 1 | 1][..], &vec![0; n - 1]].concat()) }
+                },
+            };
+            let filled = if matches!(att, Att::Varlena(_)) { body.len().min(if body[0] & 1 == 1 { 2 } else { 4 }) } else { 0 };
+            img.resize((img.len() - hoff).next_multiple_of(align) + hoff, 0);
+            at.push(Some(img.len()));
+            img.extend(body.iter().enumerate().map(|(i, &x)| if i < filled { x } else { rnd(256) as u8 }));
+            ends.push(img.len() - hoff);
+        }
+        img.resize(img.len().next_multiple_of(8), 0);
+        (img.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect(), at, ends)
+    }
+
+    /// Every read cell and the offset past the walk, over random attribute lists, NULLs and header forms, whole or resumed at
+    /// an attribute, equal to where the tuple was built.
+    #[test]
+    fn the_null_walk_finds_every_present_attribute() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: usize| {
+            (s ^= s << 13, s ^= s >> 7, s ^= s << 17);
+            (s >> 20) as usize % n
+        };
+        let kinds = [Att::Fixed(1), Att::Fixed(2), Att::Fixed(4), Att::Fixed(8), Att::Ref { len: 16, align: 1 }, Att::Ref { len: 12, align: 8 }, Att::Ref { len: 6, align: 2 }, Att::Varlena(4), Att::Varlena(8)];
+        for round in 0..400 {
+            let mut walk = Vec::new();
+            let n = 1 + rnd(if round % 4 == 0 { 150 } else { 30 });
+            while walk.len() < n {
+                let k = kinds[rnd(kinds.len())];
+                walk.extend(std::iter::repeat_n(k, 1 + rnd(if round % 3 == 0 { 70 } else { 6 })));
+            }
+            let from = if round % 2 == 0 { 0 } else { rnd(walk.len()) };
+            let want: Vec<bool> = walk.iter().map(|_| rnd(3) == 0).collect();
+            let mut pb = ProgramBuilder::new();
+            let f = pb.declare_func("t", &[Type::Ptr, Type::I64, Type::Ptr], &[Type::I64]);
+            {
+                let mut b = pb.define(f);
+                let e = b.entry();
+                b.switch_to(e);
+                let p = b.block_params(e).to_vec();
+                let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+                let hoff = b.load_zext(Type::I8, p[0], T_HOFF);
+                let mut cells = Vec::new();
+                let off = if from == 0 { Off::K(0) } else { Off::V(p[1]) };
+                let end = null_cells(&mut b, (zero, one), (p[0], hoff), &walk, from, off, true, &|a| (a >= from && want[a]).then_some(false), &mut |c| cells.push(c));
+                for (i, &(v, null)) in cells.iter().enumerate() {
+                    b.store(p[2], 16 * i as i32, v);
+                    let null = b.conv(ConvOp::Zext, Type::I64, null);
+                    b.store(p[2], 16 * i as i32 + 8, null);
+                }
+                b.ret(&[end]);
+            }
+            let prog = pb.finish();
+            for _ in 0..6 {
+                let (img, at, ends) = tuple(&walk, &mut rnd);
+                let mut out = vec![0u64; 2 * walk.len()];
+                let args = [img.as_ptr() as u64, ends[from] as u64, out.as_mut_ptr() as u64];
+                let got = gravity_interp::Interp::new(&prog).run(f, &args).expect("runs");
+                assert_eq!(got[0], ends[walk.len()] as u64, "the offset past {walk:?} from {from}");
+                let bytes = |o: usize, n: usize| (0..n).fold(0u64, |v, i| v | ((img[(o + i) / 8] >> (8 * ((o + i) % 8))) & 0xff) << (8 * i));
+                for (i, a) in (from..walk.len()).filter(|&a| want[a]).enumerate() {
+                    let cell = (out[2 * i], out[2 * i + 1]);
+                    let Some(o) = at[a] else {
+                        assert_eq!(cell.1, 1, "attribute {a} of {walk:?} is NULL");
+                        continue;
+                    };
+                    let v = match walk[a] {
+                        Att::Fixed(8) => bytes(o, 8),
+                        Att::Fixed(l) => (((bytes(o, l as usize) << (64 - 8 * l as u32)) as i64) >> (64 - 8 * l as u32)) as u64,
+                        _ => img.as_ptr() as u64 + o as u64,
+                    };
+                    assert_eq!(cell, (v, 0), "attribute {a} of {walk:?} from {from}");
+                }
+            }
+        }
     }
 }

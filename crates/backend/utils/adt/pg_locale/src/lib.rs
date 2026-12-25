@@ -859,10 +859,10 @@ fn varstr_nondeterministic_hash(
         if rsize > bsize {
             return Err(PgError::error("pg_strnxfrm() returned unexpected result").into());
         }
-        buf[bsize] = 0;
+        buf[rsize] = 0;
         Ok(Some(match seed {
-            None => hashfn::hash_bytes(&buf[..bsize + 1]) as u64,
-            Some(seed) => hashfn::hash_bytes_extended(&buf[..bsize + 1], seed),
+            None => hashfn::hash_bytes(&buf[..rsize + 1]) as u64,
+            Some(seed) => hashfn::hash_bytes_extended(&buf[..rsize + 1], seed),
         }))
     })
 }

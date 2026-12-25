@@ -430,7 +430,8 @@ fn store_result(
                     );
                 }
                 leaf_datums[spgKeyColumn] = leaf_value;
-                leaf_isnulls[spgKeyColumn] = isnull;
+                // a key its opclass cannot give back is NULL (PostgreSQL ac42b24)
+                leaf_isnulls[spgKeyColumn] = isnull || !so.state.config.canReturnData;
 
                 let mcx = so.tempCxt.mcx();
                 let formed = ::heaptuple::heap_form_tuple(
@@ -477,7 +478,7 @@ fn spg_leaf_test(
             reconstructedValue: item.value,
             traversalValue: item.traversalValue,
             level: item.level,
-            returnData: so.want_itup,
+            returnData: so.want_itup && so.state.config.canReturnData,
             leafDatum: leaf_datum(leaf_tuple, &so.state)?,
         };
         let mut leaf_out = spgLeafConsistentOut::default();
@@ -525,7 +526,7 @@ fn spg_leaf_test(
     if result {
         if so.numberOfNonNullOrderBys > 0 {
             // Ordered scan: queue the heap item (spgNewHeapItem).
-            let value = if so.want_itup && !isnull {
+            let value = if so.want_itup && so.state.config.canReturnData && !isnull {
                 datum_copy_traversal(
                     &so.traversalCxt,
                     leaf_value,
@@ -606,7 +607,7 @@ fn spg_inner_test(
             traversalValue: item.traversalValue,
             traversalMemoryContext: traversal_mcx,
             level: item.level,
-            returnData: so.want_itup,
+            returnData: so.want_itup && so.state.config.canReturnData,
             allTheSame: hdr.allTheSame,
             hasPrefix: hdr.prefixSize > 0,
             prefixDatum: inner_prefix_datum(inner_tuple, &so.state)?,

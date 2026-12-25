@@ -31,6 +31,7 @@ pub const GISTNProcs: usize = 12;
 
 pub const F_LEAF: uint16 = 1 << 0;
 pub const F_DELETED: uint16 = 1 << 1;
+// deprecated: no longer set
 pub const F_TUPLES_DELETED: uint16 = 1 << 2;
 pub const F_FOLLOW_RIGHT: uint16 = 1 << 3;
 pub const F_HAS_GARBAGE: uint16 = 1 << 4;
@@ -145,10 +146,6 @@ pub fn GistPageIsLeaf(page: &PageRef<'_>) -> bool {
 #[inline]
 pub fn GistPageIsDeleted(page: &PageRef<'_>) -> bool {
     page_opaque(page).flags & F_DELETED != 0
-}
-#[inline]
-pub fn GistTuplesDeleted(page: &PageRef<'_>) -> bool {
-    page_opaque(page).flags & F_TUPLES_DELETED != 0
 }
 #[inline]
 pub fn GistPageHasGarbage(page: &PageRef<'_>) -> bool {

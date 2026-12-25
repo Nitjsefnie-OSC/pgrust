@@ -9,7 +9,7 @@ use types_error::{PgError, PgResult, ERRCODE_DATA_CORRUPTED, PANIC};
 use types_gist::{
     page_opaque_set, page_opaque_update, GISTPageOpaqueData, GistPageSetDeleted,
     GistxlogDelete, GistxlogPageDelete, GistxlogPageSplit, GistxlogPageUpdate, F_FOLLOW_RIGHT,
-    F_HAS_GARBAGE, F_LEAF, F_TUPLES_DELETED, GIST_PAGE_ID, GIST_ROOT_BLKNO, SizeOfGistxlogDelete,
+    F_HAS_GARBAGE, F_LEAF, GIST_PAGE_ID, GIST_ROOT_BLKNO, SizeOfGistxlogDelete,
     SizeOfGistxlogPageReuse, XLOG_GIST_ASSIGN_LSN, XLOG_GIST_DELETE, XLOG_GIST_PAGE_DELETE,
     XLOG_GIST_PAGE_REUSE, XLOG_GIST_PAGE_SPLIT, XLOG_GIST_PAGE_UPDATE,
 };
@@ -201,9 +201,6 @@ fn gistRedoPageUpdateRecord(record: &XLogReaderState) -> PgResult<()> {
             }
             off += 2 * n;
             pm.index_multi_delete(&todelete);
-            if page_is_leaf(&pm.as_ref()) {
-                page_opaque_update(&mut pm, |op| op.flags |= F_TUPLES_DELETED);
-            }
         }
 
         if off < data.len() {
@@ -268,7 +265,6 @@ fn gistRedoDeleteRecord(record: &XLogReaderState) -> PgResult<()> {
         pm.index_multi_delete(&todelete);
         page_opaque_update(&mut pm, |op| {
             op.flags &= !F_HAS_GARBAGE;
-            op.flags |= F_TUPLES_DELETED;
         });
         pm.set_lsn(lsn);
         bufmgr_seams::mark_buffer_dirty::call(buffer)?;

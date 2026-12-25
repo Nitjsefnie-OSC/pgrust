@@ -8,7 +8,7 @@ use ::types_core::{BlockNumber, ForkNumber, InvalidBlockNumber, OffsetNumber, XL
 use ::types_error::PgResult;
 use ::types_gist::{
     page_opaque_update, GistFollowRight, GistPageGetNSN, GistPageIsDeleted, GistPageIsLeaf,
-    GistPageSetDeleted, F_TUPLES_DELETED, GIST_ROOT_BLKNO,
+    GistPageSetDeleted, GIST_ROOT_BLKNO,
 };
 use ::types_nbtree::IndexBulkDeleteResult;
 use ::types_storage::ReadBufferMode;
@@ -262,7 +262,6 @@ fn gistvacuumpage(
                     {
                         let mut pm = crate::buf_page_mut(pin.buffer());
                         pm.index_multi_delete(&todelete);
-                        page_opaque_update(&mut pm, |o| o.flags |= F_TUPLES_DELETED);
                     }
                     let recptr = if crate::relation_needs_wal(rel) {
                         gistXLogUpdate(&pin, &todelete, &[], None)?

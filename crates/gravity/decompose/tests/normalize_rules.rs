@@ -966,3 +966,34 @@ fn a_partition_text_is_hashed_only_where_no_one_sees_its_order() {
     assert!(hashed(&swap("before=-", "before=d")), "a DELETE's trigger does not run");
     assert!(!hashed(&swap(":funcid 871 ", ":funcid 1574 ")), "nextval numbers the rows in it");
 }
+
+/// ops/sort/standing.rs: a UNION ALL's literal column joins the keys of the merge below an Incremental Sort, and a running
+/// count rises inside its partition: neither sort is left. The first is where a child's column is no constant, the second
+/// where the count takes in a row's peers or its key falls.
+#[test]
+fn an_incremental_sort_over_rows_in_its_order_is_none() {
+    let plan = include_str!("standing/union-count.plan");
+    // (the merge's keys, the Incremental Sorts left, the counts said to rise)
+    let maps = |text: &str| {
+        let ctx = MemoryContext::new("normalize");
+        let fx = gravity_decompose::corpus::load(ctx.mcx(), text).unwrap();
+        let arena = gravity_program::Arena::new(1 << 22);
+        let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the windows map");
+        let mut out = String::new();
+        gravity_decompose::dump::dump(&g, &mut out).unwrap();
+        let keys = out.lines().find_map(|l| l.trim().strip_prefix("append merge slot=0 children=2 keys=").map(str::to_owned)).expect("the merge");
+        (keys, out.matches(" presorted=").count(), out.matches(" rises=").count())
+    };
+    let swap = |from: &str, to: &str| {
+        assert!(plan.contains(from), "{from}");
+        plan.replace(from, to)
+    };
+    assert_eq!(maps(plan), ("1+:I32,2+:I32,3+:I32".into(), 0, 1));
+    let own = "1+:I32,2+:I32".to_owned();
+    let flag = "{CONST :consttype 16 :consttypmod -1 :constcollid 0 :constlen 1 :constbyval true :constisnull false :location 226 :constvalue 1 [ 1 0 0 0 0 0 0 0 ]}";
+    let null = "{NULLTEST :arg {VAR :varno 6 :varattno 3 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 6 :varattnosyn 3 :location -1} :nulltesttype 0 :argisrow false :location -1}";
+    assert_eq!(maps(&swap(flag, null)), (own, 1, 1), "a column that varies in a child");
+    let all = "1+:I32,2+:I32,3+:I32".to_owned();
+    assert_eq!(maps(&swap(":frameOptions 1061", ":frameOptions 1059")), (all.clone(), 1, 0), "RANGE: peers count with a row");
+    assert_eq!(maps(&swap(":sort.sortOperators ( 97 412)", ":sort.sortOperators ( 97 413)")), (all, 1, 0), "the count falling");
+}

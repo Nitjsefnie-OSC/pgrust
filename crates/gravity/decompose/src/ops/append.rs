@@ -191,14 +191,15 @@ fn dup<'p>(op: &Op<'p>) -> Option<Op<'p>> {
 }
 
 /// A child feeds the shared slot; a merge's child must already come in the merge keys' order (`order`), which is then
-/// the slot's declared order — a union's slot has none (feed order across children).
-pub(crate) fn feed<'p>(b: &mut Builder<'p, '_>, open: Open<'p>, slot: Option<u8>, kind: BreakerKind, layout: Layout<'p>, order: Order, k: Kind, id: i32) -> Result<u8, Refusal> {
+/// the slot's declared order — a union's slot has none (feed order across children). `own`: the merge's own keys, each
+/// child constant in the keys past them (ops/sort/standing.rs).
+pub(crate) fn feed<'p>(b: &mut Builder<'p, '_>, open: Open<'p>, slot: Option<u8>, kind: BreakerKind, layout: Layout<'p>, order: Order, own: u8, k: Kind, id: i32) -> Result<u8, Refusal> {
     let open = settle(&mut b.graph, open);
     let mut open = crate::ops::shared::breaker::respool(b, open, k, id)?;
     // USEROP: a merge key of another family's order is no `is_known` order (`Order::fams`), yet the children are in it
     let ordered = !order.keys().is_empty();
     if ordered {
-        crate::ops::shared::order::ordered_as_order(&crate::ops::shared::order::order_of(b, &open), crate::ops::shared::order::projection(&open), &order, k, id, "a MergeAppend child with no known order", "a MergeAppend child not in the merge keys' order")?;
+        crate::ops::shared::order::ordered_as_order(&crate::ops::shared::order::order_of(b, &open), crate::ops::shared::order::projection(&open), &Order { n: order.n.min(own), ..order }, k, id, "a MergeAppend child with no known order", "a MergeAppend child not in the merge keys' order")?;
     }
     let Some(slot) = slot else {
         let slot = breakers::free_slot(&b.graph, &open).ok_or(Refusal::shape(k, id, "more than 256 live breaker slots (the u8 breaker slot id, limits::BREAKERS)"))?;
@@ -400,14 +401,15 @@ fn ordered_mark(facts: &dyn crate::catalog::Facts, a: &Append<'_>) -> Order {
     order
 }
 
-fn merge_keys<'p>(b: &Builder<'p, '_>, m: &MergeAppend<'p>, k: Kind, id: i32) -> Result<ArenaVec<SortKey>, Refusal> {
-    let n = m.numCols as usize;
-    if n == 0 || m.sortColIdx.len() < n || m.sortOperators.len() < n || m.nullsFirst.len() < n {
+fn merge_keys<'p>(b: &Builder<'p, '_>, m: &MergeAppend<'p>, by: Option<&types_nodes::plannodes::Sort<'p>>, k: Kind, id: i32) -> Result<ArenaVec<SortKey>, Refusal> {
+    // `by`: the Incremental Sort above, whose first keys are the merge's
+    let (n, cols, ops, nulls, colls) = by.map_or((m.numCols as usize, m.sortColIdx, m.sortOperators, m.nullsFirst, m.collations), |s| (s.sortColIdx.len(), s.sortColIdx, s.sortOperators, s.nullsFirst, s.collations));
+    if n == 0 || cols.len() < n || ops.len() < n || nulls.len() < n {
         return Err(Refusal::shape(k, id, "a MergeAppend without keys"));
     }
     let mut keys = ArenaVec::with_capacity_in(n, b.arena);
     for i in 0..n {
-        let opno = m.sortOperators[i];
+        let opno = ops[i];
         // USEROP (K10.y1 .h0): another btree family's ordering operator merges by that family's comparator, the CompareFn
         // key kind a Sort's key takes (sort/mod.rs `sort_keys`: lowerv4 gives it its comparator or refuses it by name);
         // a pattern family's (its order is the bytes' under "C", a Sort's own case), a family with no order proc for the
@@ -417,10 +419,10 @@ fn merge_keys<'p>(b: &Builder<'p, '_>, m: &MergeAppend<'p>, k: Kind, id: i32) ->
             Some(o) if !crate::catalog::keys::key_order(opno).is_some_and(|p| p.bytes) && !o.no_proc => (o.desc, true),
             _ => return Err(Refusal::shape(k, id, "a sort operator outside the direction table")),
         };
-        let t = column_type(&m.plan.targetlist, m.sortColIdx[i], k, id)?;
-        let key = SortKey::of_type(b.facts, m.sortColIdx[i], opno, desc, m.nullsFirst[i], t, crate::ops::shared::sort::key_coll(b.facts, t, m.collations.get(i).copied().unwrap_or(0), k, id)?);
+        let t = column_type(&m.plan.targetlist, cols[i], k, id)?;
+        let key = SortKey::of_type(b.facts, cols[i], opno, desc, nulls[i], t, crate::ops::shared::sort::key_coll(b.facts, t, colls.get(i).copied().unwrap_or(0), k, id)?);
         // D3374 (e) (record keys E2): an anonymous record key whose arms disagree on its columns
-        let per_row = !own_family && crate::catalog::anonymous_record(t) && crate::facts::record::node_per_row(b, id, m.sortColIdx[i]);
+        let per_row = !own_family && crate::catalog::anonymous_record(t) && crate::facts::record::node_per_row(b, id, cols[i]);
         keys.push(SortKey { own_family, per_row, ..key });
     }
     Ok(keys)
@@ -436,7 +438,8 @@ fn map_merge_append<'p>(b: &mut Builder<'p, '_>, m: &'p MergeAppend<'p>) -> Resu
         return Err(Refusal::shape(k, id, "a qual on MergeAppend"));
     }
     let prune = prune_of(b, m.part_prune_index, k, id)?;
-    let keys = merge_keys(b, m, k, id)?;
+    let by = b.merge_by.take().filter(|x| x.0 == id).map(|x| x.1);
+    let keys = merge_keys(b, m, by, k, id)?;
     let layout = keys_layout(b.arena, keys.iter().map(|x| x.kind));
     // a key of another family's order is declared under its family (`Order::fams`, as a Sort's: sort/mod.rs `step`), so
     // each child is checked against that family's order and no default-family consumer reads the merge's as its own
@@ -450,7 +453,7 @@ fn map_merge_append<'p>(b: &mut Builder<'p, '_>, m: &'p MergeAppend<'p>) -> Resu
     let mut slot = None;
     for c in m.mergeplans.iter() {
         let open = b.plan(c)?;
-        slot = Some(feed(b, open, slot, BreakerKind::Sort, layout, order, k, id)?);
+        slot = Some(feed(b, open, slot, BreakerKind::Sort, layout, order, m.numCols as u8, k, id)?);
     }
     let slot = slot.unwrap();
     let mut out = crate::ops::shared::breaker::emit(b, id, slot);

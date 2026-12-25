@@ -1,3 +1,5 @@
+pub(crate) mod standing;
+
 use core::fmt::{self, Write};
 
 use gravity_abi::breaker::{BreakerKind, Budget, Spill};
@@ -22,7 +24,7 @@ use crate::ops::shared::sort::dump_keys;
 use crate::catalog::typefacts::{self, KeyColl};
 use crate::walk::{Builder, Open};
 use crate::ops::shared::sort::{keys_layout, SortDesc, SortForm, SortKey};
-use crate::ops::shared::sort::{below, reads_whole};
+use crate::ops::shared::sort::{below, read_out, reads_whole, ReadOut};
 pub(crate) use crate::ops::shared::sort::whole_read;
 
 impl SortKey {
@@ -245,6 +247,9 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
     // became a full sort under a Limit step (rnd-2769: `ORDER BY c_id, x DESC LIMIT 3` over a LATERAL `.. LIMIT 5` read
     // every outer row, where PostgreSQL's bounded Incremental Sort stopped after two)
     let limit = b.limit.filter(|l| l.0 == id).map(|l| (l.1, l.2, l.3));
+    // read to its end: a sort that may be stopped keeps its form (`Batches`, the held forms)
+    let whole = k == Kind::IncrementalSort && limit.is_none() && !b.graph.partial && read_out(b, id) != ReadOut::Part;
+    b.merge_by = if whole { standing::merged(s, presorted).map(|m| (m, s)) } else { None };
     let mut open = b.child(plan, k)?;
     if !plan.qual.is_nil() {
         return Err(Refusal::shape(k, id, "a qual on Sort"));
@@ -258,6 +263,11 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
         _ => presorted,
     };
     let keys = sort_keys(b, &open, s, k, id)?;
+    if whole && standing::stands(b, &mut open, &keys) {
+        ops::project(&mut open, &plan.targetlist);
+        b.graph.note(k);
+        return Ok(open);
+    }
     // D1346 / D3036: a non-default family's key sorts rows alone, by its comparator: never a presorted prefix, a zone walk
     // or a breaker's records (a top over groups or a sorted group's records order by key images). So such a key takes the
     // forms that sort rows: a presorted prefix holding one is sorted by all its keys (presorted 0), a zone-walk hint over

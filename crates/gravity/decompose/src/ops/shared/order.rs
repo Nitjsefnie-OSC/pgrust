@@ -159,7 +159,7 @@ fn pinned_col(facts: &dyn Facts, e: Node<'_>) -> Option<Col> {
 /// loses it, a filter adds an equality, a union keeps its slot's declared order, everything else keeps it. D3993: an
 /// inner or semi merge or probe and an inner nest add their join quals' equalities too (`join_eqs`): a join qual holds
 /// on every row the join hands on, as a filter's does.
-fn step<'p>(facts: &dyn Facts, g: &PipelineGraph<'p>, o: Order, op: &Op<'p>) -> Order {
+pub(crate) fn step<'p>(facts: &dyn Facts, g: &PipelineGraph<'p>, o: Order, op: &Op<'p>) -> Order {
     match op {
         Op::Project(tlist) => o.project(tlist),
         Op::Filter(e) => match eq_cols(facts, *e) {
@@ -249,6 +249,7 @@ fn step<'p>(facts: &dyn Facts, g: &PipelineGraph<'p>, o: Order, op: &Op<'p>) -> 
         }
         Op::Join(JoinDesc::Build { .. } | JoinDesc::Probe { .. } | JoinDesc::Drain { .. }) => Order::NONE,
         Op::SetOp(SetDesc::Set { hashed: false, .. }) => o,
+        Op::Running(d) => d.rises.map_or(o, |k| crate::ops::sort::standing::risen(o, &d.win, k)),
         // a union's rows come in feed order across the children: the slot's declared order (an ordered Append's
         // mark checked on every child) or none; a feed is the end of its pipeline
         Op::SetOp(_) | Op::Append(crate::ops::shared::append::AppendDesc::Feed { .. } | crate::ops::shared::append::AppendDesc::Arm { .. }) => Order::NONE,

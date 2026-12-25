@@ -772,6 +772,15 @@ fn release_run(first: u32, n: u32, st: State) -> usize {
     bytes
 }
 
+/// Warm free bytes past this go back after `PAST_KEEP_MS`, not `decay_ms`: a statement that frees a large hash table or
+/// sort does not hold it beside the next one, while the few megabytes small statements free and take again stay.
+const KEEP: usize = 64 << 20;
+const PAST_KEEP_MS: u32 = 100;
+
+fn warm() -> usize {
+    (superpage::count(State::WarmDirty) + superpage::count(State::WarmZero)) * SUPER
+}
+
 /// Age release by `pool_release_mode`: (a) superpages free past `decay_ms` while warm free is past `warm_cap`; (b) the
 /// same only after 60 s with no claim; (c) none.
 fn age_pass() {
@@ -782,20 +791,25 @@ fn age_pass() {
     if cfg.release_mode == 1 && tick().wrapping_sub(LAST_CLAIM.load(Relaxed)) < 60_000 {
         return;
     }
-    let warm = (superpage::count(State::WarmDirty) + superpage::count(State::WarmZero)) * SUPER;
-    if warm <= cfg.warm_cap {
+    age_out(cfg.warm_cap, cfg.decay_ms);
+}
+
+/// Superpages free for `age` ms go back while warm free is past `keep`.
+fn age_out(keep: usize, age: u32) {
+    let warm = warm();
+    if warm <= keep {
         return;
     }
     superpage::spin(&PURGING);
-    let over = warm - cfg.warm_cap;
+    let over = warm - keep;
     // ppres: with PGRUST_POOL_RESERVE on, WarmDirty is the reserve too (recycled in place): the pass takes only the spare.
-    let got = release_free(State::WarmDirty, over.min(crate::warmres::age_cap()), cfg.decay_ms);
+    let got = release_free(State::WarmDirty, over.min(crate::warmres::age_cap()), age);
     // pagepool P3 (F1): WarmZero up to the claimer's target stays. Under it the claimer prefaults again what this pass
     // gives back (it fills to its target), a release and a refault a decay apart for as long as the server idles (ppsmall
     // 19:11Z: ~13 MB/s idle). Past the target (it halves at idle) there is no refill, so that much goes.
     let spare = (superpage::count(State::WarmZero) * SUPER).saturating_sub(crate::claimer::target()).min(crate::warmres::age_cap());
     if got < over && spare > 0 {
-        release_free(State::WarmZero, (over - got).min(spare), cfg.decay_ms);
+        release_free(State::WarmZero, (over - got).min(spare), age);
     }
     superpage::unspin(&PURGING);
 }
@@ -1192,7 +1206,7 @@ fn run() {
     // its own cadence (`wait`), run on an ask's wake as before, so the shorter park changes no release (the claimer's
     // decay is rate-limited by its own window)
     let mut age_at = tick();
-    let (mut home_at, mut swept_at) = (age_at, age_at);
+    let (mut home_at, mut swept_at, mut keep_at) = (age_at, age_at, age_at);
     let mut pinned = false;
     while !STOP.load(Acquire) {
         crate::affinity::follow(&mut pinned);
@@ -1221,6 +1235,15 @@ fn run() {
             age_pass();
             age_at = now;
             cut_in();
+        }
+        if cfg.release_mode == 0 && cfg.decay_ms > PAST_KEEP_MS && now.wrapping_sub(keep_at) >= PAST_KEEP_MS {
+            keep_at = now;
+            if warm() > KEEP {
+                idle_home_pass();
+                home_at = now;
+                age_out(KEEP, PAST_KEEP_MS);
+                cut_in();
+            }
         }
         // pagepool P3 (F1): the free runs of small blocks reach their superpages' bitmaps only once their lists go home:
         // with lazy release on and age release off, idle lists go home every lazy decay

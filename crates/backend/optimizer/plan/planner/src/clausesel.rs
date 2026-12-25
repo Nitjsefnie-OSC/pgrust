@@ -297,6 +297,11 @@ fn clause_selectivity_rinfo_ext<'mcx>(
         return Ok(1.0);
     }
 
+    // marked redundant (reconsider_outer_join_clauses)
+    if run.root.rinfo(rinfo).norm_selec > 1.0 {
+        return Ok(1.0);
+    }
+
     let mut cacheable = false;
     {
         let r = run.root.rinfo(rinfo);

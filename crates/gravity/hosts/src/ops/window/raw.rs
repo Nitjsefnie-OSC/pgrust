@@ -136,6 +136,10 @@ pub(super) fn zeroed_words(n: usize, pool: bool) -> PgResult<Words> { // alloc: 
 pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64 {
     // SAFETY: `h` is the first field of a live `WinObj` (`call` checked its magic), laid for this execution.
     let obj = &*h.cast::<WinObj>();
+    if code == abi::OP_OPEN {
+        obj.cell.rows.set(0, 0, 0);
+        obj.cell.emits.set(0, 0, 0);
+    }
     // the fill's operations take the store alone: a pulled fill runs them inside the object's own call
     let fill = match code {
         // CONVERT wave 2 (site 12): the store's heap segments go to the breaker the fill's pipeline runs for under its
@@ -157,7 +161,11 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
             0
         })),
         abi::OP_ROWS => Some(obj.store.try_borrow().map_err(|_| bad("m10_win_rows: the stored rows in use")).map(|s| s.nrows as i64)),
-        abi::OP_REC => Some(obj.store.try_borrow().map_err(|_| bad("m10_win_rec: the stored rows in use")).and_then(|s| s.rec(a).map(|p| p as i64))),
+        abi::OP_REC => Some(obj.store.try_borrow().map_err(|_| bad("m10_win_rec: the stored rows in use")).and_then(|s| {
+            let p = s.rec(a)?;
+            chunk_known(&s, a, &obj.cell.rows);
+            Ok(p as i64)
+        })),
         _ => None,
     };
     if let Some(r) = fill {
@@ -171,7 +179,7 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
         return ERROR;
     };
     let r = match code {
-        abi::OP_ROW => rt.row(a),
+        abi::OP_ROW => rt.row(a).inspect(|_| obj.cell.emits.set(0, rt.granted.start, rt.granted.end - rt.granted.start)),
         abi::OP_RUNFAIL => rt.runfail(),
         abi::OP_OFFSETS => {
             let r = &mut *rt;
@@ -409,6 +417,12 @@ pub(super) fn arm_row_result(st: &mut ExprState<'_>, mcx: Mcx<'_>) {
     unsafe { st.arm_result_mcx_raw(mcx) };
 }
 
+/// The stored rows of row `j`'s chunk, `j` one of them.
+fn chunk_known(s: &crate::ops::window::store::Store, j: u64, known: &abi::Known) {
+    let lo = j - j % CHUNK_ROWS as u64;
+    known.set(s.at(lo) as u64, lo, (s.nrows - lo).min(CHUNK_ROWS as u64));
+}
+
 #[cfg(test)]
 mod store_tests {
     /// A test store's layout lists, charged to no one.
@@ -481,6 +495,20 @@ mod store_tests {
             store_row(&mut s, n, 24);
         }
         (0..2 * CHUNK_ROWS as u64).for_each(|n| read_row(&s, n, 24));
+    }
+
+    /// The IR reads a row of the chunk last asked for by the chunk's address, and only the rows stored by then.
+    #[test]
+    fn a_known_chunk_holds_its_stored_rows() {
+        let mut s = Store::new(uncharged(&[(8, true), (-1, false)]), uncharged(&[false; 2]), MemoryContext::new("t")); // alloc: Cold
+        let (chunk, known) = (CHUNK_ROWS as u64, super::abi::Known::default());
+        (0..2 * chunk + 7).for_each(|n| store_row(&mut s, n, 24));
+        for (j, lo, n) in [(0, 0, chunk), (chunk - 1, 0, chunk), (chunk + 3, chunk, chunk), (2 * chunk + 6, 2 * chunk, 7)] {
+            super::chunk_known(&s, j, &known);
+            assert_eq!((known.lo.get(), known.n.get()), (lo, n), "row {j}'s chunk");
+            let bytes = super::abi::record_bytes(2) as u64;
+            assert!((0..n).all(|k| known.at.get() + k * bytes == s.at(lo + k) as u64), "row {j}'s chunk's addresses");
+        }
     }
 
     /// CONVERT wave 2 (site 12): the heap segments and the spare are on the owner's charge as they are made, released

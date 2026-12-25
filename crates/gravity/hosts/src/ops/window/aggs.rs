@@ -15,7 +15,7 @@ use types_error::{PgError, PgResult};
 use types_fmgr::{AggStateNode, FmgrInfo, LocalFcinfo};
 use types_nodes::rawnodes::*;
 
-use crate::ops::window::object::{bad, Rt, WinSpec};
+use crate::ops::window::object::{bad, Rt, WinSpec, CHUNK_ROWS};
 use crate::ops::window::raw::{bind, datum_copy, read_only, result_into};
 
 const ACL_EXECUTE: u64 = 1 << 7;
@@ -388,6 +388,44 @@ impl Rt {
         (0..n).map(|k| self.cell(r, base + k)).collect::<PgResult<Vec<_>>>().map(Some) // alloc: Exec
     }
 
+    /// `fold_whole` for a window of one aggregate, of one argument at most and without a FILTER; it leaves the walk where
+    /// that takes it up.
+    fn fold_one(&mut self) -> PgResult<()> {
+        let [a] = &self.aggs.v[..] else { return Ok(()) };
+        let ((base, n @ (0 | 1), None), Some(f)) = (self.spec.args[a.fno], a.fold) else { return Ok(()) };
+        let (mut trans, mut count) = (a.trans, a.count);
+        let store = self.store.clone();
+        let s = store.borrow();
+        let (ncols, first) = (self.spec.cols.len(), s.at(self.f.pstart));
+        let mut pos = self.aggs.upto;
+        let mut rec = first;
+        while self.f.pstart + (pos as u64) < s.nrows {
+            let j = self.f.pstart + pos as u64;
+            // a chunk's rows lie one behind another
+            rec = if pos == self.aggs.upto || j % CHUNK_ROWS as u64 == 0 { s.at(j) } else { rec.wrapping_add(s.rw) };
+            if pos & 1023 == 1023 {
+                cancelpoll::interrupts::check()?;
+            }
+            if pos >= self.f.n && (self.f.spooled || self.same_words(first, rec) != Some(true)) {
+                break;
+            }
+            let (x, null) = if n > 0 { crate::ops::window::raw::cell_at(rec, ncols, base) } else { (0, 0) };
+            if null > 1 {
+                break;
+            }
+            if null == 0 {
+                trans = f.step(trans, x);
+                count += 1;
+            }
+            pos += 1;
+        }
+        self.f.n = self.f.n.max(pos);
+        self.aggs.upto = pos;
+        let a = &mut self.aggs.v[0];
+        (a.trans, a.count) = (trans, count);
+        Ok(())
+    }
+
     /// `eval_windowaggregates`' walk over the rows stored so far where every frame is the whole partition and every
     /// aggregate a `Fold`: each row put to the partition (`spool`'s test) and folded, in order. It ends before a row that
     /// needs the general walk: a key compared by its call, a cell with an error or left to its evaluation.
@@ -503,6 +541,7 @@ impl Rt {
         let fold = self.f.whole && self.aggs.folds && nrestart == na && fh == 0;
         loop {
             if fold {
+                self.fold_one()?;
                 self.fold_whole()?;
             }
             if !self.has(self.aggs.upto)? {

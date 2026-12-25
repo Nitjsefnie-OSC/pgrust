@@ -165,7 +165,7 @@ pub(crate) enum Status {
 /// The object: the cell the IR reads first (`h` points at it), the runtime behind it.
 #[repr(C)]
 pub struct WinObj {
-    cell: abi::WinCell,
+    pub(super) cell: abi::WinCell,
     /// The stored rows (the fill's side), apart from the walk so a pulled fill can write them inside the object's call.
     pub(super) store: Rc<RefCell<crate::ops::window::store::Store>>,
     pub(super) rt: RefCell<Rt>,
@@ -193,6 +193,8 @@ pub(crate) struct Rt {
     pub(crate) stands: bool,
     /// The row last answered, its answer and (once asked) its run condition's.
     pub(crate) last: Option<(u64, i64, Option<i64>)>,
+    /// The rows `ROW_EMIT` was answered for at once (`Rt::row`): the row asked and those of its partition behind it.
+    pub(crate) granted: core::ops::Range<u64>,
     /// A row's function results and calls' results (reset at each row).
     pub(crate) row_cx: MemoryContext,
     /// D1232: the argument cells' evaluators of a window with a VOLATILE argument.
@@ -221,7 +223,7 @@ impl WinObj {
         let f = crate::ops::window::frame::Frame::new(&spec, rcx)?;
         let lazy = crate::ops::window::lazy::Lazy::of(&spec, rcx)?;
         let mut res = vec![0u64; nf + nf.div_ceil(8)].into_boxed_slice(); // alloc: Exec
-        let cell = abi::WinCell { head: abi::Head { magic: abi::WIN_MAGIC, op: crate::ops::window::raw::op }, res: res.as_mut_ptr() as u64, nfuncs: nf as u64, ncols: ncols as u64 };
+        let cell = abi::WinCell { head: abi::Head { magic: abi::WIN_MAGIC, op: crate::ops::window::raw::op }, res: res.as_mut_ptr() as u64, nfuncs: nf as u64, ncols: ncols as u64, rows: Default::default(), emits: Default::default() };
         // E-kern: the store's own copies of the cell layout, charged as the spec's are (its prepare owner)
         let mut cols = memledger::ChargedVec::<(i16, bool)>::new(spec.cols.owner(), memledger::Kind::Region);
         cols.with_vec(|v| v.extend_from_slice(&spec.cols)); // alloc: Exec charged spec.cols.owner()
@@ -244,6 +246,7 @@ impl WinObj {
             status: Status::Run,
             stands,
             last: None,
+            granted: 0..0,
             row_cx: rcx.new_child_wholesale("gravity window row"),
             lazy,
             _root: root,

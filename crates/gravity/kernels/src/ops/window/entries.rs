@@ -29,6 +29,27 @@ pub struct WinCell {
     pub res: u64,
     pub nfuncs: u64,
     pub ncols: u64,
+    pub rows: Known,
+    pub emits: Known,
+}
+
+/// What the object's last answer says of the rows from `lo` on, `n` of them (0: nothing), which the IR then reads without
+/// a call. `rows`: they lie one behind another from `at` on (`m10_win_rec`'s, to its chunk's end). `emits`: `m10_win_row`
+/// answers `ROW_EMIT` for each and the result cells stand (`at` unused).
+#[repr(C)]
+#[derive(Default)]
+pub struct Known {
+    pub at: core::cell::Cell<u64>,
+    pub lo: core::cell::Cell<u64>,
+    pub n: core::cell::Cell<u64>,
+}
+
+impl Known {
+    pub fn set(&self, at: u64, lo: u64, n: u64) {
+        self.at.set(at);
+        self.lo.set(lo);
+        self.n.set(n);
+    }
 }
 
 /// D1232: a stored cell's NULL byte for an argument or FILTER the IR left to the object. The object evaluates it at each
@@ -37,6 +58,10 @@ pub const CELL_LAZY: u8 = 3;
 
 /// The IR's loads of a `WinCell`.
 pub const WIN_RES: usize = core::mem::offset_of!(WinCell, res);
+pub const WIN_ROWS: usize = core::mem::offset_of!(WinCell, rows);
+pub const WIN_EMITS: usize = core::mem::offset_of!(WinCell, emits);
+pub const KNOWN_LO: usize = core::mem::offset_of!(Known, lo);
+pub const KNOWN_N: usize = core::mem::offset_of!(Known, n);
 
 /// The bytes of a stored row of `ncols` cells: the datum words, then the NULL bytes padded to 8.
 pub const fn record_bytes(ncols: usize) -> usize {
@@ -147,7 +172,7 @@ mod tests {
 
     #[test]
     fn the_cells_layout_is_the_irs() {
-        assert_eq!(WIN_RES, 16);
+        assert_eq!((WIN_RES, WIN_ROWS, WIN_EMITS, KNOWN_LO, KNOWN_N), (16, 40, 64, 8, 16));
         assert_eq!(record_bytes(3), 32);
         assert_eq!(res_valid(2, 1), 17);
     }

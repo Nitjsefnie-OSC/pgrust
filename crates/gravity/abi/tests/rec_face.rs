@@ -81,6 +81,13 @@ fn the_face_offsets_agree_with_the_record_accessors_on_every_kernel_layout() {
                     let got = (word(&buf, off) as i64, word(&buf, off + 8), word(&buf, off + 16), word(&buf, off + 32), word(&buf, off + 40));
                     assert_eq!(got, (-3, 2 | (u32::MAX as u64) << 32, 3, 1, 1), "{name} slot {j}: time, day | month << 32, |time|, |month|, n");
                 }
+                SlotKind::SumNumDyn | SlotKind::AvgNumDyn => {
+                    let mut v = gravity_abi::breaker::NumDyn { n: 2, ..Default::default() };
+                    v.set_sum(-3);
+                    v.widen(7);
+                    r.fold_num_dyn(j, &v);
+                    assert_eq!([0, 8, 16].map(|k| word(&buf, off + k)), [-3i64 as u64, u64::MAX, 7 << 59], "{name} slot {j}: the sum, the display scale");
+                }
                 SlotKind::AvgI128 => {
                     r.add_avg(j, 9, 2);
                     assert_eq!((word(&buf, off), word(&buf, off + 16)), (9, 2), "{name} slot {j}");

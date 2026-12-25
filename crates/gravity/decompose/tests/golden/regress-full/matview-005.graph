@@ -34,10 +34,10 @@ p3 node=0 serial site=-1 reason=NoDrivingSite end=sink
   source breaker slot=0
   project (1=outer.1, 2=outer.2, 3=outer.3)
   outs 1=vl:win/page 2=vl:win/page 3=vl:life/breaker
-breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=p0 layout=[Fp128,Fp128]->[MinCode@16,Count@24] 32B
+breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=p0 layout=[Fp128,Fp128]->[SumNumDyn@16,MinCode@40,Count@48] 56B
 breaker slot=1 kind=HashBuild budget=Share spill=Partitioned { bits: 3 } producer=p1 layout=[Fp128,Fp128]->[Count@16] 24B
 breaker slot=0 kind=Sort budget=Share spill=Runs producer=p2 layout=[Fp128,Fp128]->[Count@16] 24B order=1+
-group slot=0 producer=p0 node=5 form=Hashed hints=[] layout=[Fp128,Fp128]->[MinCode@16,Count@24] 32B
-  key 0 word=0 resno=2 kind=Fp128 attno=2 type=25 rep=0 expr=v4.2
-  agg aggno=0 fn=2114 reg=SumNumVar slot=- count_slot=- final=Numeric class=SumNum trans=Var mods=[] expr=agg2114(1=outer.3)
+group slot=0 producer=p0 node=5 form=Hashed hints=[] layout=[Fp128,Fp128]->[SumNumDyn@16,MinCode@40,Count@48] 56B
+  key 0 word=0 resno=2 kind=Fp128 attno=2 type=25 rep=1 expr=v4.2
+  agg aggno=0 fn=2114 reg=SumNumVar slot=0 count_slot=- final=Numeric class=SumNum trans=Abi(SumNumDyn) mods=[] expr=agg2114(1=outer.3)
 mapped: SeqScan SubqueryScan HashJoin Sort Agg Hash

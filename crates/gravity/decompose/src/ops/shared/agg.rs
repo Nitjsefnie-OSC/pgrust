@@ -381,6 +381,11 @@ pub fn fold_of(class: Class, fnoid: u32, code_arg: bool, scaled: bool) -> (Regis
 /// state.
 pub const STAT_REG_ROAD: &str = "agg.stat_reg";
 
+/// The road (lowerv4 ops/agg/numeric/num_dyn.rs declares it; on by default) under which a hashed group folds sum / avg of
+/// a numeric with no declared scale in its records (abi `NumDyn`): off when `pgrust.gravity_road_off` names
+/// `agg.num_side` plainly (`Facts::default_on_road_on`), and then it folds the hosted state.
+pub const NUM_SIDE_ROAD: &str = "agg.num_side";
+
 /// D4567: the road (lowerv4 ops/agg/numeric/strategies/num_window.rs declares it; on by default) under which a numeric
 /// sum / avg argument gets a decided scale from a mixed-scale CASE / COALESCE beside a `+` / `-` side of a larger fixed
 /// scale (decompose agg numeric.rs `form_at`): off when `pgrust.gravity_road_off` names `agg.num_scale` plainly

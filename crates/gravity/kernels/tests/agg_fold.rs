@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use gravity_abi::breaker::{fits_inline_at, AggSlot, Candidates, HashAgg, IntervalSum, KeyKind, Rec, RecordLayout, SlotKind, SubSplit, HASHAGG_HDR, LAYOUT_KEY_TIES, MAX_RECORD_KEYS, MAX_RECORD_SLOTS, MOVING};
+use gravity_abi::breaker::{fits_inline_at, AggSlot, Candidates, HashAgg, IntervalSum, KeyKind, NumDyn, Rec, RecordLayout, SlotKind, SubSplit, HASHAGG_HDR, LAYOUT_KEY_TIES, MAX_RECORD_KEYS, MAX_RECORD_SLOTS, MOVING};
 use gravity_abi::hash::KeyHash;
 use gravity_kernels::ops::sort::topn::t3_dense::{Area, AREA_PAIRS, AREA_SENTINEL, AREA_SHIFT};
 use gravity_kernels::table::owner_fold::{area_fold, dense_folds, generated, ident_folds, owner_fold, owner_fold_ident, Fold};
@@ -15,8 +15,8 @@ fn lcg(s: &mut u64) -> u64 {
 
 use SlotKind::*;
 
-const NN_KINDS: &[SlotKind] = &[Count, SumI64, SumI128, AvgI128, SumF64, MinCode, SumF32, F64Accum, SumNum, AvgNum, SumNumWide, AvgNumWide, IntervalMin, IntervalMax];
-const VALID_KINDS: &[SlotKind] = &[Count, SumI64, SumI128, AvgI128, SumF64, MinCode, MaxCode, MinI64, MaxI64, SumF32, F64Accum, BitAnd, BitOr, BitXor, SumNum, AvgNum, SumNumWide, AvgNumWide, IntervalMin, IntervalMax, IntervalSum];
+const NN_KINDS: &[SlotKind] = &[Count, SumI64, SumI128, AvgI128, SumF64, MinCode, SumF32, F64Accum, SumNum, AvgNum, SumNumWide, AvgNumWide, IntervalMin, IntervalMax, SumNumDyn, AvgNumDyn];
+const VALID_KINDS: &[SlotKind] = &[Count, SumI64, SumI128, AvgI128, SumF64, MinCode, MaxCode, MinI64, MaxI64, SumF32, F64Accum, BitAnd, BitOr, BitXor, SumNum, AvgNum, SumNumWide, AvgNumWide, IntervalMin, IntervalMax, IntervalSum, SumNumDyn, AvgNumDyn];
 
 fn layouts(count: usize, seed: u64) -> Vec<RecordLayout> {
     let mut rng = seed;
@@ -74,6 +74,12 @@ fn make_record(buf: &mut [u8; 256], layout: &RecordLayout, keys: &[u64], v: u64,
             SumNumWide => r.add_num256(j, [s.wrapping_mul(1_000_000_007), s % 7, 0, 0]),
             AvgNumWide => r.add_avg_num256(j, [s % 5000, 0, 0, 0], 1),
             IntervalMin | IntervalMax => r.fold_interval(j, ((s % 5000) as i64 * 3_600_000_000, (s % 7) as i32 - 3, (s % 3) as i32), layout.slot_kind(j) == IntervalMin),
+            SumNumDyn | AvgNumDyn => {
+                let mut d = NumDyn { n: 1, ..NumDyn::default() };
+                d.set_sum((s % 5000) as i128 - 2500);
+                d.widen(s % 9);
+                r.fold_num_dyn(j, &d)
+            }
             IntervalSum => {
                 let mut i = IntervalSum::default();
                 i.accum((s % 5000) as i64 * 3_600_000_000, (s % 7) as i32 - 3, (s % 3) as i32);

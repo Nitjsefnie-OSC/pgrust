@@ -155,3 +155,59 @@ fn d4567_padded_finals_are_pg_numerics() {
     assert_eq!(within("617.28", 3), NO_MANTISSA);
     assert_eq!(within("NaN", 3), MANT_NAN);
 }
+
+/// A `NumDyn` state is PostgreSQL's sum and average: random values of 0 to 25 decimals up to 10^18, sums past the range,
+/// NaN and the infinities, folded in one to four states merged in any order.
+#[test]
+fn num_dyn_is_pg_s_sum_and_average() {
+    use gravity_abi::breaker::NumDyn;
+    use gravity_fn::agg_final::{num_dyn_image, num_dyn_step};
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let alloc = |n: usize| vec![0u64; n.div_ceil(8)].leak().as_mut_ptr().cast::<u8>();
+    for round in 0..6_000 {
+        let (wide, top) = (next(4) == 0, [2, 6, 11, 18][next(4) as usize]);
+        let parts = 1 + next(4) as usize;
+        let mut states = vec![NumDyn::default(); parts];
+        let (mut sum, rows) = (pg("0"), 1 + next(12));
+        for _ in 0..rows {
+            let text = match next(400) {
+                0 => "NaN".to_string(),
+                1 => "Infinity".to_string(),
+                2 => "-Infinity".to_string(),
+                _ => {
+                    let scale = next(if wide { 26 } else { 11 }) as usize;
+                    let digits = 1 + next(top) as u32;
+                    let whole = next(10u64.pow(digits));
+                    let part: String = (0..scale).map(|_| char::from(b'0' + if next(3) == 0 { 0 } else { next(10) as u8 })).collect();
+                    format!("{}{whole}{}{part}", if next(2) == 0 { "-" } else { "" }, if scale == 0 { "" } else { "." })
+                }
+            };
+            let v = pg(&text);
+            // the payload at an odd address, as behind a 1-byte header
+            let mut odd = vec![0u8; 1];
+            odd.extend_from_slice(&v[4..]);
+            let s = &mut states[next(parts as u64) as usize];
+            assert!(unsafe { num_dyn_step(s, &odd[1..], alloc) }.unwrap());
+            sum = adt_numeric::numeric_add_common(num(&sum), num(&v)).unwrap().as_bytes().to_vec();
+        }
+        while states.len() > 1 {
+            let from = states.swap_remove(next(states.len() as u64) as usize);
+            let into = next(states.len() as u64) as usize;
+            states[into].merge(&from);
+        }
+        let s = &states[0];
+        assert_eq!(s.n, rows);
+        assert_eq!(unsafe { num_dyn_image(s, false) }.unwrap().as_bytes(), sum, "round {round}");
+        assert_eq!(unsafe { num_dyn_image(s, true) }.unwrap().as_bytes(), adt_numeric::numeric_avg_div(num(&sum), rows as i64).unwrap().as_bytes(), "round {round}: avg");
+    }
+}
+
+fn num(image: &[u8]) -> adt_numeric::Num<'_> {
+    adt_numeric::Num::from_payload(&image[4..])
+}

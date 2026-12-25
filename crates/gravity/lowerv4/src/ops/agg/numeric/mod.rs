@@ -4,6 +4,7 @@ pub(crate) mod class_num_varlena;
 pub(crate) mod class_num_wide;
 pub(crate) mod num_carry;
 pub(crate) mod num_datum;
+pub(crate) mod num_dyn;
 pub(crate) mod num_side;
 pub(crate) mod num_wide;
 pub(crate) mod num_word;

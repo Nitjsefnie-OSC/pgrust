@@ -48,6 +48,7 @@ pub const ROADS: &[&str] = &[
 pub const ROADS_DEFAULT_ON: &[&str] = &[
     ops::shared::agg::STAT_REG_ROAD,
     ops::shared::agg::NUM_SCALE_ROAD,
+    ops::shared::agg::NUM_SIDE_ROAD,
     ops::shared::agg::GSETS_CASCADE_ROAD,
     self_spool::ROAD_KEEP_INITPLAN,
     self_spool::ROAD_KEEP_SUBQUERY,

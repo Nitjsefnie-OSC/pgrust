@@ -71,6 +71,62 @@ pub(crate) mod datum {
     }
 }
 
+/// `num_dyn.rs`'s entries.
+pub(crate) mod dynsum {
+    use gravity_abi::breaker::NumDyn;
+    use gravity_abi::Ctx;
+
+    /// `r`'s value, or 0 with its error stashed (raised by the caller).
+    fn or_stash(r: types_error::PgResult<u64>) -> u64 {
+        r.unwrap_or_else(|e| (gravity_fn::stash_error(e), 0).1)
+    }
+
+    gravity_kernels::contract::host! {
+        /// Numeric datum `p` added to the state at `slot`: a record's slot, three words or, with `counted`, four. Side
+        /// values come from the end's image cursor `images` (null: a pinned region each). 1, or 0 with the error stashed.
+        /// # Safety: `p` a live numeric varlena, `slot` a state its caller alone holds, `images` null or an end's cursor.
+        pub(crate) unsafe fn num_dyn_row(ctx: u64, slot: u64, images: u64, p: u64, counted: u64) -> u64 {
+            let (ctx, slot, images) = (ctx as *mut Ctx, slot as *mut u64, images as *mut u64);
+            let mut s = NumDyn { lo: slot.read(), hi: slot.add(1).read(), tail: slot.add(2).read(), n: if counted != 0 { slot.add(3).read() } else { 0 } };
+            let done = gravity_fn::with_payload(p as usize as *const u8, |x| gravity_fn::agg_final::num_dyn_step(&mut s, x, |need| {
+                let d = crate::ops::agg::trans::code_copy::image_alloc(ctx, images, need);
+                if d.is_null() {
+                    gravity_kernels::host_abi::pin_refused(need);
+                }
+                d
+            }));
+            slot.write(s.lo);
+            slot.add(1).write(s.hi);
+            slot.add(2).write(s.tail);
+            if counted != 0 {
+                slot.add(3).write(s.n);
+            }
+            or_stash(done.and_then(|r| r).map(|kept| kept as u64))
+        }
+
+        /// The state at `from` added to the one at `into` (four words each).
+        /// # Safety: both states live, held by the caller alone.
+        pub(crate) unsafe fn num_dyn_merge(into: u64, from: u64) {
+            (*(into as *mut NumDyn)).merge(&*(from as *const NumDyn));
+        }
+
+        /// The state's sum, or with a count `n` its average, as an image in `r` or, past its room, in a pinned region.
+        /// # Safety: `r` a live `Region`, the state's side values live.
+        pub(crate) unsafe fn num_dyn_final(r: u64, lo: u64, hi: u64, tail: u64, n: u64, ctx: u64) -> u64 {
+            or_stash(gravity_fn::agg_final::num_dyn_image(&NumDyn { lo, hi, tail, n }, n != 0).map(|v| {
+                let v = v.as_bytes();
+                let d = (*(r as *mut gravity_fn::Region)).reserve(v.len()).unwrap_or_else(|| gravity_abi::program::pin(ctx as *mut Ctx, v.len() as u64));
+                if d.is_null() {
+                    gravity_kernels::host_abi::pin_refused(v.len());
+                    return 0;
+                }
+                core::ptr::copy_nonoverlapping(v.as_ptr(), d, v.len());
+                d as u64
+            }))
+        }
+    }
+}
+
 /// `num_wide.rs`'s entries.
 pub(crate) mod wide {
     use gravity_abi::breaker::NumWide;

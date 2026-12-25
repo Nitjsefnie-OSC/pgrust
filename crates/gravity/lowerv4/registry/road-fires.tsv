@@ -9,6 +9,7 @@ agg.gsets.cascade	gsets.cascade.end
 agg.gsets.cascade	gsets.cascade.wide
 agg.num_cte	agg.num_cte
 agg.num_div	agg.num_div
+agg.num_side	agg.num_side
 agg.stat_reg	agg.stat_reg
 answer.counted	answer.counted
 answer.numeric	answer.numeric
@@ -115,3 +116,4 @@ verdict.zone	verdict.zone.guard
 verdict.zone	verdict.zone.stable
 width.walk	width.walk.group
 width.walk	width.walk.rows
+win.running	win.running

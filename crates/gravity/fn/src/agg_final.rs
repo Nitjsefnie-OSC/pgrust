@@ -140,12 +140,19 @@ pub const SP_OVERFLOW: i64 = 4;
 /// definition in the layout home (gravity_abi breaker.rs, beside the sum add that tests it).
 pub use gravity_abi::breaker::NUM_SUM_HI_LIMIT as SUM_HI_LIMIT;
 
+/// Special `code`'s sign word (`None`: `SP_OVERFLOW`).
+fn special_sign(code: i64) -> Option<u16> {
+    match code {
+        SP_NAN => Some(adt_numeric::NUMERIC_NAN),
+        SP_PINF => Some(adt_numeric::NUMERIC_PINF),
+        SP_NINF => Some(adt_numeric::NUMERIC_NINF),
+        _ => None,
+    }
+}
+
 fn special_ret(e: *mut ErrSlot, r: *mut Region, code: i64) -> Ret {
-    let sign = match code {
-        SP_NAN => adt_numeric::NUMERIC_NAN,
-        SP_PINF => adt_numeric::NUMERIC_PINF,
-        SP_NINF => adt_numeric::NUMERIC_NINF,
-        _ => return fail(e, Box::new(crate::PgError::error("gravity: a numeric sum past the packed sum's range (2^126)".to_string()).with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE))), // alloc: Cold
+    let Some(sign) = special_sign(code) else {
+        return fail(e, Box::new(crate::PgError::error("gravity: a numeric sum past the packed sum's range (2^126)".to_string()).with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE))); // alloc: Cold
     };
     let mut var = adt_numeric::NumericVar::new();
     var.sign = sign;
@@ -232,7 +239,7 @@ gravity_abi::host! {
     }
 }
 
-pub use raw::num_mantissa_within;
+pub use raw::{num_dyn_image, num_dyn_step, num_mantissa_within};
 use raw::datum_mantissa;
 
 gravity_abi::host! {

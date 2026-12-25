@@ -14,13 +14,13 @@ p1 node=0 serial site=-1 reason=NoDrivingSite end=sink
   source breaker slot=0
   project (1=outer.1, 2=agg2114(1=outer.8), 3=agg2103(1=outer.8), 4=agg2146(1=outer.8), 5=agg2114(1=outer.7), 6=agg2103(1=outer.7), 7=agg2130(1=outer.7))
   outs 1=w4:val 2=vl:call2114 3=vl:call2103 4=vl:call2146 5=vl:call2114 6=vl:call2103 7=vl:call2130
-breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=p0 layout=[I32]->[SumNum@8,AvgNum@24,MinI64@48,MaxI64@56,MaxI64@64,Count@72]+valid 88B
-group slot=0 producer=p0 node=0 form=Hashed hints=[] layout=[I32]->[SumNum@8,AvgNum@24,MinI64@48,MaxI64@56,MaxI64@64,Count@72]+valid 88B
+breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=p0 layout=[I32]->[SumNum@8,AvgNum@24,MinI64@48,SumNumDyn@56,AvgNumDyn@80,MaxI64@112,MaxI64@120,Count@128]+valid 144B
+group slot=0 producer=p0 node=0 form=Hashed hints=[] layout=[I32]->[SumNum@8,AvgNum@24,MinI64@48,SumNumDyn@56,AvgNumDyn@80,MaxI64@112,MaxI64@120,Count@128]+valid 144B
   key 0 word=0 resno=1 kind=I32 attno=1 type=23 expr=v1.1
   agg aggno=0 fn=2114 reg=SumNum slot=0 count_slot=- final=Numeric scale=2 class=SumNum trans=Abi(SumNum) mods=[] expr=agg2114(1=outer.8)
   agg aggno=1 fn=2103 reg=AvgNum slot=1 count_slot=- final=NumericAvg scale=2 class=AvgNum trans=Abi(AvgNum) mods=[] expr=agg2103(1=outer.8)
   agg aggno=2 fn=2146 reg=MinNum slot=2 count_slot=- final=Numeric scale=2 class=Min(Num) trans=Abi(MinI64) mods=[] expr=agg2146(1=outer.8)
-  agg aggno=3 fn=2114 reg=SumNumVar slot=- count_slot=- final=Numeric class=SumNum trans=Var mods=[] expr=agg2114(1=outer.7)
-  agg aggno=4 fn=2103 reg=AvgNumVar slot=- count_slot=- final=NumericAvg class=AvgNum trans=Var mods=[] expr=agg2103(1=outer.7)
+  agg aggno=3 fn=2114 reg=SumNumVar slot=3 count_slot=- final=Numeric class=SumNum trans=Abi(SumNumDyn) mods=[] expr=agg2114(1=outer.7)
+  agg aggno=4 fn=2103 reg=AvgNumVar slot=4 count_slot=- final=NumericAvg class=AvgNum trans=Abi(AvgNumDyn) mods=[] expr=agg2103(1=outer.7)
   agg aggno=5 fn=2130 reg=MaxVar slot=- count_slot=- final=Rendered class=Max(Num) trans=Var mods=[] expr=agg2130(1=outer.7)
 mapped: SeqScan Agg

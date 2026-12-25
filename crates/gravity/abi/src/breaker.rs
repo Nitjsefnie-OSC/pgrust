@@ -222,6 +222,168 @@ pub enum SlotKind {
     /// merge is `IntervalSum::compose`, order-free: no input order can overflow while every absolute sum stays under its
     /// component's maximum.
     IntervalSum,
+    /// `sum(numeric)` of values with no declared scale: `NumDyn`'s first three words, the sum as an i128 at scale
+    /// `NUM_DYN_SCALE`, the largest display scale met and the values that do not fit there (`NumDyn`).
+    SumNumDyn,
+    /// `SumNumDyn` with its row count at +24 (the `avg(numeric)` form).
+    AvgNumDyn,
+}
+
+/// The scale of a `NumDyn` sum: a whole number of numeric.c's base-10000 digits, so a value's digits enter undivided.
+pub const NUM_DYN_SCALE: i64 = 20;
+/// `NumDyn::tail`: the first side value's address / 8 in its low 45 bits, their number in 14, the display scale (at most
+/// `NUM_DYN_SCALE`) in the top 5.
+const NUM_DYN_ADDR: u64 = (1 << 45) - 1;
+const NUM_DYN_SIDES: u64 = (1 << 14) - 1;
+/// `NumNode::len` of a node that stands for a chain: its first node's address and its length in `raw`.
+const NUM_NODE_CHAIN: u32 = u32::MAX;
+
+/// A `SumNumDyn` / `AvgNumDyn` slot's words. The sum is `hi:lo` at `NUM_DYN_SCALE`, or a special (`hi == NUM_SENT_HI`, `lo`
+/// its code). What does not fit there (a digit below the scale, a value past the range) lies in a chain of `NumNode`s, whose
+/// first node and length the words name: the last node's `next` is no part of the state. An owner folds a partition
+/// again from sources it only read (a table past its estimate), so a merge may write that one link and nothing else of
+/// a source.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NumDyn {
+    pub lo: u64,
+    pub hi: u64,
+    pub tail: u64,
+    pub n: u64,
+}
+
+/// One side value of a `NumDyn`, 8-aligned, `len` payload bytes behind it: a numeric's payload (its header, then its
+/// digits), or none and the value is `raw` at `NUM_DYN_SCALE`. Only its state's holder reads or writes it.
+#[repr(C)]
+pub struct NumNode {
+    pub next: *mut NumNode,
+    pub len: u32,
+    /// The payload bytes there is room for.
+    pub cap: u32,
+    pub raw: [u64; 2],
+}
+
+impl NumNode {
+    /// A node of `len` 0 or `NUM_NODE_CHAIN`, the process's to keep: a merge has no arena.
+    fn leaked(len: u32, raw: [u64; 2]) -> *mut NumNode {
+        extern crate alloc;
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(NumNode { next: core::ptr::null_mut(), len, cap: 0, raw })) // alloc: Cold
+    }
+
+    /// Whether the node holds one value (else a chain).
+    pub fn single(&self) -> bool {
+        self.len != NUM_NODE_CHAIN
+    }
+}
+
+impl NumDyn {
+    pub fn sum(&self) -> i128 {
+        ((self.hi as i128) << 64) | self.lo as i128
+    }
+
+    pub fn set_sum(&mut self, v: i128) {
+        (self.lo, self.hi) = (v as u64, (v >> 64) as u64);
+    }
+
+    pub fn special(&self) -> bool {
+        self.hi as i64 == NUM_SENT_HI
+    }
+
+    /// The largest display scale of the values summed.
+    pub fn dscale(&self) -> u64 {
+        self.tail >> 59
+    }
+
+    pub fn widen(&mut self, dscale: u64) {
+        self.tail = self.tail << 5 >> 5 | self.dscale().max(dscale) << 59;
+    }
+
+    /// The first side value (null: none).
+    pub fn side(&self) -> *mut NumNode {
+        ((self.tail & NUM_DYN_ADDR) << 3) as usize as *mut NumNode
+    }
+
+    /// The nodes of the chain.
+    pub fn sides(&self) -> u64 {
+        self.tail >> 45 & NUM_DYN_SIDES
+    }
+
+    /// Names the chain of `n` nodes from `node` on in place of the held one.
+    pub fn set_side(&mut self, node: *mut NumNode, n: u64) {
+        let at = node as usize as u64 >> 3;
+        assert!(at <= NUM_DYN_ADDR && n <= NUM_DYN_SIDES, "a side value past 48 address bits");
+        self.tail = self.tail >> 59 << 59 | n << 45 | at;
+    }
+
+    /// The chain of `n` nodes from `node` on joined to the side values: the shorter chain's last link leads to the other.
+    /// # Safety
+    /// Both chains are live, their last links nobody's to read.
+    pub unsafe fn join(&mut self, node: *mut NumNode, n: u64) {
+        let (held, h) = (self.side(), self.sides());
+        if h == 0 {
+            return self.set_side(node, n);
+        }
+        if h + n > NUM_DYN_SIDES {
+            // shortcut: leaks 40 bytes per 16,383 side values merged in one group, a context at the merge if that ever counts
+            let ((long, l), (rest, r)) = if h >= n { ((held, h), (node, n)) } else { ((node, n), (held, h)) };
+            self.set_side(NumNode::leaked(NUM_NODE_CHAIN, [long as usize as u64, l]), 1);
+            return self.join(rest, r);
+        }
+        let ((first, k), then) = if h <= n { ((held, h), node) } else { ((node, n), held) };
+        let mut last = first;
+        for _ in 1..k {
+            last = (*last).next;
+        }
+        (*last).next = then;
+        self.set_side(first, h + n);
+    }
+
+    /// `f` over every side value, until it fails.
+    /// # Safety
+    /// The side values are live.
+    pub unsafe fn each_side<E>(&self, f: &mut impl FnMut(*mut NumNode) -> Result<(), E>) -> Result<(), E> {
+        let mut node = self.side();
+        for k in 0..self.sides() {
+            if k != 0 {
+                node = (*node).next;
+            }
+            if (*node).single() {
+                f(node)?;
+            } else {
+                let mut chain = NumDyn::default();
+                chain.set_side((*node).raw[0] as usize as *mut NumNode, (*node).raw[1]);
+                chain.each_side(f)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds special `code` (`gravity_fn::agg_final`'s `SP_*`): two different ones are NaN, any one wins over finite values.
+    pub fn add_special(&mut self, code: u64) {
+        self.lo = if !self.special() || self.lo == code { code } else { NUM_SP_NAN as u64 };
+        self.hi = NUM_SENT_HI as u64;
+    }
+
+    /// `b` added to this one: exact, whatever the order. `b` still reads as it did, and may be merged once more into a
+    /// state that starts anew; into two states that both live it may not.
+    pub fn merge(&mut self, b: &NumDyn) {
+        self.n = self.n.wrapping_add(b.n);
+        self.widen(b.dscale());
+        if b.special() {
+            self.add_special(b.lo);
+        } else if !self.special() {
+            match self.sum().checked_add(b.sum()).filter(|v| ((*v >> 64) as i64).wrapping_add(NUM_SUM_HI_LIMIT) >= 0) {
+                Some(v) => self.set_sum(v),
+                // a step keeps its state under 2^110, so 2^16 partial states of one group come first
+                // SAFETY: a chain of its own, just made
+                None => unsafe { self.join(NumNode::leaked(0, [b.lo, b.hi]), 1) },
+            }
+        }
+        if b.sides() != 0 {
+            // SAFETY: both states' side values live as long as they do, and no state reads past its last node
+            unsafe { self.join(b.side(), b.sides()) };
+        }
+    }
 }
 
 /// NEW-numeric-1 N13: a `NumSideMin` / `NumSideMax` word's low bit: the later of the record's key member and side member
@@ -393,8 +555,8 @@ impl SlotKind {
     pub const fn bytes(self) -> u8 {
         match self {
             SlotKind::SumI128 | SlotKind::SumNum | SlotKind::AggState | SlotKind::IntervalMin | SlotKind::IntervalMax => 16,
-            SlotKind::AvgI128 | SlotKind::AvgNum | SlotKind::F64Accum => 24,
-            SlotKind::SumNumWide => 32,
+            SlotKind::AvgI128 | SlotKind::AvgNum | SlotKind::F64Accum | SlotKind::SumNumDyn => 24,
+            SlotKind::SumNumWide | SlotKind::AvgNumDyn => 32,
             SlotKind::AvgNumWide => 40,
             SlotKind::IntervalSum => 64,
             _ => 8,
@@ -491,6 +653,7 @@ pub enum AggSlot {
     /// NEW-numeric-1 N13: a side companion's word (`side_image` and `NUM_SIDE_T`).
     NumSide(u64),
     IntervalSum(IntervalSum),
+    NumDyn(NumDyn),
 }
 
 /// The headerless record (`breakers.md` "The record", partitioned-record.md rulings 14–16): `nkeys`
@@ -1114,6 +1277,7 @@ impl<'a> Rec<'a> {
             SlotKind::MinVar | SlotKind::MaxVar | SlotKind::NumSideMin | SlotKind::NumSideMax => self.u64_at(self.off(j)) != 0,
             SlotKind::AvgI128 | SlotKind::AvgNum => self.u64_at(self.off(j) + 16) != 0,
             SlotKind::AvgNumWide => self.u64_at(self.off(j) + 32) != 0,
+            SlotKind::AvgNumDyn => self.u64_at(self.off(j) + 24) != 0,
             SlotKind::F64Accum => self.u64_at(self.off(j)) != 0,
             SlotKind::AggState => self.u8_at(self.off(j) + AGGSTATE_HELD) != 0,
             _ => true,
@@ -1259,6 +1423,27 @@ impl<'a> Rec<'a> {
     #[inline(always)]
     pub fn avg256(&self, j: usize) -> (NumWide, i64) {
         (self.num256(j), self.u64_at(self.off(j) + 32) as i64)
+    }
+
+    /// The state of a `SumNumDyn` or `AvgNumDyn` slot (a sum's `n` 0).
+    pub fn num_dyn(&self, j: usize) -> NumDyn {
+        let o = self.off(j);
+        let n = if self.layout.slot_kind(j) == SlotKind::AvgNumDyn { self.u64_at(o + 24) } else { 0 };
+        NumDyn { lo: self.u64_at(o), hi: self.u64_at(o + 8), tail: self.u64_at(o + 16), n }
+    }
+
+    /// `NumDyn::merge` of a source's state into slot `j`.
+    pub fn fold_num_dyn(&self, j: usize, v: &NumDyn) {
+        let mut s = if self.valid(j) { self.num_dyn(j) } else { NumDyn::default() };
+        s.merge(v);
+        let o = self.off(j);
+        self.set_u64(o, s.lo);
+        self.set_u64(o + 8, s.hi);
+        self.set_u64(o + 16, s.tail);
+        if self.layout.slot_kind(j) == SlotKind::AvgNumDyn {
+            self.set_u64(o + 24, s.n);
+        }
+        self.mark(j);
     }
 
     /// `add_num` over a `SumNumWide` slot (`num_add256`).
@@ -1583,6 +1768,7 @@ impl<'a> Rec<'a> {
             }
             SlotKind::NumSideMin | SlotKind::NumSideMax => AggSlot::NumSide(self.u64_at(self.off(j))),
             SlotKind::IntervalSum => AggSlot::IntervalSum(self.interval_sum(j)),
+            SlotKind::SumNumDyn | SlotKind::AvgNumDyn => AggSlot::NumDyn(self.num_dyn(j)),
         })
     }
 
@@ -1715,6 +1901,7 @@ impl<'a> Rec<'a> {
             SlotKind::IntervalMin => self.fold_interval(j, src.interval(j), true),
             SlotKind::IntervalMax => self.fold_interval(j, src.interval(j), false),
             SlotKind::IntervalSum => self.fold_interval_sum(j, &src.interval_sum(j))?,
+            SlotKind::SumNumDyn | SlotKind::AvgNumDyn => self.fold_num_dyn(j, &src.num_dyn(j)),
             SlotKind::AggState | SlotKind::NumSideMin | SlotKind::NumSideMax => unreachable!("fold_slots' own"),
         }
         Ok(())
@@ -6016,6 +6203,111 @@ mod num_add_tests {
 
     fn w(v: i128) -> NumWide {
         [v as u64, (v >> 64) as u64, (v >> 127) as u64, (v >> 127) as u64]
+    }
+
+    /// States folded in two halves, whatever the split, hold every value once: the sums, the counts, the largest display
+    /// scale, the side values of both halves; a special wins, two different ones are NaN; a sum past the range keeps the
+    /// source's as a side value.
+    #[test]
+    fn num_dyn_states_merge_exactly() {
+        extern crate std;
+        use std::{boxed::Box, vec, vec::Vec};
+        let of = |sum: i128, d: u64, side: &[u64]| {
+            let mut s = NumDyn { n: 1, ..NumDyn::default() };
+            s.set_sum(sum);
+            s.widen(d);
+            // SAFETY: chains of one node, just made
+            side.iter().for_each(|&v| unsafe { s.join(NumNode::leaked(0, [v, 0]), 1) });
+            s
+        };
+        let sides = |s: &NumDyn| {
+            let mut out = Vec::new();
+            // SAFETY: every node made here lives on
+            let all: Result<(), ()> = unsafe { s.each_side(&mut |p| Ok(out.push((*p).raw[0]))) };
+            all.unwrap();
+            out.sort();
+            out
+        };
+        let mut a = of(-5, 2, &[1, 2, 3]);
+        a.merge(&of(7, 9, &[]));
+        a.merge(&of(1, 0, &[4, 5]));
+        assert_eq!((a.sum(), a.dscale(), a.n, sides(&a)), (3, 9, 3, vec![1, 2, 3, 4, 5]));
+        let mut b = NumDyn::default();
+        b.merge(&a);
+        assert_eq!((b.sum(), b.n, sides(&b)), (3, 3, vec![1, 2, 3, 4, 5]), "an empty state takes the chain");
+        let big = (1i128 << 126) - 1;
+        let mut c = of(big, 0, &[]);
+        c.merge(&of(8, 0, &[]));
+        assert_eq!((c.sum(), sides(&c)), (big, vec![8]), "past the range: the source's sum aside");
+        let mut d = of(4, 0, &[]);
+        d.add_special(2);
+        c.merge(&d);
+        assert_eq!((c.special(), c.lo), (true, 2));
+        let mut e = of(4, 0, &[]);
+        e.add_special(3);
+        c.merge(&e);
+        c.merge(&of(1, 0, &[]));
+        assert_eq!((c.special(), c.lo as i64, c.n), (true, NUM_SP_NAN, 5));
+    }
+
+    /// An owner folds a partition again from sources it only read, maybe after a pass broken off midway: every pass, in any
+    /// order and shape, holds each side value once, and every source still reads as it did. The last round's chains
+    /// pass the length a state can name.
+    #[test]
+    fn num_dyn_sources_fold_again() {
+        extern crate std;
+        use std::vec::Vec;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let read = |s: &NumDyn| {
+            let mut out = Vec::new();
+            // SAFETY: every node made here lives on
+            let all: Result<(), ()> = unsafe { s.each_side(&mut |p| Ok(out.push((*p).raw[0]))) };
+            all.unwrap();
+            out.sort();
+            out
+        };
+        for round in 0..400 {
+            let (mut total, long) = (0u64, round == 399);
+            let sources: Vec<NumDyn> = (0..if long { 12 } else { 1 + next(9) })
+                .map(|_| {
+                    let mut s = NumDyn { n: 1, ..NumDyn::default() };
+                    for _ in 0..if long { 7_000 } else { next(5) } {
+                        // SAFETY: a chain of one node, just made
+                        unsafe { s.join(NumNode::leaked(0, [total, 0]), 1) };
+                        total += 1;
+                    }
+                    s
+                })
+                .collect();
+            let held: Vec<_> = sources.iter().map(read).collect();
+            for pass in 0..4 {
+                let mut order: Vec<usize> = (0..sources.len()).collect();
+                for i in 0..order.len() {
+                    order.swap(i, next(sources.len()));
+                }
+                if pass == 1 {
+                    order.truncate(sources.len() / 2);
+                }
+                // partial states first, then one of them all
+                let mut states = std::vec![NumDyn::default(); 1 + next(3)];
+                for &i in &order {
+                    let k = next(states.len());
+                    states[k].merge(&sources[i]);
+                }
+                let mut all = NumDyn::default();
+                states.iter().for_each(|s| all.merge(s));
+                let mut want: Vec<u64> = order.iter().flat_map(|&i| held[i].iter().copied()).collect();
+                want.sort();
+                assert!(read(&all) == want && all.n == order.len() as u64, "round {round} pass {pass}");
+                assert!(sources.iter().map(read).eq(held.iter().cloned()), "round {round} pass {pass}: a source changed");
+            }
+        }
     }
 
     /// V4R-38: `num_add256` adds exactly across all four words (carries, signs); past |2^254| a finite sum is the sticky

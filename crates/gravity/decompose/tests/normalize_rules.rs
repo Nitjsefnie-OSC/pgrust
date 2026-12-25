@@ -997,3 +997,29 @@ fn an_incremental_sort_over_rows_in_its_order_is_none() {
     assert_eq!(maps(&swap(":frameOptions 1061", ":frameOptions 1059")), (all.clone(), 1, 0), "RANGE: peers count with a row");
     assert_eq!(maps(&swap(":sort.sortOperators ( 97 412)", ":sort.sortOperators ( 97 413)")), (all, 1, 0), "the count falling");
 }
+
+/// facts/order.rs `value_listed`: percentile_cont over float8 at a constant fraction is its group's values' alone, so the
+/// Sort that brought the groups together is absorbed; not one read from the top, at a NULL fraction or beside a call that
+/// takes its rows in order (percentile_disc keeps its hosted state).
+#[test]
+fn a_group_of_percentiles_needs_no_sort() {
+    let plan = include_str!("standing/percentiles.plan");
+    let sorts = |text: &str| {
+        let ctx = MemoryContext::new("normalize");
+        let fx = gravity_decompose::corpus::load(ctx.mcx(), text).unwrap();
+        let arena = gravity_program::Arena::new(1 << 22);
+        let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the grouping maps");
+        let mut out = String::new();
+        gravity_decompose::dump::dump(&g, &mut out).unwrap();
+        (out.contains("kind=Sort"), out.matches("AvgNumDyn").count())
+    };
+    let swap = |from: &str, to: &str| {
+        assert!(plan.contains(from), "{from}");
+        plan.replacen(from, to, 1)
+    };
+    assert_eq!(sorts(plan), (false, 2));
+    assert_eq!(sorts(&swap(":sortop 672 ", ":sortop 674 ")), (true, 0), "ORDER BY .. DESC");
+    assert_eq!(sorts(&swap(":aggfnoid 3974 ", ":aggfnoid 3972 ")), (true, 0), "percentile_disc");
+    let half = "{CONST :consttype 701 :consttypmod -1 :constcollid 0 :constlen 8 :constbyval true :constisnull false";
+    assert_eq!(sorts(&swap(half, &half.replace("isnull false", "isnull true"))), (true, 0), "a NULL fraction");
+}

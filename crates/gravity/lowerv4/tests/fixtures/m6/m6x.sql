@@ -105,3 +105,5 @@ SELECT extract(year FROM t) AS y, count(*) FROM generate_series(timestamp '2020-
 -- keyed hosted table: a sum(DISTINCT) beside the count(DISTINCT) (decompose multi_grouped keys count(DISTINCT) alone; the
 -- witness was m6x-039, which the tagged pair table now serves)
 SELECT x % 3 AS g, count(DISTINCT x % 5), sum(DISTINCT x % 7) FROM generate_series(1, 300) x GROUP BY 1;
+-- percentiles of rows no Sort brings together (road agg.value_list), two of them over one state
+SELECT x % 3 AS g, percentile_cont(0.5) WITHIN GROUP (ORDER BY x % 7 * (x % 3)), percentile_cont(0.9) WITHIN GROUP (ORDER BY x % 7 * (x % 3)), percentile_cont(0.25) WITHIN GROUP (ORDER BY (nullif(x % 11, 4))::float8 / 4 + x % 3), count(*) FROM generate_series(1, 300) x GROUP BY 1;

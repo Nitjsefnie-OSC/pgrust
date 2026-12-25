@@ -1,6 +1,7 @@
 //! A sorted GroupAggregate with an ordered-set call streams (`Op::GroupRun`: one group's sorts alive at a time) where
 //! its rows feed an INSERT or fill a CTE's store, as it does under the main plan's readers (facts/stream.rs
 //! `stream_read`, `cte_read`). The keyed form kept every group's sort open to the end of the group's input.
+//! The call is `percentile_disc`: a `percentile_cont` keeps its values as a list and needs no order (`value_listed`).
 //! Fixtures tests/stream_insert_cte (their `-- sql:` lines are the statements), from PostgreSQL 18's debug_print_plan
 //! with enable_hashagg off: insert.plan (Insert over GroupAggregate over Sort), cte.plan (a CTE Scan of a MATERIALIZED
 //! CTE whose plan is that group).

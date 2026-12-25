@@ -422,7 +422,8 @@ pub fn get_matching_range_bounds<'mcx, B: BoundInfo>(
                     }
                     off += 1;
                 }
-                maxoff = off + 1;
+                // no row with this prefix sorts above (prefix, MAXVALUE)
+                maxoff = if boundinfo.kind_at(off, nvalues) == KIND_MAXVALUE { off } else { off + 1 };
                 debug_assert!(minoff >= 0 && maxoff >= 0);
                 bms_add_range(mcx, &mut result.bound_offsets, minoff, maxoff)?;
             } else {
@@ -439,8 +440,11 @@ pub fn get_matching_range_bounds<'mcx, B: BoundInfo>(
             if off < 0 {
                 minoff = 0;
             } else if is_equal && nvalues < partnatts {
-                while off >= 1 && off < boundinfo.ndatums() - 1 {
+                loop {
                     let nextoff = if inclusive { off - 1 } else { off + 1 };
+                    if nextoff < 0 || nextoff >= boundinfo.ndatums() {
+                        break;
+                    }
                     if rbound_datum_cmp(boundinfo, nextoff, nvalues, cmp) != 0 {
                         break;
                     }
@@ -459,8 +463,11 @@ pub fn get_matching_range_bounds<'mcx, B: BoundInfo>(
             let mut off = range_datum_bsearch(boundinfo, nvalues, &mut is_equal, cmp);
             if off >= 0 {
                 if is_equal && nvalues < partnatts {
-                    while off >= 1 && off < boundinfo.ndatums() - 1 {
+                    loop {
                         let nextoff = if inclusive { off + 1 } else { off - 1 };
+                        if nextoff < 0 || nextoff >= boundinfo.ndatums() {
+                            break;
+                        }
                         if rbound_datum_cmp(boundinfo, nextoff, nvalues, cmp) != 0 {
                             break;
                         }
@@ -482,16 +489,19 @@ pub fn get_matching_range_bounds<'mcx, B: BoundInfo>(
     debug_assert!(minoff >= 0 && minoff <= boundinfo.ndatums());
     debug_assert!(maxoff >= 0 && maxoff <= boundinfo.ndatums());
 
-    if minoff < boundinfo.ndatums() && boundinfo.index_at(minoff) < 0 {
-        let lastkey = nvalues - 1;
-        if boundinfo.kind_at(minoff, lastkey) == KIND_MINVALUE {
+    // An unbounded first key leaves the DEFAULT no rows beyond it; an unbounded trailing key says nothing of other prefixes.
+    if nvalues == 1 {
+        if minoff < boundinfo.ndatums()
+            && boundinfo.index_at(minoff) < 0
+            && boundinfo.kind_at(minoff, 0) == KIND_MINVALUE
+        {
             minoff += 1;
             debug_assert!(boundinfo.index_at(minoff) >= 0);
         }
-    }
-    if maxoff >= 1 && boundinfo.index_at(maxoff) < 0 {
-        let lastkey = nvalues - 1;
-        if boundinfo.kind_at(maxoff - 1, lastkey) == KIND_MAXVALUE {
+        if maxoff >= 1
+            && boundinfo.index_at(maxoff) < 0
+            && boundinfo.kind_at(maxoff - 1, 0) == KIND_MAXVALUE
+        {
             maxoff -= 1;
             debug_assert!(boundinfo.index_at(maxoff) >= 0);
         }

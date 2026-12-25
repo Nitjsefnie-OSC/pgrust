@@ -362,3 +362,69 @@ fn range_not_null_intersect_in_keeps_default() {
     let sel = matching_bounds_to_partitions(mcx, &bi, &both, b'r').unwrap();
     assert_eq!(members(&sel), [0, 1, 2]);
 }
+
+/// Bounds of a two-column RANGE table, each `(kind, value)` pair by pair, its partitions' `indexes`, DEFAULT the last.
+fn pair_bounds(rows: &[[(i8, i32); 2]], parts: &[i32]) -> partbounds::PartitionBoundInfoData<'static> {
+    let mcx = static_mcx();
+    let (mut datums, mut kind, mut indexes) = (mcx::PgVec::new_in(mcx), mcx::PgVec::new_in(mcx), mcx::PgVec::new_in(mcx));
+    for &(k, v) in rows.iter().flatten() {
+        kind.push(k);
+        datums.push(Datum::from_i32(v));
+    }
+    indexes.extend(parts.iter().copied());
+    partbounds::PartitionBoundInfoData {
+        strategy: b'r' as i8,
+        ndatums: rows.len(),
+        width: 2,
+        datums,
+        kind,
+        indexes,
+        null_index: -1,
+        default_index: 9,
+    }
+}
+
+/// The partitions `(a, b) <op> probe` keeps, over as many key columns as `probe` holds.
+fn pruned_to(bi: &partbounds::PartitionBoundInfoData<'static>, op: u16, probe: &[i32]) -> Vec<i32> {
+    let mcx = static_mcx();
+    let r = get_matching_range_bounds(mcx, bi, 2, op, probe.len() as i32, &Bitmapset::empty(), &mut |j, b| {
+        i32_cmp(b, probe[j as usize])
+    })
+    .unwrap();
+    members(&matching_bounds_to_partitions(mcx, bi, &r, b'r').unwrap())
+}
+
+const V: i8 = KIND_VALUE;
+
+// PostgreSQL 7c503d6: a leading-key probe equal to the first or the last bound looks past it too.
+#[test]
+fn range_prefix_walks_from_the_end_bounds() {
+    // (1,4)-(1,7), (1,7)-(3,8), (4,8)-(6,9)
+    let rows = [[(V, 1), (V, 4)], [(V, 1), (V, 7)], [(V, 3), (V, 8)], [(V, 4), (V, 8)], [(V, 6), (V, 9)]];
+    let bi = pair_bounds(&rows, &[-1, 0, 1, -1, 2, -1]);
+    assert_eq!(pruned_to(&bi, BTLessEqualStrategyNumber, &[1]), [0, 1, 9]);
+    // (7,2)-(7,7)
+    let bi = pair_bounds(&[[(V, 7), (V, 2)], [(V, 7), (V, 7)]], &[-1, 0, -1]);
+    assert_eq!(pruned_to(&bi, BTGreaterStrategyNumber, &[7]), [9]);
+    assert_eq!(pruned_to(&bi, BTGreaterEqualStrategyNumber, &[7]), [0, 9]);
+    assert_eq!(pruned_to(&bi, BTLessStrategyNumber, &[7]), [9]);
+}
+
+// PostgreSQL 63d9e26: a bound unbounded in its trailing key alone says nothing of the DEFAULT's other leading keys.
+#[test]
+fn range_unbounded_trailing_key_keeps_the_default() {
+    // (13,0)-(19,MAXVALUE)
+    let bi = pair_bounds(&[[(V, 13), (V, 0)], [(V, 19), (KIND_MAXVALUE, 0)]], &[-1, 0, -1]);
+    assert_eq!(pruned_to(&bi, BTGreaterEqualStrategyNumber, &[32, -7]), [9]);
+    assert_eq!(pruned_to(&bi, BTEqualStrategyNumber, &[19]), [0], "no row of 19 lies above (19, MAXVALUE)");
+    assert_eq!(pruned_to(&bi, BTGreaterEqualStrategyNumber, &[19, 5]), [0, 9]);
+    // (13,MINVALUE)-(19,5)
+    let bi = pair_bounds(&[[(V, 13), (KIND_MINVALUE, 0)], [(V, 19), (V, 5)]], &[-1, 0, -1]);
+    assert_eq!(pruned_to(&bi, BTLessEqualStrategyNumber, &[5, 7]), [9]);
+    assert_eq!(pruned_to(&bi, BTEqualStrategyNumber, &[13]), [0]);
+    // (MINVALUE,MINVALUE)-(0,0)-(MAXVALUE,MAXVALUE): the first key unbounded, the DEFAULT gets no known row
+    let (lo, hi) = ((KIND_MINVALUE, 0), (KIND_MAXVALUE, 0));
+    let bi = pair_bounds(&[[lo, lo], [(V, 0), (V, 0)], [hi, hi]], &[-1, 1, 0, -1]);
+    assert_eq!(pruned_to(&bi, BTGreaterEqualStrategyNumber, &[32]), [0]);
+    assert_eq!(pruned_to(&bi, BTLessEqualStrategyNumber, &[-32]), [1]);
+}

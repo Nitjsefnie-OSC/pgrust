@@ -40,6 +40,8 @@ pub struct Builder<'p, 'f> {
     /// D612: the key Sort (its node id) the sorted group above it absorbs (`absorb::key_sort`): `sort::map` maps its
     /// input alone.
     pub absorb: Option<i32>,
+    /// The MergeAppend (its node id) that merges by all the keys of the Incremental Sort above it (ops/sort/standing.rs).
+    pub merge_by: Option<(i32, &'p types_nodes::plannodes::Sort<'p>)>,
     /// D4676 (road `group.hashchain`, ops/group/absorb.rs `chain_of`): the Unique (its node id) under a sorted group
     /// that hashes its rows and orders only its own groups: `agg::map_set` absorbs the Unique's key Sort whatever its key
     /// types and emits the Unique's rows unordered.
@@ -115,7 +117,7 @@ impl<'p, 'f> Builder<'p, 'f> {
     }
 
     pub fn new_in(arena: ArenaRef, stmt: &'p PlannedStmt<'p>, facts: &'f dyn Facts, mcx: mcx::Mcx<'f>) -> Builder<'p, 'f> {
-        Builder { arena, mcx, stmt, facts, graph: PipelineGraph::new(arena), limit: None, absorb: None, chain: None, keyed_material: None, words: 0, work: ArenaVec::new_in(arena), ctes: ArenaVec::new_in(arena), closers: ArenaVec::new_in(arena), mapping: None, alloc: None, carry: None, parents: None, demand: None, #[cfg(debug_assertions)] demand_log: crate::facts::demand::census::new_log(arena), ahead_licensed: ArenaVec::new_in(arena), order_free: false, merge_free: false, unordered: false, partition: &[], seed_pulls: 0, nested_spans: ArenaVec::new_in(arena), write_set: -1, fill_quals: ArenaVec::new_in(arena) }
+        Builder { arena, mcx, stmt, facts, graph: PipelineGraph::new(arena), limit: None, absorb: None, merge_by: None, chain: None, keyed_material: None, words: 0, work: ArenaVec::new_in(arena), ctes: ArenaVec::new_in(arena), closers: ArenaVec::new_in(arena), mapping: None, alloc: None, carry: None, parents: None, demand: None, #[cfg(debug_assertions)] demand_log: crate::facts::demand::census::new_log(arena), ahead_licensed: ArenaVec::new_in(arena), order_free: false, merge_free: false, unordered: false, partition: &[], seed_pulls: 0, nested_spans: ArenaVec::new_in(arena), write_set: -1, fill_quals: ArenaVec::new_in(arena) }
     }
 
     pub fn run(mut self) -> Result<PipelineGraph<'p>, Refusal> {

@@ -8,8 +8,9 @@ use types_nodes::Node;
 use super::{WinFn, WinFnKind, WindowDesc};
 use crate::catalog::typefacts::{facts_of, FIRST_NORMAL_OID};
 use crate::effects::{code_may_write, expr_acts, of_plan, Cx};
-use crate::graph::{Op, Source};
+use crate::graph::{Op, OrderKey, Source};
 use crate::ledger::Kind;
+use crate::ops::shared::append::AppendDesc;
 use crate::ops::shared::sort::{read_out, ReadOut};
 use crate::ops::shared::window::{Exclude, FrameBound, FrameMode};
 use crate::ops::{TieDesc, TIE_SOURCES};
@@ -31,6 +32,9 @@ pub struct RunningDesc<'p> {
     /// The step is PostgreSQL's only for a reader that takes every row (`Px::whole_read`): PostgreSQL's aggregate reads one
     /// input row past the current one, which may raise.
     pub whole: bool,
+    /// The Incremental Sort above, by the partition keys and then this running count of the step's, is none: the rows stand in
+    /// that order (ops/sort/standing.rs).
+    pub rises: Option<OrderKey>,
 }
 
 /// The most columns a lag's argument is kept as.
@@ -69,7 +73,9 @@ pub(super) fn part<'p>(b: &Builder<'p, '_>, w: &'p WindowAgg<'p>, open: &Open<'p
         Source::Breaker { slot } => crate::breakers::decl_of(&b.graph, slot).is_some_and(|d| d.breaker.kind == BreakerKind::Sort),
         _ => false,
     };
-    if !source || open.union.is_some() || !open.ops.iter().all(|o| matches!(o, Op::Project(_) | Op::Filter(_))) {
+    // a merge's reader hands on a row of its slot's run too (lowerv4 ops/append/merge.rs)
+    let merge = |o: &Op<'p>| matches!(o, Op::Append(AppendDesc::Merge { prune: None, .. }));
+    if !source || open.union.is_some() || !open.ops.iter().all(|o| matches!(o, Op::Project(_) | Op::Filter(_)) || merge(o)) {
         return None;
     }
     let plain = |f: &WinFn<'p>| match f.kind {

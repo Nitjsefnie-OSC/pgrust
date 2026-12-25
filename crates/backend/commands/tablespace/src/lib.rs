@@ -370,6 +370,14 @@ pub fn DropTableSpace<'mcx>(mcx: Mcx<'mcx>, stmt: &DropTableSpaceStmt<'mcx>) -> 
         aclchk::aclcheck_error(aclchk::ACLCHECK_NO_PRIV, ObjectType::OBJECT_TABLESPACE, tablespacename)?;
     }
 
+    // No object may come to depend on the tablespace after the check below (shdepLockAndCheckObject).
+    lmgr::LockSharedObject(
+        TableSpaceRelationId,
+        tablespaceoid,
+        0,
+        types_storage::lock::AccessExclusiveLock,
+    )?;
+
     if let Some((detail, detail_log)) =
         pg_shdepend::checkSharedDependencies(mcx, TableSpaceRelationId, tablespaceoid)?
     {
@@ -838,6 +846,9 @@ pub fn RenameTableSpace(mcx: Mcx<'_>, oldname: &str, newname: &str) -> PgResult<
     let mut newtuple = heaptuple::heap_modify_tuple(mcx, tup, rel.descr(), &values, &nullsv, &replace)?;
     genam::systable_endscan(mcx, scan)?;
 
+    // before the catalog tuple's lock, the order of DROP TABLESPACE
+    pg_shdepend::shdepLockAndCheckObject(mcx, TableSpaceRelationId, tsp_id)?;
+
     if !aclchk::object_ownercheck(TableSpaceRelationId, tsp_id, miscinit::GetUserId())? {
         aclchk::aclcheck_error(aclchk::ACLCHECK_NO_PRIV, ObjectType::OBJECT_TABLESPACE, oldname)?;
     }
@@ -895,6 +906,9 @@ pub fn AlterTableSpaceOptions<'mcx>(
         types_tuple::heap_getattr(tup, Anum_pg_tablespace_oid as i32, rel.descr(), &mut isnull)
     }
     .as_oid();
+
+    // before the catalog tuple's lock, the order of DROP TABLESPACE
+    pg_shdepend::shdepLockAndCheckObject(mcx, TableSpaceRelationId, tablespaceoid)?;
 
     if !aclchk::object_ownercheck(TableSpaceRelationId, tablespaceoid, miscinit::GetUserId())? {
         aclchk::aclcheck_error(

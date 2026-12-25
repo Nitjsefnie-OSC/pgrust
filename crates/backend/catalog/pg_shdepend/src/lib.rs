@@ -1019,6 +1019,22 @@ fn getObjectDescription<'mcx>(
     )
 }
 
+/// Locks a tablespace ahead of its catalog tuple's update, the order of DROP TABLESPACE; false, with the lock given
+/// back, when the dependency `tup` is gone by then.
+fn lock_tablespace_and_recheck<'mcx>(
+    mcx: Mcx<'mcx>,
+    scan: &mut genam::SysScanDescData<'mcx>,
+    tup: &HeapTupleData<'_>,
+    objid: Oid,
+) -> PgResult<bool> {
+    lmgr::LockSharedObject(TABLE_SPACE_RELATION_ID, objid, 0, AccessShareLock)?;
+    let live = genam::systable_recheck_tuple(mcx, scan, tup)?;
+    if !live {
+        lmgr::UnlockSharedObject(TABLE_SPACE_RELATION_ID, objid, 0, AccessShareLock)?;
+    }
+    Ok(live)
+}
+
 pub fn shdepDropOwned<'mcx>(
     mcx: Mcx<'mcx>,
     roleids: &[Oid],
@@ -1090,6 +1106,11 @@ pub fn shdepDropOwned<'mcx>(
                 // Role-grant ACL rows (pg_auth_members) drop the whole row:
                 // fall through to the OWNER arm, as in C.
                 b'a' if form.classid != catalog::AuthMemRelationId => {
+                    if form.classid == TABLE_SPACE_RELATION_ID
+                        && !lock_tablespace_and_recheck(mcx, &mut scan, tup, form.objid)?
+                    {
+                        continue;
+                    }
                     remove_role_from_object_acl::call(mcx, roleid, form.classid, form.objid)?;
                 }
                 b'a' | b'o' => {
@@ -1168,6 +1189,16 @@ pub fn shdepReassignOwned<'mcx>(mcx: Mcx<'mcx>, roleids: &[Oid], newrole: Oid, c
         )?;
         loop {
             let Some(tup) = genam::systable_getnext(mcx, &mut scan)? else { break };
+            // SAFETY: aliases the slot-held image for the recheck call below.
+            let view = unsafe {
+                HeapTupleData::from_raw_parts(
+                    tup.header_ptr(),
+                    tup.t_len,
+                    tup.t_self,
+                    tup.t_tableOid,
+                )
+            };
+            let tup = &view;
             let form = form_pg_shdepend(tup, desc);
 
             if form.dbid != myDatabaseId && form.dbid != InvalidOid {
@@ -1184,7 +1215,13 @@ pub fn shdepReassignOwned<'mcx>(mcx: Mcx<'mcx>, roleids: &[Oid], newrole: Oid, c
                             .with_sqlstate(ERRCODE_INSUFFICIENT_PRIVILEGE),
                     ));
                 }
-                b'o' => shdepReassignOwned_Owner(mcx, &form, newrole)?,
+                b'o' => {
+                    if form.classid != TABLE_SPACE_RELATION_ID
+                        || lock_tablespace_and_recheck(mcx, &mut scan, tup, form.objid)?
+                    {
+                        shdepReassignOwned_Owner(mcx, &form, newrole)?
+                    }
+                }
                 b'i' => {
                     replace_role_in_init_priv::call(
                         mcx,

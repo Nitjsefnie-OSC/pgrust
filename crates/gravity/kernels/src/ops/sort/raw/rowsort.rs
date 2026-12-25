@@ -1133,6 +1133,10 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                 Some(m) => m.region as usize,
                 None => SortRun::region_bytes(own, row_bytes as u32),
             };
+            // not a sort's region (a fold's zeroed one, D457): no run of its stream would read as a sort without rows
+            if usable < row_bytes {
+                return bare("a sort region smaller than its row");
+            }
             // D1293: the open's tree compares the runs' heads; a failed one raises here (`next_in` clears `CMP_ERR` before
             // its merge, so the open's failure was lost and the first rows came out misordered)
             CMP_ERR.with(|c| c.set(false));

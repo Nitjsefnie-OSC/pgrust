@@ -161,27 +161,44 @@ fn shared(x: &[u8], y: &[u8]) -> usize {
     whole + x[whole..].iter().zip(&y[whole..]).take_while(|(a, b)| a == b).count()
 }
 
-/// `a`'s words ascending, `bits` key bits above their indexes: by an LSD radix where its passes are fewer than half the
-/// compares' depth, else by std's sort (polled past `SORT_RUN` words).
+/// From this many words on a radix digit takes 11 bits, below it 8 (its counts cost more than the pass it saves).
+const WIDE_ROWS: usize = 1 << 14;
+
+/// `a`'s words ascending, `bits` key bits above their indexes: as they stand (rows that came ordered), by an LSD radix
+/// where its passes are fewer than half the compares' depth, else by std's sort (polled past `SORT_RUN` words).
 fn order_words(a: &mut [u128], b: &mut [u128], bits: u32, poll: &mut Poll<'_>) -> Result<(), Stopped> {
-    let passes = bits.div_ceil(8);
-    if a.len() < RADIX_ROWS || 2 * passes > a.len().ilog2() {
+    if a.is_sorted() {
+        return Ok(());
+    }
+    let digit = if a.len() < WIDE_ROWS { 8 } else { 11 };
+    if a.len() < RADIX_ROWS || 2 * bits.div_ceil(digit) > a.len().ilog2() {
         return sort_by(poll, a, b, |x, y| x.cmp(y));
     }
-    let (mut from, mut to) = (&mut *a, &mut *b);
-    for p in 0..passes {
-        let digit = |x: u128| x.to_le_bytes()[(INDEX / 8 + p) as usize] as usize;
-        let mut at = [0usize; 257];
-        for part in from.chunks(SORT_RUN) {
-            poll.tick()?;
-            part.iter().for_each(|&x| at[digit(x) + 1] += 1);
+    if digit == 8 { radix::<8, 256>(a, b, bits, poll) } else { radix::<11, 2048>(a, b, bits, poll) }
+}
+
+/// The digits' counts of one pass over the words, then a pass a digit from the lowest on, `D` bits (`N` values) each.
+fn radix<const D: u32, const N: usize>(a: &mut [u128], b: &mut [u128], bits: u32, poll: &mut Poll<'_>) -> Result<(), Stopped> {
+    const PASSES: usize = KEY.div_ceil(8) as usize;
+    let passes = bits.div_ceil(D) as usize;
+    let mut at = [[0u32; N]; PASSES];
+    let digit = |x: u128, p: usize| (x >> (INDEX + p as u32 * D)) as usize & (N - 1);
+    for part in a.chunks(SORT_RUN) {
+        poll.tick()?;
+        for &x in part {
+            at[..passes].iter_mut().enumerate().for_each(|(p, n)| n[digit(x, p)] += 1);
         }
-        (0..256).for_each(|d| at[d + 1] += at[d]);
+    }
+    let (mut from, mut to) = (&mut *a, &mut *b);
+    for (p, at) in at[..passes].iter_mut().enumerate() {
+        let mut next = 0;
+        at.iter_mut().for_each(|n| next += core::mem::replace(n, next));
         for part in from.chunks(SORT_RUN) {
             poll.tick()?;
             for &x in part {
-                let d = digit(x);
-                (to[at[d]], at[d]) = (x, at[d] + 1);
+                let n = &mut at[digit(x, p)];
+                to[*n as usize] = x;
+                *n += 1;
             }
         }
         core::mem::swap(&mut from, &mut to);

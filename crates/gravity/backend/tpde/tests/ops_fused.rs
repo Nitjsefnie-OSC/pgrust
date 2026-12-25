@@ -99,6 +99,20 @@ fn a_select_takes_every_float_compare() {
     }
 }
 
+/// `select c, 1, 0` is a copy of `c`, but not of the double and the float whose bits are 1.
+#[test]
+fn a_select_of_a_float_with_the_bits_of_one_is_no_bool() {
+    for ty in [Type::I64, Type::F64, Type::F32] {
+        let p = program(&[Type::I64, Type::I64], ty, |b, p| {
+            let c = b.icmp(IntCond::Slt, p[0], p[1]);
+            let (one, zero) = (b.const_raw(ty, 1), b.const_raw(ty, 0));
+            b.select(c, one, zero)
+        });
+        agree(&p, &[1, 2]);
+        agree(&p, &[2, 1]);
+    }
+}
+
 struct Rng(u64);
 impl Rng {
     fn below(&mut self, n: usize) -> usize {

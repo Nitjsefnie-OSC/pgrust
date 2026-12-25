@@ -1554,7 +1554,8 @@ impl<'s> FnView<'s> {
             let VInst::Op { block, idx } = self.insts[ii] else { continue };
             let inst = &func.blocks[block as usize].insts[idx as usize];
             let Some(r) = inst.result else { continue };
-            let is_one = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 1);
+            // not a float whose bits are 1 (5e-324): the bool is in a register of the other bank
+            let is_one = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| !t.is_float() && const_canon(t, bits) == 1);
             let is_zero = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 0);
             let src = match inst.op {
                 Op::Conv { op: ConvOp::Zext, a, .. } if boolish[a.index()] && self.const_of[a.index()].is_none() => Some(a),

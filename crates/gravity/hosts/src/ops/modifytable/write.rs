@@ -514,6 +514,7 @@ impl WriteHost {
             }
         }
         self.defer = self.defer_rows(&heap);
+        self.maint.hold(self.hold_entries(&heap));
         // a view's UPDATE / DELETE row carries the wholerow junk after its cells (H-d)
         let natts = heap.rd_att.natts as usize + (self.view_rows.is_some() || self.view_del.is_some()) as usize;
         if self.values.len() < natts {
@@ -561,6 +562,18 @@ impl WriteHost {
     /// PGRCSERVE M1: the plan's `defer` on another table AM, unless a row trigger reads each row, ON CONFLICT or a moved row.
     fn defer_rows(&self, heap: &Relation<'_>) -> bool {
         self.recipe.defer && self.recipe.conflict == Conflict::None && !self.moved_in && writable_am(heap) && !self.triggers.as_ref().is_some_and(|t| t.reads_rows())
+    }
+
+    /// Whether the rows' index entries may wait for the statement's end (index_later.rs): `defer`'s rule over a heap, and no
+    /// call of the row's own write (a BEFORE ROW trigger, a CHECK) that could look for the rows before it.
+    fn hold_entries(&self, heap: &Relation<'_>) -> bool {
+        self.recipe.defer
+            && self.recipe.conflict == Conflict::None
+            && !self.moved_in
+            && !self.routed
+            && heap_rel(heap)
+            && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
+            && !heap.rd_att.constr.as_deref().is_some_and(|c| c.num_check > 0 || c.relchecks > 0)
     }
 
     /// The row-trigger bind with the statement half it takes: a routed leaf's is the route host's root's, a

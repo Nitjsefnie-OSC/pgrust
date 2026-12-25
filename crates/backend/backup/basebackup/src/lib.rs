@@ -1899,6 +1899,17 @@ fn sendFile(
         }
     };
 
+    // A file that is not a relation may have been renamed over since the
+    // caller's stat: size the copy from the file that is open.
+    let fresh;
+    let statbuf = match relfile {
+        Some(_) => statbuf,
+        None => {
+            fresh = fstat_fd(fd, readfilename_display)?;
+            &fresh
+        }
+    };
+
     _tarWriteHeader(sink, state, tarfilename, None, statbuf, false)?;
 
     const BLCKSZ: usize = types_core::BLCKSZ;

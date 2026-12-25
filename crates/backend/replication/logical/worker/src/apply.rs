@@ -874,7 +874,8 @@ fn check_relation_updatable(
     if entry.updatable {
         return Ok(());
     }
-    if logicalrelation::get_relation_identity_or_pk(mcx, rel)? != InvalidOid {
+    // From the entry, so this matches what updatable was decided from.
+    if entry.idxisreplident {
         ereport(ERROR)
             .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
             .errmsg(format!(
@@ -1003,15 +1004,11 @@ fn find_repl_tuple_by_index<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
     idxoid: Oid,
+    skip_duplicates: bool,
     searchslot: &mut SlotData<'mcx>,
     outslot: &mut SlotData<'mcx>,
 ) -> PgResult<bool> {
     let idxrel = indexam::index_open(mcx, idxoid, types_rel::RowExclusiveLock)?;
-    // Only the primary key / replica identity index may skip the
-    // per-candidate equality check.
-    let is_idx_safe_to_skip_duplicates =
-        logicalrelation::get_relation_identity_or_pk(mcx, rel)? == idxoid;
-
     // An in-progress match surfaces through dirty_xmin/dirty_xmax and is
     // waited out, then the scan is retried.
     let snap = Rc::new(types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_DIRTY));
@@ -1034,7 +1031,7 @@ fn find_repl_tuple_by_index<'mcx>(
             types_scan::sdir::ScanDirection::ForwardScanDirection,
             outslot,
         )? {
-            if !is_idx_safe_to_skip_duplicates && !tuples_equal(mcx, outslot, searchslot, rel)? {
+            if !skip_duplicates && !tuples_equal(mcx, outslot, searchslot, rel)? {
                 continue;
             }
             // Own the tuple before the scan's pin goes away.
@@ -1280,7 +1277,14 @@ fn find_repl_tuple<'mcx>(
 ) -> PgResult<bool> {
     target_privileges_check(mcx, rel, types_nodes::parsenodes::ACL_SELECT)?;
     if entry.localindexoid != InvalidOid {
-        find_repl_tuple_by_index(mcx, rel, entry.localindexoid, searchslot, outslot)
+        find_repl_tuple_by_index(
+            mcx,
+            rel,
+            entry.localindexoid,
+            entry.idxisreplident,
+            searchslot,
+            outslot,
+        )
     } else {
         find_repl_tuple_seq(mcx, rel, searchslot, outslot)
     }

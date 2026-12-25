@@ -55,6 +55,9 @@ pub struct LogicalRepRelMapEntry {
     // Replica-identity (or PK) index for FindReplTupleInLocalRel;
     // InvalidOid = sequential scan.
     pub localindexoid: Oid,
+    // Whether that index was the replica identity or primary key when chosen:
+    // concurrent index DDL can change the answer before the search.
+    pub idxisreplident: bool,
     pub state: u8,
     pub statelsn: XLogRecPtr,
 }
@@ -75,6 +78,7 @@ pub fn logicalrep_relmap_update(remoterel: &LogicalRepRelation) {
                 attrmap: Vec::new(),
                 updatable: false,
                 localindexoid: InvalidOid,
+                idxisreplident: false,
                 state: 0,
                 statelsn: InvalidXLogRecPtr,
             },
@@ -252,19 +256,19 @@ fn find_local_index(
     localrel: &Relation<'_>,
     remoterel: &LogicalRepRelation,
     attrmap: &[i16],
-) -> PgResult<Oid> {
+) -> PgResult<(Oid, bool)> {
     const REPLICA_IDENTITY_FULL: u8 = b'f';
 
     // We never need index oid for partitioned tables, always rely on leaf
     // partition's index.
     if localrel.rd_rel.relkind == types_rel::RELKIND_PARTITIONED_TABLE {
-        return Ok(InvalidOid);
+        return Ok((InvalidOid, false));
     }
 
     // Simple case, we already have a primary key or a replica identity index.
     let idxoid = get_relation_identity_or_pk(mcx, localrel)?;
     if idxoid != InvalidOid {
-        return Ok(idxoid);
+        return Ok((idxoid, true));
     }
 
     if remoterel.replident == REPLICA_IDENTITY_FULL {
@@ -273,10 +277,10 @@ fn find_local_index(
         // suitable index. The index selection safely assumes that all the
         // columns are going to be available for the index scan given that
         // remote relation has replica identity full.
-        return find_usable_index_for_replica_identity_full(mcx, localrel, attrmap);
+        return Ok((find_usable_index_for_replica_identity_full(mcx, localrel, attrmap)?, false));
     }
 
-    Ok(InvalidOid)
+    Ok((InvalidOid, false))
 }
 
 // logicalrep_get_attrs_str (relation.c:227): the named remote columns,
@@ -466,7 +470,8 @@ pub fn logicalrep_rel_open<'mcx>(
         report_missing_or_gen_attrs(&remoterel, &missing_idx, &generated_hit)?;
 
         mark_updatable(&mut entry)?;
-        entry.localindexoid = find_local_index(mcx, &rel, &entry.remoterel, &entry.attrmap)?;
+        (entry.localindexoid, entry.idxisreplident) =
+            find_local_index(mcx, &rel, &entry.remoterel, &entry.attrmap)?;
         entry.localrelvalid = true;
         localrel = Some(rel);
     }
@@ -523,12 +528,14 @@ pub fn logicalrep_partition_open(
         attrmap,
         updatable: false,
         localindexoid: InvalidOid,
+        idxisreplident: false,
         // state/statelsn stay 0 as in C.
         state: 0,
         statelsn: InvalidXLogRecPtr,
     };
     mark_updatable(&mut entry)?;
-    entry.localindexoid = find_local_index(mcx, partrel, &entry.remoterel, &entry.attrmap)?;
+    (entry.localindexoid, entry.idxisreplident) =
+        find_local_index(mcx, partrel, &entry.remoterel, &entry.attrmap)?;
     Ok(entry)
 }
 

@@ -1,11 +1,13 @@
 //! The packed order of a run's rows: the bits in which the rows' `[flags, word]` pairs differ, over as many leading keys
 //! as fit, laid beside the row's index in one 128-bit word, and the words ordered (an LSD radix or std's sort). One pass
-//! decides every key it holds; rows that tie are packed again by the keys that follow, and only rows that tie on an
-//! image's word are compared (`RowCmp::cmp_from`). The order is the row compare's (`RowCmp::cmp`), and rows equal in
+//! decides every key it holds; rows that tie are packed again by the keys that follow, rows that tie on the word of a
+//! text ordered by its bytes by the bytes that follow, and only rows that tie on another image's word are compared
+//! (`RowCmp::cmp_from`). The order is the row compare's (`RowCmp::cmp`), and rows equal in
 //! every packed key keep their arrival order.
 use crate::ops::sort::polled::{sort_by, Poll, Stopped, SORT_RUN};
 use crate::ops::sort::rowsort::ROWCMP_KEYS;
 use crate::host_abi::RowCmp;
+use super::rowsort::var_payload;
 
 /// The bits a row's index takes at the low end of its word, and the key bits left above them (a key's pair takes 66 at most).
 const INDEX: u32 = 32;
@@ -95,10 +97,68 @@ unsafe fn pack_from(rc: &RowCmp, base: *const u8, rb: usize, k0: usize, a: &mut 
         let b = &mut b[..spare(t.len())];
         match next {
             Some(k) => pack_from(rc, base, rb, k, t, b, poll)?,
+            None if image.is_some_and(|k| rc.bytes_key(k).is_some()) => pack_text(rc, base, rb, image.unwrap_or(0), 0, t, b, poll)?,
             None => compare(image.unwrap_or(keys), t, b, poll)?,
         }
     }
     Ok(())
+}
+
+/// The bytes of a text one `pack_text` pass orders, and the passes after which rows that still tie are compared.
+const TEXT: usize = 11;
+const TEXT_PASSES: usize = 4;
+
+/// The rows of `a`, equal in the keys before the bytes-ordered text `k` and in its word (the first 8 bytes), in order: by
+/// the next `TEXT` bytes and whether the text ends in them, then each group of ties by the bytes past those its rows share,
+/// rows of one text by the keys that follow.
+unsafe fn pack_text(rc: &RowCmp, base: *const u8, rb: usize, k: usize, pass: usize, a: &mut [u128], b: &mut [u128], poll: &mut Poll<'_>) -> Result<(), Stopped> {
+    let row = |x: u128| base.add(x as u32 as usize * rb);
+    let Some((at, desc)) = rc.bytes_key(k).filter(|_| a.len() > FEW && pass < TEXT_PASSES) else {
+        return sort_by(poll, a, b, |&x, &y| rc.cmp_from(k, row(x), row(y)).then_with(|| (x as u32).cmp(&(y as u32))));
+    };
+    if *(row(a[0]) as *const u64).add(2 * k) != 1 {
+        return pack_from(rc, base, rb, k + 1, a, b, poll); // NULLs
+    }
+    let text = |x: u128| var_payload(row(x).add(at));
+    let mut from = 8;
+    if pass > 0 {
+        let first = text(a[0]);
+        from = first.len();
+        for (i, &x) in a.iter().enumerate().skip(1) {
+            poll.batch(i)?;
+            from = shared(&first[..from], text(x));
+        }
+    }
+    // the end of a text before `from`, or how many of the bytes behind it (`TEXT` + 1: more than the word holds) are its own
+    let more = 8 + TEXT as u128 + 1;
+    for (i, x) in a.iter_mut().enumerate() {
+        poll.batch(i)?;
+        let s = text(*x);
+        let mut w = [0u8; 16];
+        let rest = s.get(from..).unwrap_or(&[]);
+        let n = rest.len().min(TEXT);
+        w[..n].copy_from_slice(&rest[..n]);
+        let ends = (s.len() + 8).saturating_sub(from).min(more as usize) as u128;
+        let w = u128::from_be_bytes(w) | ends << INDEX;
+        *x = if desc { !w & u128::MAX << INDEX } else { w } | *x as u32 as u128;
+    }
+    order_words(a, b, KEY, poll)?;
+    for t in a.chunk_by_mut(|x, y| x >> INDEX == y >> INDEX).filter(|t| t.len() > 1) {
+        let b = &mut b[..spare(t.len())];
+        let ends = (if desc { !t[0] } else { t[0] }) >> INDEX & 0xff;
+        if ends == more {
+            pack_text(rc, base, rb, k, pass + 1, t, b, poll)?;
+        } else {
+            pack_from(rc, base, rb, k + 1, t, b, poll)?;
+        }
+    }
+    Ok(())
+}
+
+/// How many leading bytes `x` and `y` share.
+fn shared(x: &[u8], y: &[u8]) -> usize {
+    let whole = x.chunks_exact(8).zip(y.chunks_exact(8)).take_while(|(a, b)| a == b).count() * 8;
+    whole + x[whole..].iter().zip(&y[whole..]).take_while(|(a, b)| a == b).count()
 }
 
 /// `a`'s words ascending, `bits` key bits above their indexes: by an LSD radix where its passes are fewer than half the
@@ -207,6 +267,66 @@ mod tests {
             let mut want: Vec<u32> = (0..n as u32).collect();
             want.sort_by(|&x, &y| unsafe { rc.cmp(base.add(x as usize * rb), base.add(y as usize * rb)) });
             assert!(got == want, "round {round}, {n} rows");
+        }
+    }
+
+    /// A text key ordered by its bytes and a word behind it, the texts of a few letters (a zero byte among them) behind
+    /// shared beginnings of many lengths, some NULL: the packed order is the row compare's.
+    #[test]
+    fn texts_that_tie_on_their_first_bytes_order_by_the_rest() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 7) % n
+        };
+        const WORDS: usize = 5;
+        for (round, n) in [2usize, 5, 40, 255, 300, 5000, 40_000].into_iter().cycle().take(42).enumerate() {
+            let desc = round % 2 == 1;
+            let rc = RowCmp::fixed(2, SortSpec::pack(&[(Some((32, 127)), desc), (None, false)]).unwrap());
+            let heads: [Vec<u8>; 4] = [Vec::new(), b"toolu_01".to_vec(), b"toolu_01-and-a-long-beginning-all-share".to_vec(), vec![b'x'; 3 + rnd(60) as usize]];
+            let texts: Vec<Option<Vec<u8>>> = (0..n)
+                .map(|_| {
+                    let mut t = heads[rnd(4) as usize].clone();
+                    t.truncate(if rnd(4) == 0 { rnd(12) as usize } else { usize::MAX });
+                    t.extend((0..rnd([3, 30][round / 7 % 2])).map(|_| b"\0ab"[rnd(3) as usize]));
+                    (rnd(20) != 0).then_some(t)
+                })
+                .collect();
+            let mut rows = vec![0u64; n * WORDS];
+            for (i, t) in texts.iter().enumerate() {
+                let (at, r) = (rows.len(), WORDS * i);
+                let Some(t) = t else {
+                    (rows[r], rows[r + 2], rows[r + 3]) = (2, 1, rnd(3));
+                    continue;
+                };
+                let mut image = vec![0u8; 4];
+                image.extend(t);
+                let mut word = [0u8; 8];
+                word[..t.len().min(8)].copy_from_slice(&t[..t.len().min(8)]);
+                let word = u64::from_be_bytes(word);
+                (rows[r], rows[r + 1], rows[r + 2], rows[r + 3]) = (1, if desc { !word } else { word }, 1, rnd(3));
+                rows[r + 4] = image.len() as u64 | ((at - r - 4) as u64 * 8) << 32;
+                image.resize(image.len().next_multiple_of(8), 0);
+                rows.extend(image.chunks(8).map(|c| u64::from_ne_bytes(c.try_into().unwrap())));
+            }
+            let (base, rb) = (rows.as_ptr() as *const u8, 8 * WORDS);
+            let mut got = vec![0u32; n];
+            assert!(unsafe { order_span(&rc, base, rb, &mut got) });
+            let mut want: Vec<u32> = (0..n as u32).collect();
+            want.sort_by(|&x, &y| {
+                let (a, b) = (&texts[x as usize], &texts[y as usize]);
+                let by_text = match (a, b) {
+                    (Some(a), Some(b)) => if desc { b.cmp(a) } else { a.cmp(b) },
+                    _ => a.is_none().cmp(&b.is_none()),
+                };
+                by_text.then(rows[WORDS * x as usize + 3].cmp(&rows[WORDS * y as usize + 3]))
+            });
+            assert!(got == want, "round {round}, {n} rows");
+            want.sort();
+            want.sort_by(|&x, &y| unsafe { rc.cmp(base.add(x as usize * rb), base.add(y as usize * rb)) });
+            assert!(got == want, "round {round}, {n} rows: the row compare");
         }
     }
 

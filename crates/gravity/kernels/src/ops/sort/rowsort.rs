@@ -230,7 +230,7 @@ pub(crate) fn var_cmp_as(coll: u32, bpchar: bool, x: &[u8], y: &[u8]) -> Orderin
         return x.len().cmp(&y.len());
     }
     if coll == 0 {
-        return x.cmp(y);
+        return bytes_cmp(x, y);
     }
     match gravity_fn::typesem::collation::sort_compare(x, y, coll) {
         Ok(c) => c.cmp(&0),
@@ -238,6 +238,28 @@ pub(crate) fn var_cmp_as(coll: u32, bpchar: bool, x: &[u8], y: &[u8]) -> Orderin
             gravity_fn::stash_error(e);
             CMP_ERR.with(|c| c.set(true));
             Ordering::Equal
+        }
+    }
+}
+
+/// `x.cmp(y)`, the first 32 bytes by words: texts that tie on their prefix word mostly differ in the next one.
+#[inline(always)]
+fn bytes_cmp(x: &[u8], y: &[u8]) -> Ordering {
+    for (a, b) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0).take(4) {
+        if a != b {
+            return u64::from_be_bytes(*a).cmp(&u64::from_be_bytes(*b));
+        }
+    }
+    let at = x.len().min(y.len()).min(32) & !7;
+    x[at..].cmp(&y[at..])
+}
+
+#[test]
+fn bytes_cmp_is_the_slices_order() {
+    let texts: Vec<Vec<u8>> = (0..400usize).map(|i| (0..i % 45).map(|j| if (i * 7 + j) % 41 == 0 { (i % 3) as u8 * 100 } else { 7 }).collect()).collect();
+    for x in &texts {
+        for y in &texts {
+            assert_eq!(bytes_cmp(x, y), x.cmp(y), "{x:?} {y:?}");
         }
     }
 }

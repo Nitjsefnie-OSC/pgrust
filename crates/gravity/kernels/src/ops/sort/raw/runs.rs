@@ -321,7 +321,7 @@ unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *c
 #[inline(never)]
 unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [u32; SMALL_SORT_ROWS]) -> Option<usize> {
     let (bits, n) = ((*run).pad[2], (*run).len as usize);
-    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || (rc.total() && packed::leads((*run).row(0), (*run).row_bytes as usize, n)) {
+    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || (rc.total() && (rc.bytes_key(0).is_some() || packed::leads((*run).row(0), (*run).row_bytes as usize, n))) {
         return small_index(run, nkey, &|a, b| rc.cmp(a, b), Some(rc), rc.order(), at);
     }
     if n > SMALL_SORT_ROWS {
@@ -349,7 +349,7 @@ unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [
 /// `Err(CANCELLED)` when the statement's abort is pending, the heads' bytes given back.
 unsafe fn index_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, rc: &RowCmp, road: Road) -> Result<Option<Work<u32>>, i64> {
     let (bits, n) = ((*run).pad[2], (*run).len as usize);
-    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || (rc.total() && packed::leads((*run).row(0), (*run).row_bytes as usize, n)) {
+    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || (rc.total() && (rc.bytes_key(0).is_some() || packed::leads((*run).row(0), (*run).row_bytes as usize, n))) {
         return index(ctx, run, nkey, &|a, b| rc.cmp(a, b), Some(rc), rc.order(), road);
     }
     let heads = gravity_abi::ctx::arena_alloc(ctx, n * core::mem::size_of::<Head>()) as *mut Head;

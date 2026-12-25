@@ -218,28 +218,35 @@ impl Staged {
     }
 }
 
-/// A run's reader over its encoded part: one block decoded at a time.
+/// The most encoded bytes a reader holds ahead: a file read of this size is one call, a block's own is one a page.
+const AHEAD: usize = 64 << 10;
+
+/// A run's reader over its encoded part: one block decoded at a time, its bytes read ahead by as much as its caller asks
+/// for (`AHEAD` at most), so the runs a merge holds open take no more here than the merge's own buffers.
 pub struct Decoder {
     inner: Box<dyn RunReader>,
     raw: Vec<u8>,
     pos: usize,
+    /// The encoded bytes held: `lo..hi`.
     enc: Vec<u8>,
+    lo: usize,
+    hi: usize,
     /// D2572-c: whether the run's first block is marked `HEADED` (`None` before it is read).
     first: Option<bool>,
 }
 
 impl Decoder {
     pub fn new(inner: Box<dyn RunReader>) -> Decoder {
-        Decoder { inner, raw: Vec::new(), pos: 0, enc: Vec::new(), first: None } // alloc: Exec
+        Decoder { inner, raw: Vec::new(), pos: 0, enc: Vec::new(), lo: 0, hi: 0, first: None } // alloc: Exec
     }
 
     /// D2572-c: whether the run begins with its rows' header (its first block read ahead when none was).
     pub fn headed(&mut self) -> Result<bool> {
         if self.first.is_none() {
-            match self.next_block()? {
-                Some((raw_len, enc_len, stored)) => {
+            match self.next_block(0)? {
+                Some((raw_len, enc, stored)) => {
                     self.raw.resize(raw_len, 0); // alloc: Exec
-                    Self::decode(&self.enc[..enc_len], &mut self.raw, stored)?;
+                    Self::decode(&self.enc[enc], &mut self.raw, stored)?;
                     self.pos = 0;
                 }
                 None => self.first = Some(false),
@@ -267,13 +274,39 @@ impl Decoder {
         Ok(true)
     }
 
-    /// The next block's header and encoded bytes read (`self.enc[..enc_len]`): `(raw_len, enc_len, stored)`, `None` at
-    /// the run's end.
-    fn next_block(&mut self) -> Result<Option<(usize, usize, bool)>> {
-        let mut hdr = [0u8; HDR];
-        if !Self::fill(self.inner.as_mut(), &mut hdr, true)? {
+    /// At least `need` encoded bytes held, read with up to `ask` ahead; false at the run's end before the first.
+    fn hold(&mut self, need: usize, ask: usize) -> Result<bool> {
+        if self.hi - self.lo >= need {
+            return Ok(true);
+        }
+        self.enc.copy_within(self.lo..self.hi, 0);
+        (self.lo, self.hi) = (0, self.hi - self.lo);
+        let want = need.max(HDR + BLOCK).max(ask.min(AHEAD));
+        if self.enc.len() < want {
+            self.enc.resize(want, 0); // alloc: Exec
+        }
+        let mut step = cancelpoll::step("spill run read: a block's bytes read");
+        while self.hi < need {
+            step.tick()?;
+            let n = self.inner.read(&mut self.enc[self.hi..want])?;
+            if n == 0 {
+                return match self.hi {
+                    0 => Ok(false),
+                    got => Err(Error::host(format!("gravity: spill: a sort run's block cut short ({got} of {need} bytes)"))), // alloc: Cold
+                };
+            }
+            self.hi += n;
+        }
+        Ok(true)
+    }
+
+    /// The next block's header and encoded bytes held: `(raw_len, its bytes in self.enc, stored)`, `None` at the run's end;
+    /// `ask` the caller's room (`hold`).
+    fn next_block(&mut self, ask: usize) -> Result<Option<(usize, core::ops::Range<usize>, bool)>> {
+        if !self.hold(HDR, ask)? {
             return Ok(None);
         }
+        let hdr = &self.enc[self.lo..self.lo + HDR];
         let word = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let (raw_len, stored) = ((word & !(STORED | HEADED)) as usize, word & STORED != 0);
         match self.first {
@@ -285,14 +318,13 @@ impl Decoder {
         if raw_len > BLOCK || enc_len > lz4_flex::block::get_maximum_output_size(BLOCK) || (stored && enc_len != raw_len) {
             return Err(Error::host(format!("gravity: spill: a sort run's block header reads {raw_len} raw / {enc_len} encoded bytes"))); // alloc: Cold
         }
-        if self.enc.len() < enc_len {
-            self.enc.resize(enc_len, 0); // alloc: Exec
-        }
-        Self::fill(self.inner.as_mut(), &mut self.enc[..enc_len], false)?;
-        Ok(Some((raw_len, enc_len, stored)))
+        self.hold(HDR + enc_len, ask)?;
+        let at = self.lo + HDR;
+        self.lo = at + enc_len;
+        Ok(Some((raw_len, at..at + enc_len, stored)))
     }
 
-    /// The block in `self.enc` decoded into `dst` (exactly `dst.len()` bytes).
+    /// A block's bytes `enc` decoded into `dst` (exactly `dst.len()` bytes).
     fn decode(enc: &[u8], dst: &mut [u8], stored: bool) -> Result<()> {
         if stored {
             dst.copy_from_slice(&enc[..dst.len()]);
@@ -319,14 +351,14 @@ impl RunReader for Decoder {
                 n += k;
                 continue;
             }
-            let Some((raw_len, enc_len, stored)) = self.next_block()? else { break };
+            let Some((raw_len, enc, stored)) = self.next_block(buf.len())? else { break };
             if buf.len() - n >= raw_len {
                 // the caller's room holds the whole block: decoded straight into it
-                Self::decode(&self.enc[..enc_len], &mut buf[n..n + raw_len], stored)?;
+                Self::decode(&self.enc[enc], &mut buf[n..n + raw_len], stored)?;
                 n += raw_len;
             } else {
                 self.raw.resize(raw_len, 0); // alloc: Exec
-                Self::decode(&self.enc[..enc_len], &mut self.raw, stored)?;
+                Self::decode(&self.enc[enc], &mut self.raw, stored)?;
                 self.pos = 0;
             }
         }
@@ -1112,6 +1144,31 @@ mod tests {
                 return Ok(out);
             }
             out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// A caller's room says how much is read ahead: a run of 40 blocks in reads of 64 KiB, not of a block.
+    #[test]
+    fn a_run_is_read_ahead_by_its_callers_room() {
+        struct Counted(Vec<u8>, usize, std::sync::Arc<core::sync::atomic::AtomicUsize>);
+        impl RunReader for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                let n = (self.0.len() - self.1).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+                self.1 += n;
+                self.2.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        let raw = rows(40 * BLOCK + 5, true);
+        let mut f = File { raw: true, ..File::default() };
+        write_run(&mut f, 0, &raw, 0).unwrap();
+        for (chunk, most) in [(0xffff, 8), (BLOCK, 44)] {
+            let calls = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0)); // alloc: Cold
+            let d = Decoder::new(Box::new(Counted(f.b.clone(), 0, calls.clone()))); // alloc: Cold
+            assert!(read_all(Box::new(d), chunk) == raw);
+            let calls = calls.load(core::sync::atomic::Ordering::Relaxed);
+            assert!(calls <= most, "{calls} reads by {chunk}");
         }
     }
 

@@ -2234,6 +2234,20 @@ fn check_memoizable(run: &mut PlannerRun<'_>, rinfo: RinfoId) -> PgResult<()> {
     };
     let lefttype = crate::costsize::expr_type_typmod(o.args.nth(0)).0;
     let righttype = crate::costsize::expr_type_typmod(o.args.nth(1)).0;
+    // A hashable join operator decides equality in the cache too: the type's own may take more values for equal
+    // (PostgreSQL 91ab6a7).
+    let hashop = run.root.rinfo(rinfo).hashjoinoperator;
+    if hashop != 0 {
+        let ops = match lefttype == righttype {
+            true => Some((hashop, hashop)),
+            false => lsyscache::get_compatible_hash_operators(hashop, true, true)?,
+        };
+        if let Some((left, right)) = ops {
+            let r = run.root.rinfo_mut(rinfo);
+            (r.left_hasheqoperator, r.right_hasheqoperator) = (left, right);
+        }
+        return Ok(());
+    }
     let flags = typcache::TYPECACHE_HASH_PROC | typcache::TYPECACHE_EQ_OPR;
     let entry = typcache::lookup_type_cache(lefttype, flags)?;
     if entry.hash_proc() != 0 && entry.eq_opr() != 0 {
@@ -2578,6 +2592,9 @@ pub fn remove_useless_groupby_columns<'mcx>(run: &mut PlannerRun<'mcx>) -> PgRes
         groupbycols.push(Vec::new());
     }
     let mut tryremove = false;
+    // whether an outer join can null the relation's GROUP BY Vars
+    let mut nullable: Vec<bool> = ::mcx::std_vec_with_capacity("optimizer", nrtes)?;
+    nullable.resize(nrtes, false);
     let group_clause = run.root.processed_groupClause;
     for &sgc_id in group_clause.iter() {
         let (sgref, eqop) = {
@@ -2595,6 +2612,7 @@ pub fn remove_useless_groupby_columns<'mcx>(run: &mut PlannerRun<'mcx>) -> PgRes
         }
         let relid = var.varno as usize;
         debug_assert!(relid < nrtes);
+        nullable[relid] |= !var.varnullingrels.is_empty();
         tryremove |= !relids_is_empty(&groupbyattnos[relid]);
         groupbyattnos[relid] = relids_add_member(
             mcx,
@@ -2643,7 +2661,9 @@ pub fn remove_useless_groupby_columns<'mcx>(run: &mut PlannerRun<'mcx>) -> PgRes
             let mut index_check_ok = true;
             for i in 0..index.nkeycolumns as usize {
                 let indkey_attno = index.indexkeys[i];
-                if !index.nullsnotdistinct
+                // NULLS NOT DISTINCT leaves one row with a NULL; rows an outer join extends would join its group
+                // (PostgreSQL 819ff87)
+                if (!index.nullsnotdistinct || nullable[relid])
                     && !relids_is_member(indkey_attno, &run.root.rel(rel).notnullattnums)
                 {
                     index_check_ok = false;

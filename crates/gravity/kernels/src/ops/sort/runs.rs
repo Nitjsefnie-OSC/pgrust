@@ -1,5 +1,5 @@
 //! M3's sort run hosts (kernels host_abi/v4/m3.rs's sub-file, the exec v4/m3_sort.rs pattern): the resident seal, the
-//! var table copy, the sealed runs' merge (`RunShape`), road sort.keylane's radix and sort.natural's skip. Owner M3-HOSTS.
+//! var table copy, the sealed runs' merge (`RunShape`), the run order's index and sort.natural's skip. Owner M3-HOSTS.
 use crate::host_abi::SEALED;
 
 pub use super::raw::runs::{describe, sort_full_res, sort_full_res_var, sort_last_res, sort_last_res_var, sort_open_res, sort_open_res_top, sort_open_res_var, sort_open_res_var_top};
@@ -11,8 +11,8 @@ pub const RUN_SEALED: u8 = SEALED;
 /// down to its 4 KiB region granule), less a MiB for the run's header and trailer.
 pub const RESIDENT_MAX: u64 = u32::MAX as u64 - (1 << 20);
 
-/// `RUN_KEYLANE` in a run's `pad[2]` (road `sort.keylane`, the IR's): key 0's `(flags, word)` pair orders its rows by an
-/// LSD radix; ties on the pair take the full row compare.
+/// `RUN_KEYLANE` in a run's `pad[2]` (road `sort.keylane`, the IR's): key 0's `(flags, word)` pair is the whole key, so the
+/// run takes the packed words' order (raw/packed.rs) whatever they hold, never heads or a top's first `n`.
 pub const RUN_KEYLANE: u8 = 1;
 /// `RUN_ORDERED` in `pad[2]` (road `sort.natural`, the IR's): set at the run's first row, cleared at the first row out of
 /// order; a run that keeps it is not sorted.

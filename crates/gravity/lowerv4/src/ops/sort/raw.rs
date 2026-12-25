@@ -12,15 +12,16 @@ use gravity_abi::breaker::SortRun;
 use gravity_abi::ctx::{lane, Ctx, Lane};
 use gravity_abi::status::{unsupported, ERROR, UNSUPPORTED_SHAPE};
 use gravity_fn::arena::{Kind, OpArena};
-use gravity_kernels::host_abi::{self as h, cmp_rows, var_shape, RowCmp, SortSpec};
+use gravity_kernels::host_abi::{self as h, var_shape, RowCmp, SortSpec};
+use gravity_kernels::ops::sort::entries::order_span;
 
 /// Rows a closed group sorts through the stack scratch (`SPAN_ROWS` indexes, `SPAN_BYTES` of rows); a larger group allocates.
 const SPAN_ROWS: usize = 256;
 const SPAN_BYTES: usize = 16 << 10;
 
 gravity_abi::host! {
-    /// Rows `[from, to)` of sort run `run` ordered in place by the full row compare (`cmp_rows` over `nkey` keys and `spec`,
-    /// or a var row's `RowCmp` over its emit table `tbl`): a closed prefix group. A var column's slot (`[size u32, off u32]`,
+    /// Rows `[from, to)` of sort run `run` ordered in place by their `RowCmp` (`nkey` keys and `spec`, or a var row's
+    /// emit table `tbl`): a closed prefix group. A var column's slot (`[size u32, off u32]`,
     /// the copy `off` bytes past the slot; the slot offsets are the table's var section, `var_shape`) is re-pointed as its row
     /// moves. 0, or `ERROR` when a large group's scratch cannot be allocated or a collation compare fails (stashed).
     /// D3294: under the landing pad. A hosted key's comparator is the user's function (a PL body), whose unwinds (a memory
@@ -58,12 +59,12 @@ gravity_abi::host! {
         (0..n).for_each(|i| idx.add(i).write(i as u32));
         // SAFETY: `idx` holds `n` initialised u32s; `tmp` has `n * rb` writable bytes (the stack arrays, or the arena's carve)
         let tbl = tbl as usize as *const u32;
-        let rc = (!tbl.is_null()).then(|| RowCmp::of(tbl));
+        let rc = if tbl.is_null() { RowCmp::fixed(nkey as usize, SortSpec(spec)) } else { RowCmp::of(tbl) };
         let vars = if tbl.is_null() { None } else { var_shape(tbl) };
         let vars: &[u32] = vars.map_or(&[], |v| core::slice::from_raw_parts(v.slots, 2 * v.nvar));
-        let cmp = |a: *const u8, b: *const u8| rc.as_ref().map_or_else(|| cmp_rows(nkey as usize, SortSpec(spec), a, b), |c| c.cmp(a, b));
+        let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
         RowCmp::failed();
-        span(base, rb, core::slice::from_raw_parts_mut(idx, n), tmp, &cmp, vars);
+        span(base, rb, core::slice::from_raw_parts_mut(idx, n), tmp, &rc, vars);
         // group_core-0259 (`COUNT`): the sorted group's distinct rows, adjacent rows unequal under the same compare, plus one
         let row = |i: usize| base.add(i * rb) as *const u8;
         let d = if count { 1 + (1..n).filter(|&i| cmp(row(i - 1), row(i)) != Ordering::Equal).count() as i64 } else { 0 };
@@ -76,13 +77,12 @@ pub(crate) const COUNT: u64 = 1 << 32;
 
 /// `incsort_span`'s sort of the `idx.len()` rows at `base` (`idx`: `0..n` on entry) through `tmp` (`idx.len() * rb` writable
 /// bytes); `vars`: `(col, slot offset)` per var column.
-unsafe fn span(base: *mut u8, rb: usize, idx: &mut [u32], tmp: *mut u8, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, vars: &[u32]) {
+unsafe fn span(base: *mut u8, rb: usize, idx: &mut [u32], tmp: *mut u8, rc: &RowCmp, vars: &[u32]) {
     let n = idx.len();
     let row = |i: u32| base.add(i as usize * rb) as *const u8;
-    idx.sort_unstable_by(|&a, &b| match cmp(row(a), row(b)) {
-        Ordering::Equal => a.cmp(&b),
-        o => o,
-    });
+    if !order_span(rc, base, rb, idx) {
+        idx.sort_unstable_by(|&a, &b| rc.cmp(row(a), row(b)).then(a.cmp(&b)));
+    }
     if idx.iter().enumerate().all(|(i, &j)| j as usize == i) {
         return;
     }

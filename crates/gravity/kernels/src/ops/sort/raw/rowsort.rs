@@ -694,7 +694,8 @@ impl Head {
     }
 }
 impl RowCmp {
-    pub(crate) const fn fixed(nkey: usize, spec: SortSpec) -> RowCmp {
+    /// A fixed run's: `nkey` keys, their images in `spec`.
+    pub const fn fixed(nkey: usize, spec: SortSpec) -> RowCmp {
         RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
     }
 
@@ -753,6 +754,11 @@ impl RowCmp {
         CMP_ERR.with(|c| c.replace(false))
     }
 
+    /// Whether the sorts order by the images' total order (`Order::Images`).
+    pub(crate) fn total(&self) -> bool {
+        !self.exact && !self.lenient
+    }
+
     fn key(&self, k: usize) -> (usize, usize, bool) {
         match k {
             0..4 => self.spec.key(k),
@@ -805,8 +811,18 @@ impl RowCmp {
         Ordering::Equal
     }
 
-    /// `cmp` from key `k0` on (a head's tie: its key 0 decided equal).
-    unsafe fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
+    /// The keys, those past `ROWCMP_KEYS` too.
+    pub(crate) fn keys(&self) -> usize {
+        self.nkey
+    }
+
+    /// Whether key `k` (under `ROWCMP_KEYS`) compares an image where its words tie.
+    pub(crate) fn has_image(&self, k: usize) -> bool {
+        self.key(k).1 != 0
+    }
+
+    /// `cmp` from key `k0` on (the keys before it tie: a head's key 0, a packed word's).
+    pub(crate) unsafe fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
         for k in k0..self.nkey.min(ROWCMP_KEYS) {
             let (x, y) = (a as *const u64, b as *const u64);
             let (off, len, desc) = self.key(k);
@@ -968,7 +984,7 @@ fn stash_bytes(row_bytes: usize) -> usize {
 pub(crate) unsafe fn stash_of(own: *mut u8) -> *mut u8 {
     let m = &*(own as *const runmerge::RunMerge);
     let n = m.nruns as usize;
-    own.add(size_of::<runmerge::RunMerge>() + n * size_of::<runmerge::RunCur>() + ((n * 4 + 7) & !7) + n * m.buf as usize)
+    own.add(runmerge::fixed_bytes(n) + n * m.buf as usize)
 }
 /// The winner copied whole into the stash: `rb` bytes, or a var record's length word at `rec_off` when `rb` is 0.
 /// D1328: never past the stash's room (a record wider than it is a layout bug, raised by name, never a write past the region).
@@ -1417,7 +1433,7 @@ crate::contract::host! {
 }
 pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode: u64, i: u64, stream: u64) -> *const u8 {
     {
-        let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
+        let row_bytes = *tbl as usize;
         let row = if mode as i64 == SORT_MODE_MEM {
             let run = &*(own as *const SortRun);
             if i >= run.len as u64 {
@@ -1435,7 +1451,12 @@ pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode:
                 *hold = 0;
                 return if m.big_last != 0 { m.big_stash as *const u8 } else { stash };
             }
-            let var = var_shape(tbl);
+            // the table read once a merge, not once a row: `lay` zeroed the place, another table's reading is made again
+            let held = own.add(runmerge::fixed_bytes(m.nruns as usize) - size_of::<runmerge::EmitCmp>()) as *mut runmerge::EmitCmp;
+            if core::ptr::addr_of!((*held).tbl).read_unaligned() != tbl as u64 {
+                held.write_unaligned(runmerge::EmitCmp { tbl: tbl as u64, var: var_shape(tbl), cmp: RowCmp::of(tbl) });
+            }
+            let (var, rc) = (core::ptr::addr_of!((*held).var).read_unaligned(), core::ptr::addr_of!((*held).cmp).read_unaligned());
             let m = &*(own as *const runmerge::RunMerge);
             let room = (own as usize + m.region as usize).saturating_sub(stash as usize);
             STASH.with(|c| c.set((stash, if var.is_some() { 0 } else { row_bytes }, var.map_or(0, |v| v.rec_off), room)));
@@ -1449,8 +1470,7 @@ pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode:
                 big
             };
             CMP_ERR.with(|c| c.set(false));
-            let rc = RowCmp::of(tbl);
-            let cmp = |a: *const u8, b: *const u8| if var.is_some() { rc.cmp(a, b) } else { cmp_rows(nkey / 2, spec, a, b) };
+            let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
             if stream != 0 && spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
                 return ERROR as *const u8;
             }

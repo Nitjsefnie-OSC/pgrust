@@ -563,7 +563,8 @@ fn rel_supports_distinctness(run: &PlannerRun<'_>, rel: RelId) -> bool {
 }
 
 pub fn query_supports_distinctness(query: &Query<'_>) -> bool {
-    if query.hasTargetSRFs && query.distinctClause.is_nil() {
+    // SRFs break distinctness except with plain DISTINCT: DISTINCT ON may expand them after its Unique step.
+    if query.hasTargetSRFs && (query.distinctClause.is_nil() || query.hasDistinctOn) {
         return false;
     }
     !query.distinctClause.is_nil()
@@ -769,9 +770,12 @@ fn query_is_distinct_for_with_collations(
         Ok(true)
     };
 
-    // DISTINCT (including DISTINCT ON) proves uniqueness even with SRFs in
-    // the tlist.
-    if !query.distinctClause.is_nil() && all_match(&query.distinctClause)? {
+    // Plain DISTINCT proves uniqueness even with SRFs in the tlist, all of
+    // them DISTINCT columns; DISTINCT ON may expand others after its Unique step.
+    if !query.distinctClause.is_nil()
+        && !(query.hasTargetSRFs && query.hasDistinctOn)
+        && all_match(&query.distinctClause)?
+    {
         return Ok(true);
     }
     // A tlist SRF can duplicate rows after grouping.

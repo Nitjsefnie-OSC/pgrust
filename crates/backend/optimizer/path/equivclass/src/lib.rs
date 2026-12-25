@@ -1586,6 +1586,12 @@ fn reconsider_full_join_clause<'mcx>(
     } else {
         return Ok(false);
     };
+    // an operand that is not NULL on a null-extended row could give COALESCE the constant by itself (PostgreSQL ecfe3a4)
+    if !clauses::is_full_join_expr_null_preserving(leftvar)?
+        || !clauses::is_full_join_expr_null_preserving(rightvar)?
+    {
+        return Ok(false);
+    }
 
     for i in 0..run.root.eq_classes.len() {
         let cur_ec = EcId(i as u32);

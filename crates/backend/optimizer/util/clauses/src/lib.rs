@@ -16,6 +16,7 @@ pub use classify::{
     commute_op_expr, contain_agg_clause, contain_context_dependent_node, contain_exec_param, contain_exec_params,
     contain_leaked_vars, contain_mutable_functions, contain_mutable_functions_after_planning,
     contain_nonstrict_functions, contain_subplans, contain_volatile_functions,
+    is_full_join_expr_null_preserving,
     contain_volatile_functions_after_planning, contain_volatile_functions_not_nextval,
     contain_window_function, convert_saop_to_hashed_saop, expression_returns_set_rows,
     find_forced_null_var, find_forced_null_vars, find_nonnullable_rels, find_nonnullable_vars,

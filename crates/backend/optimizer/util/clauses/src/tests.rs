@@ -815,23 +815,23 @@ fn eval_const_case_arg_form() {
     );
 }
 
+fn coalesce<'mcx>(mcx: Mcx<'mcx>, args: &[Node<'mcx>]) -> Node<'mcx> {
+    Node::mk(
+        mcx,
+        types_nodes::primnodes::CoalesceExpr {
+            coalescetype: 23,
+            coalescecollid: 0,
+            args: NodeList::from_slice(mcx, args).unwrap(),
+            location: -1,
+        },
+    )
+    .unwrap()
+}
+
 #[test]
 fn eval_const_coalesce() {
     let ctx = cx();
     let mcx = ctx.mcx();
-
-    fn coalesce<'mcx>(mcx: Mcx<'mcx>, args: &[Node<'mcx>]) -> Node<'mcx> {
-        Node::mk(
-            mcx,
-            types_nodes::primnodes::CoalesceExpr {
-                coalescetype: 23,
-                coalescecollid: 0,
-                args: NodeList::from_slice(mcx, args).unwrap(),
-                location: -1,
-            },
-        )
-        .unwrap()
-    }
 
     // COALESCE(NULL, 42) -> 42.
     let e = coalesce(mcx, &[int4_const(mcx, None), int4_const(mcx, Some(42))]);
@@ -1469,4 +1469,22 @@ fn a_json_constructors_coercion_keeps_its_placeholder() {
     let when = folded.as_case_expr().unwrap().args.nth(0).as_case_when().unwrap();
     let coercion = when.expr.unwrap().as_json_constructor_expr().unwrap().coercion.unwrap();
     assert_eq!(coercion.node_tag(), NodeTag::T_CaseTestExpr);
+}
+
+// PostgreSQL ecfe3a4: COALESCE(left, right) = constant says something of one input only if the other's operand is NULL
+// on a null-extended row.
+#[test]
+fn full_join_operands_that_stay_null() {
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let var = |level| Node::mk_var(mcx, 1, 1, 23, -1, 0, level).unwrap();
+    let one = int4_const(mcx, Some(1));
+    let keeps = |n| is_full_join_expr_null_preserving(n).unwrap();
+    assert!(keeps(var(0)));
+    assert!(!keeps(var(1)), "an outer query's Var is no input of the join");
+    assert!(!keeps(one));
+    assert!(keeps(op_expr(mcx, 551, F_INT4PL, 23, &[var(0), one])));
+    assert!(keeps(coalesce(mcx, &[var(0), var(0)])));
+    assert!(!keeps(coalesce(mcx, &[var(0), one])));
+    assert!(contain_nonstrict_functions(coalesce(mcx, &[var(0), var(0)])).unwrap());
 }

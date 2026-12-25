@@ -361,11 +361,37 @@ pub fn is_parallel_safe(
     Ok(!cx.visit(node)?)
 }
 
-struct ContainNonstrict;
+/// With `join_input`, is_full_join_expr_null_preserving's walk: a level-zero Var or PlaceHolderVar is NULL on a
+/// null-extended row (`found_nullable`), and a COALESCE is NULL where all its arguments are.
+#[derive(Default)]
+struct ContainNonstrict {
+    join_input: bool,
+    found_nullable: bool,
+}
 
 impl<'mcx> NodeWalker<'mcx> for ContainNonstrict {
     fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
         match node.node_tag() {
+            NodeTag::T_Var if self.join_input => {
+                self.found_nullable |= node.as_var().unwrap().varlevelsup == 0;
+                return Ok(false);
+            }
+            // evaluated below the join: nulled whatever it holds
+            NodeTag::T_PlaceHolderVar
+                if self.join_input && node.as_place_holder_var().unwrap().phlevelsup == 0 =>
+            {
+                self.found_nullable = true;
+                return Ok(false);
+            }
+            NodeTag::T_CoalesceExpr if self.join_input => {
+                for arg in &node.as_coalesce_expr().unwrap().args {
+                    if !is_full_join_expr_null_preserving(arg)? {
+                        return Ok(true);
+                    }
+                }
+                self.found_nullable = true;
+                return Ok(false);
+            }
             NodeTag::T_Aggref
             | NodeTag::T_GroupingFunc
             | NodeTag::T_WindowFunc
@@ -429,7 +455,13 @@ impl<'mcx> NodeWalker<'mcx> for ContainNonstrict {
 }
 
 pub fn contain_nonstrict_functions(clause: Node<'_>) -> PgResult<bool> {
-    ContainNonstrict.visit(clause)
+    ContainNonstrict::default().visit(clause)
+}
+
+/// Whether an expression over one input of a FULL JOIN is NULL on a null-extended row (PostgreSQL ecfe3a4).
+pub fn is_full_join_expr_null_preserving(node: Node<'_>) -> PgResult<bool> {
+    let mut w = ContainNonstrict { join_input: true, found_nullable: false };
+    Ok(!w.visit(node)? && w.found_nullable)
 }
 
 struct ContainExecParam<'a> {

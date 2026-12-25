@@ -1608,18 +1608,15 @@ pub fn ReassignOwnedObjects<'mcx>(mcx: Mcx<'mcx>, stmt: &ReassignOwnedStmt<'_>) 
 
     let newrole = get_rolespec_oid(stmt.newrole, false)?;
 
-    if !adt_acl::has_privs_of_role(miscinit::GetUserId(), newrole)? {
-        return Err(err_detail(
-            "permission denied to reassign objects",
-            format!(
-                "Only roles with privileges of role \"{}\" may reassign objects to it.",
-                get_user_name_from_id(mcx, newrole)?
-            ),
-            ERRCODE_INSUFFICIENT_PRIVILEGE,
+    // check_can_set_role (acl.c), as ALTER ... OWNER TO: one must be able to become the new owner (CVE-2026-120146)
+    if !adt_acl::member_can_set_role(miscinit::GetUserId(), newrole)? {
+        return Err(Box::new(
+            PgError::error(format!("must be able to SET ROLE \"{}\"", get_user_name_from_id(mcx, newrole)?))
+                .with_sqlstate(ERRCODE_INSUFFICIENT_PRIVILEGE),
         ));
     }
 
-    pg_shdepend::shdepReassignOwned(mcx, &role_ids, newrole)
+    pg_shdepend::shdepReassignOwned(mcx, &role_ids, newrole, have_createdb_privilege()?)
 }
 
 fn role_spec_refs<'mcx, 'a>(

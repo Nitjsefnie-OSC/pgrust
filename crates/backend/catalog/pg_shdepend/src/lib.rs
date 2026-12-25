@@ -12,7 +12,8 @@ use types_core::{
     NAMESPACE_RELATION_ID, RELATION_RELATION_ID, TABLE_SPACE_RELATION_ID,
 };
 use types_error::{
-    PgError, PgResult, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_UNDEFINED_OBJECT,
+    PgError, PgResult, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_UNDEFINED_OBJECT,
 };
 use types_rel::{
     AccessExclusiveLock, AccessShareLock, Relation, RowExclusiveLock, LOCKMODE,
@@ -1136,7 +1137,8 @@ const TSConfigRelationId: Oid = 3602;
 const TSDictionaryRelationId: Oid = 3600;
 const DefaultAclRelationId: Oid = 826;
 
-pub fn shdepReassignOwned<'mcx>(mcx: Mcx<'mcx>, roleids: &[Oid], newrole: Oid) -> PgResult<()> {
+/// `createdb`: the user has the CREATEDB privilege, which a database's new owner takes (CVE-2026-120146).
+pub fn shdepReassignOwned<'mcx>(mcx: Mcx<'mcx>, roleids: &[Oid], newrole: Oid, createdb: bool) -> PgResult<()> {
     let sdepRel = table::table_open(mcx, catalog::SharedDependRelationId, RowExclusiveLock)?;
     let desc = sdepRel.descr();
     let myDatabaseId = init_small::globals::MyDatabaseId();
@@ -1175,6 +1177,13 @@ pub fn shdepReassignOwned<'mcx>(mcx: Mcx<'mcx>, roleids: &[Oid], newrole: Oid) -
             // C runs each callee under a short-lived AllocSet purely to bound
             // leakage across many objects; allocation lifetime only, elided.
             match form.deptype as u8 {
+                b'o' if form.classid == DATABASE_RELATION_ID && roleid != newrole && !createdb => {
+                    // AlterDatabaseOwner's check
+                    return Err(Box::new(
+                        PgError::error("permission denied to change owner of database")
+                            .with_sqlstate(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                    ));
+                }
                 b'o' => shdepReassignOwned_Owner(mcx, &form, newrole)?,
                 b'i' => {
                     replace_role_in_init_priv::call(

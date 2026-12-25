@@ -2892,6 +2892,50 @@ fn constant_spans_match_the_incumbent() {
     assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
 
+/// The leaf hosts (`emit::host::leaf`): `texteq` / `textne` under the default and the C collation and `numeric_float8`,
+/// over images with a long header and with a short one at an even and an odd address, NULLs, texts that differ in length
+/// or in one byte, and numerics on both sides of the one-operation road: values and errors, through the four evaluators.
+#[test]
+fn leaf_hosts_match_the_incumbent() {
+    // the payload behind a 4-byte header, then behind a short one at each parity
+    let images = |payload: &[u8]| -> [Word; 3] {
+        let at = |lead: usize, head: &[u8]| {
+            let words: &'static mut [u64] = Box::leak(vec![0u64; (lead + head.len() + payload.len()).div_ceil(8) + 1].into_boxed_slice());
+            // SAFETY: the words' bytes, more than `lead + head + payload` of them
+            let b = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
+            b[lead..lead + head.len()].copy_from_slice(head);
+            b[lead + head.len()..][..payload.len()].copy_from_slice(payload);
+            Some(b[lead..].as_ptr() as u64)
+        };
+        let short = [((payload.len() as u8 + 1) << 1) | 1];
+        [at(0, &((payload.len() as u32 + 4) << 2).to_le_bytes()), at(0, &short), at(1, &short)]
+    };
+    let mut texts: Vec<Word> = ["", "a", "unknown", "unknowm", "unknown ", "<synthetic>", "a text of more than sixteen bytes", "a text of more than sixteen bytez"].iter().flat_map(|s| images(s.as_bytes())).collect();
+    texts.push(None);
+    let pairs: Vec<Vec<Word>> = texts.iter().flat_map(|&a| texts.iter().map(move |&b| vec![a, b])).collect();
+    let mut numbers: Vec<Vec<Word>> = vec![vec![None]];
+    for n in ["0", "1", "-1", "0.5", "12.345678", "-0.000001", "9007199254740993", "12345678901234567890.123456789", "1e22", "1e23", "-1e-30", "1e300", "1e400", "NaN", "Infinity", "-Infinity", "0.1000000000000000055511151231257827"] {
+        let img = adt_numeric::io::numeric_in_bytes(n.as_bytes(), -1, None).unwrap().unwrap();
+        numbers.extend(images(&img.as_bytes()[4..]).into_iter().map(|w| vec![w]));
+    }
+    let mut cases = vec![tc("numeric_float8", &[NUMERICOID], &numbers, FLOAT8OID, |m| funcexpr(m, 1746, FLOAT8OID, 0, &[scan_var(m, 1, NUMERICOID)]))];
+    for coll in [100, 950] {
+        for f in [67, 157] {
+            cases.push(tc(leak(format!("{f} under {coll}")), &[TEXTOID, TEXTOID], &pairs, BOOLOID, move |m| opexpr(m, f, BOOLOID, coll, &[scan_var(m, 1, TEXTOID), scan_var(m, 2, TEXTOID)])));
+        }
+    }
+    let mut bad = Vec::new();
+    for c in &cases {
+        let r = run_case(c);
+        for i in 0..c.rows.len() {
+            if !(r.incumbent[i] == r.interp[i] && r.incumbent[i] == r.tpde[i] && r.eval[i] == r.incumbent[i]) {
+                bad.push(format!("{} row {i}: eval {:?} incumbent {:?} interp {:?} tpde {:?}", c.name, r.eval[i], r.incumbent[i], r.interp[i], r.tpde[i]));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+}
+
 /// The sqlstate in the status word (lane one-refuser): a raising row's mask names the incumbent's
 /// sqlstate and message, byte for byte, through every evaluator.
 #[test]

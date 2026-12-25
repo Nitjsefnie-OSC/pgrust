@@ -837,6 +837,18 @@ pub fn numeric_float8(num: Num<'_>) -> PgResult<f64> {
     crate::float_cast::with_numeric_text(num, |s| adt_float::float8in(s, None))
 }
 
+/// `numeric_float8` of a payload at an even address where its digits decide the value in one operation; `None`: a special
+/// value, a payload shorter than its header, or digits `numeric_float8` parses as text.
+#[inline]
+pub fn numeric_float8_exact(payload: &[u8]) -> Option<f64> {
+    let head = u16::from_ne_bytes([*payload.first()?, *payload.get(1)?]);
+    if payload.len() < 4 && head & 0x8000 == 0 {
+        return None;
+    }
+    let num = Num::from_payload(payload);
+    if num.is_special() { None } else { crate::float_cast::float8_exact(num) }
+}
+
 pub fn numeric_float4(num: Num<'_>) -> PgResult<f32> {
     if num.is_special() {
         return Ok(if num.is_pinf() {

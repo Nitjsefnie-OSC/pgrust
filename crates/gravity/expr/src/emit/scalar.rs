@@ -867,6 +867,27 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
             self.b.br(l_call, &[]);
         }
         self.b.switch_to(l_call);
+        if let Some(leaf) = host::leaf(call) {
+            let tmp = self.b.declare_stack_slot(8, 8);
+            let out = self.b.stack_addr(tmp);
+            let m = self.row.scratch;
+            let (mut params, mut vals) = (mcx::reserved_in(args.len() + 1, m), mcx::reserved_in(args.len() + 1, m));
+            for a in args {
+                params.push_in(Type::I64);
+                vals.push_in(a.value);
+            }
+            params.push_in(Type::Ptr);
+            vals.push_in(out);
+            let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
+            let h = self.b.declare_host_once(leaf.name, &params, Some(Type::I64), leaf.addr, quiet);
+            let status = self.b.call_host(h, &vals, Some(Type::I64)).unwrap();
+            let hit = self.b.icmp(IntCond::Eq, status, z);
+            let value = self.b.load(Type::I64, out, 0);
+            let l_miss = self.b.create_block(&[]);
+            let t = self.t;
+            self.b.cond_br(hit, (l_join, &[value, t, z]), (l_miss, &[]));
+            self.b.switch_to(l_miss);
+        }
         for (i, a) in args.iter().enumerate() {
             self.b.store(cell, CELL_ARGS + (i * 8) as i32, a.value);
             if !strict {

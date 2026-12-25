@@ -1639,4 +1639,12 @@ pub fn init_seams() {
     if !miscinit_seams::has_rolreplication::is_installed() {
         miscinit_seams::has_rolreplication::set(has_rolreplication);
     }
+    // Syntax only, as for the other quoted lists: the plugins need not exist.
+    guc_tables::hooks::check_output_plugin_libraries.install(|newval, _extra, _source| {
+        let ok = pg_string::split_guc_list(newval.as_deref().unwrap_or(""), b',').is_ok();
+        if !ok {
+            guc_seams::guc_check_errdetail::call("List syntax is invalid.".to_string());
+        }
+        Ok(ok)
+    });
 }

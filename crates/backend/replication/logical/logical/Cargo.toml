@@ -36,4 +36,5 @@ superuser = { path = "../../../utils/misc/superuser" }
 cache_syscache = { path = "../../../utils/cache/cache_syscache" }
 miscinit_seams = { path = "../../../utils/init/miscinit_seams" }
 guc_tables = { path = "../../../utils/misc/guc_tables" }
+guc_seams = { path = "../../../utils/misc/guc_seams" }
 pg_string = { path = "../../../../common/string" }

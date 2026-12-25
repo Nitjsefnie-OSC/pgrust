@@ -3276,6 +3276,7 @@ fn eval_field_select(
             ::types_core::InvalidOid,
         )
     };
+    ::heaptuple::check_row_shape(&tuple, tupdesc)?;
     let mut isnull = false;
     // SAFETY: fieldnum validated against the tuple's descriptor above.
     let v = unsafe { ::types_tuple::heap_getattr(&tuple, fieldnum as i32, tupdesc, &mut isnull) };
@@ -3327,6 +3328,7 @@ fn eval_convert_rowtype(
             let mut innulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, innatts)?;
             invalues.resize(innatts, Datum::null());
             innulls.resize(innatts, true);
+            ::heaptuple::check_row_shape(&tuple, &indesc)?;
             ::types_tuple::heap_deform_tuple(&tuple, &indesc, &mut invalues, &mut innulls);
             let outnatts = outdesc.natts as usize;
             let mut outvalues: ::mcx::PgVec<'_, Datum> =
@@ -3423,6 +3425,7 @@ fn eval_field_store_deform(
     let mut nulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, n)?;
     values.resize(n, Datum::null());
     nulls.resize(n, true);
+    ::heaptuple::check_row_shape(&tuple, desc)?;
     ::types_tuple::heap_deform_tuple(&tuple, desc, &mut values, &mut nulls);
     core::mem::forget(tuple);
     for (i, c) in columns.iter_mut().enumerate() {

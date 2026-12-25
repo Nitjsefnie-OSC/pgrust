@@ -326,7 +326,7 @@ fn fs_run(a: &[Arg], region: &mut Region) -> PgResult<NullableDatum> {
         nls.fill(true);
     } else {
         let img = crate::views::image_view(Datum::from_i64(a[2].v()), -1, region)?;
-        crate::nodes::tuple::deform(img.ptr, desc, vals, nls);
+        crate::nodes::tuple::deform(img.ptr, desc, vals, nls)?;
     }
     if ctl & FS_STORE == 0 {
         // the field as stored so far, for a new value that reads it (C: CaseTest over `values[fieldnum - 1]`)

@@ -1062,7 +1062,7 @@ impl WriteHost {
                     return self.row_end(mcx, heap, n, Outcome::Done);
                 }
                 let tid = if tableam_vocab::TableAm::of(heap) == Some(tableam_vocab::TableAm::Heap) {
-                    let mut tup = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
+                    let mut tup = heaptuple::heap_form_row(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
                     heapam::heap_insert(heap, tup.as_tuple_mut(), self.cid, 0, None)?;
                     self.sys.from_tuple(tup.as_tuple(), heap.rd_id);
                     tup.as_tuple().t_self
@@ -1108,7 +1108,7 @@ impl WriteHost {
                 let mut lockmode = LockTupleMode::LockTupleNoKeyExclusive;
                 let mut update_indexes = TU_UpdateIndexes::TU_None;
                 let (r, tup) = if heap_rel(heap) {
-                    let mut tup = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
+                    let mut tup = heaptuple::heap_form_row(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
                     let r = heapam::heap_update(heap, &otid, tup.as_tuple_mut(), self.cid, self.crosscheck.as_deref(), true, tmfd, &mut lockmode, &mut update_indexes)?;
                     (r, Some(tup))
                 } else {

@@ -1929,8 +1929,8 @@ oid	name	class	tier	family	status	reason	ported
 3152	pg_stat_get_db_deadlocks	byval->byval	C	-	fmgr	context: session/transaction state (pg_stat_get_db_deadlocks)	ported
 3153	array_to_json	img->img	C	-	fmgr	context: catalog (adt_json::tojson::array_to_json_internal -> lsyscache)	ported
 3154	array_to_json_pretty	img/byval->img	C	-	fmgr	context: catalog (adt_json::tojson::array_to_json_internal -> lsyscache)	ported
-3155	row_to_json	img->img	C	-	fmgr	context: catalog (adt_json::tojson::composite_to_json -> typcache_seams)	ported
-3156	row_to_json_pretty	img/byval->img	C	-	fmgr	context: catalog (adt_json::tojson::composite_to_json -> typcache_seams)	ported
+3155	row_to_json	img->img	C	-	fmgr	context: catalog (adt_json::tojson::composite_to_json -> heaptuple)	ported
+3156	row_to_json_pretty	img/byval->img	C	-	fmgr	context: catalog (adt_json::tojson::composite_to_json -> heaptuple)	ported
 3157	numeric_support	x->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 3158	varbit_support	x->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 3159	pg_get_viewdef_wrap	byval/byval->view	C	-	fmgr	context: session/transaction state (pg_get_viewdef)	ported

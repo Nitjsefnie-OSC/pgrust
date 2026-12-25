@@ -61,13 +61,13 @@ impl HeldRows {
 
     /// One row; its place where it could not wait. Its index entries are pushed next, then `settle`.
     pub(crate) fn push(&mut self, heap: &Relation<'static>, values: &[Datum], nulls: &[bool]) -> PgResult<Option<ItemPointerData>> {
-        let mut formed = heaptuple::heap_form_tuple(cache_mcx(&self.images), &heap.rd_att, values, nulls)?;
+        let mut formed = heaptuple::heap_form_row(cache_mcx(&self.images), &heap.rd_att, values, nulls)?;
         let queue = self.triggers.is_some() && self.checks.as_mut().is_none_or(|c| c.iter_mut().fold(false, |any, (a, seen)| !nulls[*a] && fresh(seen, values[*a].as_u64()) || any));
         if heapam::heap_wants_toast(heap, formed.as_tuple()) {
             if !self.tuples.is_empty() {
                 drop(formed); // the rows' way into the heap resets the images' context
                 self.place(heap)?;
-                formed = heaptuple::heap_form_tuple(cache_mcx(&self.images), &heap.rd_att, values, nulls)?;
+                formed = heaptuple::heap_form_row(cache_mcx(&self.images), &heap.rd_att, values, nulls)?;
             }
             heapam::heap_insert(heap, formed.as_tuple_mut(), self.cid, 0, None)?;
             let tid = formed.as_tuple().t_self;

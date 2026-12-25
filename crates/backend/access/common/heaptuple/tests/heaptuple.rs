@@ -811,3 +811,65 @@ fn form_plan_gates() {
     dropped.attisdropped = true;
     assert!(MinimalFormPlan::try_new(&make_desc(mcx, &[dropped])).is_none());
 }
+
+// CVE-2026-6460: a composite datum is not read with a descriptor whose columns differ from its own.
+#[test]
+fn row_shape_checks() {
+    const TYP: u32 = 700_001;
+    let ctx = MemoryContext::new("shape");
+    let mcx = ctx.mcx();
+    // (atttypid, attlen, attbyval, dropped); int4 23, text 25, oid 26, float8 701
+    let desc = |typ: u32, cols: &[(u32, i16, bool, bool)]| {
+        let compact: Vec<_> = cols
+            .iter()
+            .map(|&(_, len, byval, dropped)| CompactAttribute { attisdropped: dropped, ..attr(len, byval, 4) })
+            .collect();
+        let mut d = make_desc(mcx, &compact);
+        d.tdtypeid = typ;
+        for (a, &(typid, len, _, dropped)) in d.attrs.iter_mut().zip(cols) {
+            (a.atttypid, a.attlen, a.attisdropped) = (if dropped { 0 } else { typid }, len, dropped);
+            a.attalign = b'i' as i8;
+        }
+        d
+    };
+    let (int4, text) = ((23, 4, true, false), (25, -1, false, false));
+    let gone = |c: (u32, i16, bool, bool)| (0, c.1, c.2, true);
+    let form = |d: &TupleDescData<'_>| {
+        let n = d.natts as usize;
+        heap_form_tuple(mcx, d, &vec![Datum::from_i32(7); n], &vec![false; n]).unwrap()
+    };
+    let ok = |t: &HeapTuple<'_>, d: &TupleDescData<'_>| check_row_shape(t.as_tuple(), d).is_ok();
+
+    let ints = desc(TYP, &[int4, int4]);
+    let t = form(&ints);
+    assert!(ok(&t, &ints));
+    // a column added or dropped since is fine, another type at its place is not
+    assert!(ok(&t, &desc(TYP, &[int4, int4, text])));
+    assert!(ok(&t, &desc(TYP, &[int4, gone(int4)])));
+    let e = check_row_shape(t.as_tuple(), &desc(TYP, &[int4, text])).unwrap_err();
+    assert_eq!(e.sqlstate(), ERRCODE_DATUM_VERSION_MISMATCH);
+    assert!(!ok(&t, &desc(TYP, &[text, gone(int4)])));
+    // an added column whose ALTER was rolled back, read by the descriptor from before it
+    assert!(ok(&form(&desc(TYP, &[int4, int4, int4])), &ints));
+    // a record's descriptor never changes
+    assert!(ok(&t, &desc(2249, &[int4, text])));
+
+    // a datum from a table of an earlier server has no stamp: read, unless an ALTER here made the type
+    let old = desc(TYP + 1, &[int4, int4]);
+    let stored = heap_form_row(mcx, &old, &[Datum::from_i32(7); 2], &[false; 2]).unwrap();
+    assert!(ok(&stored, &old));
+    let altered = desc(TYP + 1, &[int4, (26, 4, true, false)]);
+    assert!(ok(&stored, &altered));
+    note_altered_rowtype(&old, &altered);
+    assert!(!ok(&stored, &altered));
+    assert!(ok(&stored, &old), "the ALTER was rolled back");
+    let then_dropped = desc(TYP + 1, &[gone(int4), (26, 4, true, false)]);
+    note_altered_rowtype(&altered, &then_dropped);
+    assert!(!ok(&stored, &then_dropped));
+    assert!(ok(&form(&altered), &altered));
+    assert!(ok(&form(&altered), &then_dropped));
+    // a DROP COLUMN alone marks nothing
+    let dropped = desc(TYP + 2, &[int4, gone(int4)]);
+    note_altered_rowtype(&desc(TYP + 2, &[int4, int4]), &dropped);
+    assert!(ok(&stored, &dropped));
+}

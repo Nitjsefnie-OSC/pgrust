@@ -63,6 +63,19 @@ pub fn heap_form_tuple<'mcx>(
     values: &[Datum],
     isnull: &[bool],
 ) -> PgResult<HeapTuple<'mcx>> {
+    let mut tuple = heap_form_row(mcx, tupleDescriptor, values, isnull)?;
+    crate::stamp_row_shape(tuple.as_tuple_mut().t_data_mut(), tupleDescriptor);
+    Ok(tuple)
+}
+
+/// `heap_form_tuple` of a table's row, no composite datum: its shape is not stamped
+/// (`heap_copy_tuple_as_datum` does it when the row becomes one).
+pub fn heap_form_row<'mcx>(
+    mcx: Mcx<'mcx>,
+    tupleDescriptor: &TupleDescData<'_>,
+    values: &[Datum],
+    isnull: &[bool],
+) -> PgResult<HeapTuple<'mcx>> {
     let natts = tupleDescriptor.natts as usize;
     if natts > MaxTupleAttributeNumber as usize {
         return Err(too_many_columns(natts));
@@ -243,6 +256,7 @@ pub fn heap_copy_tuple_as_datum<'mcx>(
         td.set_datum_length(tuple.t_len);
         td.set_type_id(tupleDesc.tdtypeid);
         td.set_typmod(tupleDesc.tdtypmod);
+        crate::stamp_row_shape(td, tupleDesc);
     }
     Ok(Datum::from_usize(image.as_ptr() as usize))
 }
@@ -543,6 +557,7 @@ pub fn heap_expand_tuple<'mcx>(
         td.set_type_id(tupleDesc.tdtypeid);
         td.set_typmod(tupleDesc.tdtypmod);
         ItemPointerSetInvalid(&mut td.t_ctid);
+        crate::stamp_row_shape(td, tupleDesc);
 
         expand_fill_tail(
             &plan,

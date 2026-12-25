@@ -787,6 +787,7 @@ fn populate_record<'c>(
                 InvalidOid,
             )
         };
+        heaptuple::check_row_shape(&tuple, tupdesc)?;
         types_tuple::heap_deform_tuple(&tuple, tupdesc, values, nulls);
     } else {
         for i in 0..ncolumns {
@@ -1591,6 +1592,7 @@ fn populate_recordset_record(
                 InvalidOid,
             )
         };
+        heaptuple::check_row_shape(&tuple, tupdesc)?;
         types_tuple::heap_deform_tuple(&tuple, tupdesc, &mut values, &mut nulls);
     }
     if is_composite_domain {

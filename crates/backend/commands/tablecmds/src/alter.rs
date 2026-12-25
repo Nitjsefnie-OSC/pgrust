@@ -1967,6 +1967,12 @@ fn ATRewriteCatalogs<'mcx>(
             tabidx += 1;
         }
     }
+    // a composite datum formed before a column's type changed is refused from here on (CVE-2026-6460)
+    for tab in wqueue.iter().filter(|t| ![InvalidOid, types_core::catalog::RECORDOID].contains(&t.old_desc.tdtypeid)) {
+        let rel = relation_seams::relation_open::call(mcx, tab.relid, NoLock)?;
+        heaptuple::note_altered_rowtype(&tab.old_desc, rel.descr());
+        rel.close(NoLock)?;
+    }
     // AlterTableCreateToastTable: a no-op when a toast table already exists
     // or none is needed; opened with the statement lockmode (the AEL open in
     // NewRelationCreateToastTable blocked SUE-level VALIDATE behind writers);

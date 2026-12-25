@@ -5639,6 +5639,7 @@ impl<'a> Estate<'a> {
                 types_core::InvalidOid,
             )
         };
+        heaptuple::check_row_shape(&htd, &tupdesc)?;
         types_tuple::heap_deform_tuple(&htd, &tupdesc, &mut values, &mut nulls);
         let sys = std::rc::Rc::new(RecSysAttrs::from_tuple(&htd));
         Ok((desc, std::rc::Rc::new(tupdesc), values, nulls, sys))

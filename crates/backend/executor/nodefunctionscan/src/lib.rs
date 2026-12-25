@@ -930,6 +930,8 @@ fn put_composite_row<'mcx>(
             ::types_core::InvalidOid,
         )
     };
+    // the store keeps no rowtype: past here the row is read by `set_desc`
+    exectuples::check_row_shape(&tuple, set_desc.as_ref().expect("set above"))?;
     store.put_heap_tuple(&tuple)
 }
 

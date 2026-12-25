@@ -119,6 +119,7 @@ pub fn fc_hstore_from_record(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo)
     let mut nulls: PgVec<'_, bool> = vec_from_elem_in(mcx, true, ncolumns);
     if let Some(ra) = &rec {
         let tuple = control_tuple(ra.rec);
+        heaptuple::check_row_shape(&tuple, &tupdesc)?;
         types_tuple::heap_deform_tuple(&tuple, &tupdesc, &mut values, &mut nulls);
     }
 
@@ -202,6 +203,7 @@ pub fn fc_hstore_populate_record(
     let mut nulls: PgVec<'_, bool> = vec_from_elem_in(mcx, true, ncolumns);
     if let Some(ra) = &rec {
         let tuple = control_tuple(ra.rec);
+        heaptuple::check_row_shape(&tuple, &tupdesc)?;
         types_tuple::heap_deform_tuple(&tuple, &tupdesc, &mut values, &mut nulls);
     }
 

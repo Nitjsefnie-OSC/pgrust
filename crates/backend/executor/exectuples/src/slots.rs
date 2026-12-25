@@ -5,7 +5,7 @@ use core::ptr::NonNull;
 use ::datum::Datum;
 use ::heaptuple::{
     heap_copy_minimal_tuple, heap_copy_tuple_as_datum, heap_copytuple, heap_form_minimal_tuple,
-    heap_form_minimal_tuple_planned, heap_form_tuple, heap_tuple_from_minimal_tuple,
+    heap_form_minimal_tuple_planned, heap_form_row, heap_tuple_from_minimal_tuple,
     minimal_tuple_from_heap_tuple, HeapTuple, MinimalFormPlan, MinimalTuple,
 };
 use ::mcx::{vec_with_capacity_in, Allocator, Mcx, PgVec};
@@ -692,7 +692,7 @@ fn heap_materialize<'mcx>(h: &mut HeapTupleTableSlot<'mcx>, mcx: Mcx<'mcx>) -> P
                 .tts_tupleDescriptor
                 .as_ref()
                 .expect("materialize without descriptor");
-            heap_form_tuple(mcx, desc, &h.base.tts_values, &h.base.tts_isnull)?
+            heap_form_row(mcx, desc, &h.base.tts_values, &h.base.tts_isnull)?
         }
         Some(t) => heap_copytuple(mcx, t)?,
     };
@@ -749,7 +749,7 @@ fn buffer_materialize<'mcx>(
                 .tts_tupleDescriptor
                 .as_ref()
                 .expect("materialize without descriptor");
-            let new = heap_form_tuple(mcx, desc, &b.base.base.tts_values, &b.base.base.tts_isnull)?;
+            let new = heap_form_row(mcx, desc, &b.base.base.tts_values, &b.base.base.tts_isnull)?;
             let (new, image_mcx) = forget_heap(new);
             b.base.tuple = Some(new);
             image_mcx
@@ -824,7 +824,7 @@ pub fn exec_copy_slot_heap_tuple<'mcx, 'out>(
                 .tts_tupleDescriptor
                 .as_ref()
                 .expect("copy without descriptor");
-            heap_form_tuple(out_mcx, desc, &v.base.tts_values, &v.base.tts_isnull)
+            heap_form_row(out_mcx, desc, &v.base.tts_values, &v.base.tts_isnull)
         }
         // A tuple-typed slot holding only deformed values (a virtual store
         // into a Heap/Minimal slot: Agg output, projections) is formed
@@ -837,7 +837,7 @@ pub fn exec_copy_slot_heap_tuple<'mcx, 'out>(
             Some(t) => heap_copytuple(out_mcx, t),
             None => {
                 let desc = h.base.tts_tupleDescriptor.as_ref().expect("copy without descriptor");
-                heap_form_tuple(out_mcx, desc, &h.base.tts_values, &h.base.tts_isnull)
+                heap_form_row(out_mcx, desc, &h.base.tts_values, &h.base.tts_isnull)
             }
         },
         SlotData::BufferHeap(b) => match b.base.tuple.as_ref() {
@@ -845,7 +845,7 @@ pub fn exec_copy_slot_heap_tuple<'mcx, 'out>(
             None => {
                 let base = &b.base.base;
                 let desc = base.tts_tupleDescriptor.as_ref().expect("copy without descriptor");
-                heap_form_tuple(out_mcx, desc, &base.tts_values, &base.tts_isnull)
+                heap_form_row(out_mcx, desc, &base.tts_values, &base.tts_isnull)
             }
         },
         SlotData::Minimal(m) => match m.mintuple {
@@ -853,7 +853,7 @@ pub fn exec_copy_slot_heap_tuple<'mcx, 'out>(
             Some(p) => heap_tuple_from_minimal_tuple(out_mcx, unsafe { minimal_bytes(p) }),
             None => {
                 let desc = m.base.tts_tupleDescriptor.as_ref().expect("copy without descriptor");
-                heap_form_tuple(out_mcx, desc, &m.base.tts_values, &m.base.tts_isnull)
+                heap_form_row(out_mcx, desc, &m.base.tts_values, &m.base.tts_isnull)
             }
         },
     }
@@ -1220,6 +1220,7 @@ pub unsafe fn exec_store_heap_tuple_datum<'mcx>(
     let desc = tts_tupleDescriptor
         .as_ref()
         .expect("ExecStoreHeapTupleDatum without descriptor");
+    heaptuple::check_row_shape(&tuple, desc)?;
     heap_deform_tuple(&tuple, desc, tts_values, tts_isnull);
     exec_store_virtual_tuple(slot);
     Ok(())

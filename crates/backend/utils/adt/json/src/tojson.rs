@@ -484,6 +484,7 @@ pub fn composite_to_json(
     values.resize(natts, Datum::null());
     let mut isnull: PgVec<'_, bool> = mcx::vec_with_capacity_in(mcx, natts)?;
     isnull.resize(natts, true);
+    heaptuple::check_row_shape(&tuple, &tupdesc)?;
     types_tuple::getattr::heap_deform_tuple(&tuple, &tupdesc, &mut values, &mut isnull);
 
     result.append_byte(b'{')?;

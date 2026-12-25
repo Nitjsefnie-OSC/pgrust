@@ -7,9 +7,11 @@ extern crate alloc;
 mod fill;
 mod form;
 mod plan;
+mod shape;
 mod tuple;
 
 pub use fill::*;
 pub use form::*;
 pub use plan::*;
+pub use shape::*;
 pub use tuple::*;

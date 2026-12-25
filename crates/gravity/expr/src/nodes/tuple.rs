@@ -118,7 +118,11 @@ pub fn field_of(img: *const u8, fieldnum: i16, typ: Oid, known: Option<&TupleDes
         return Err(system_column(fieldnum));
     }
     if let Some(desc) = known.filter(|d| d.tdtypeid == hdr.type_id() && d.tdtypmod == hdr.typmod()) {
-        return field_in(img, fieldnum, typ, desc);
+        // a row formed after DDL inside the statement is read by the rowtype as it is now
+        match field_in(img, fieldnum, typ, desc) {
+            Err(e) if e.sqlstate() == heaptuple::ERRCODE_DATUM_VERSION_MISMATCH => {}
+            r => return r,
+        }
     }
     with_scratch(|mcx| {
         let desc = typcache::lookup_rowtype_tupdesc_copy(mcx, hdr.type_id(), hdr.typmod())?;
@@ -137,11 +141,11 @@ fn field_in(img: *const u8, fieldnum: i16, typ: Oid, desc: &TupleDescData<'_>) -
     if typ != att.atttypid {
         return Err(wrong_type(fieldnum, att.atttypid, typ));
     }
-    let tuple = tuple_over(img);
+    let tuple = core::mem::ManuallyDrop::new(tuple_over(img));
+    heaptuple::check_row_shape(&tuple, desc)?;
     let mut isnull = false;
     // SAFETY: `fieldnum` was validated against the descriptor above.
     let value = unsafe { types_tuple::heap_getattr(&tuple, fieldnum as i32, desc, &mut isnull) };
-    core::mem::forget(tuple);
     Ok(NullableDatum { value, isnull })
 }
 
@@ -181,10 +185,11 @@ pub(crate) fn form(desc: &TupleDescData<'_>, values: &[Datum], nulls: &[bool], r
 }
 
 /// Deform a composite image into `values` / `nulls`.
-pub(crate) fn deform(img: *const u8, desc: &TupleDescData<'_>, values: &mut [Datum], nulls: &mut [bool]) {
-    let tuple = tuple_over(img);
+pub(crate) fn deform(img: *const u8, desc: &TupleDescData<'_>, values: &mut [Datum], nulls: &mut [bool]) -> PgResult<()> {
+    let tuple = core::mem::ManuallyDrop::new(tuple_over(img));
+    heaptuple::check_row_shape(&tuple, desc)?;
     types_tuple::heap_deform_tuple(&tuple, desc, values, nulls);
-    core::mem::forget(tuple);
+    Ok(())
 }
 
 pub fn compile_whole_row(b: &mut Builder<'_, '_>, src: Source, typ: Oid) -> CompileResult<NodeId> {
@@ -297,7 +302,7 @@ pub fn eval_field_store(p: &Prog<'_, '_>, st: &mut St<'_>, n: &FieldStore, cx: &
         nls.fill(true);
     } else {
         let img = image_view(v.value, -1, cx.region)?;
-        deform(img.ptr, st.descs[n.desc as usize].desc.as_ref().unwrap(), vals, nls);
+        deform(img.ptr, st.descs[n.desc as usize].desc.as_ref().unwrap(), vals, nls)?;
     }
     for i in 0..n.newvals.len as usize {
         let f = p.oids[n.fieldnums as usize + i] as usize - 1;
@@ -560,7 +565,7 @@ pub(crate) fn convert_image(img: *const u8, ind: Option<&TupleDescData<'static>>
         return Ok(NullableDatum::value(d));
     };
     let (invals, innls) = row_cells(region, ind.natts as usize)?;
-    deform(img, ind, invals, innls);
+    deform(img, ind, invals, innls)?;
     let outn = outd.natts as usize;
     let (outvals, outnls) = row_cells(region, outn)?;
     for i in 0..outn {

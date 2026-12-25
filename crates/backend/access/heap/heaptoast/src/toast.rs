@@ -288,6 +288,7 @@ pub fn toast_flatten_tuple_to_datum<'mcx>(
         hdr.set_datum_length(new_tuple_len as u32);
         hdr.set_type_id(tuple_desc.tdtypeid);
         hdr.set_typmod(tuple_desc.tdtypmod);
+        heaptuple::stamp_row_shape(hdr, tuple_desc);
     }
 
     let image = result.as_tuple_mut().t_data_mut() as *mut _ as *mut u8;

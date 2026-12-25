@@ -2002,6 +2002,7 @@ pub fn ExecuteCallStmt<'mcx>(
         let natts = retdesc.natts as usize;
         let mut values = mcx::vec_from_elem_in(mcx, datum::Datum::null(), natts);
         let mut nulls = mcx::vec_from_elem_in(mcx, true, natts);
+        heaptuple::check_row_shape(&tuple, &retdesc)?;
         types_tuple::heap_deform_tuple(&tuple, &retdesc, &mut values, &mut nulls);
 
         let mut tstate =

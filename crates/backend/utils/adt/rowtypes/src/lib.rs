@@ -99,6 +99,7 @@ pub fn fc_record_out(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRe
 
     let mut values: PgVec<'_, Datum> = vec_from_elem_in(mcx, Datum::null(), ncolumns);
     let mut nulls: PgVec<'_, bool> = vec_from_elem_in(mcx, true, ncolumns);
+    ::heaptuple::check_row_shape(&tuple, &tupdesc)?;
     ::types_tuple::heap_deform_tuple(&tuple, &tupdesc, &mut values, &mut nulls);
 
     // C record_out builds into a StringInfo, whose enlargeStringInfo raises
@@ -284,6 +285,7 @@ fn hash_record_common(
 
     let mut values: PgVec<'_, Datum> = vec_from_elem_in(mcx, Datum::null(), ncolumns);
     let mut nulls: PgVec<'_, bool> = vec_from_elem_in(mcx, true, ncolumns);
+    ::heaptuple::check_row_shape(&tuple, &tupdesc)?;
     ::types_tuple::heap_deform_tuple(&tuple, &tupdesc, &mut values, &mut nulls);
 
     let mut result: u64 = 0;
@@ -434,6 +436,7 @@ fn deform_record<'mcx>(
     };
     let mut values: PgVec<'mcx, Datum> = vec_from_elem_in(mcx, Datum::null(), ncolumns);
     let mut nulls: PgVec<'mcx, bool> = vec_from_elem_in(mcx, true, ncolumns);
+    ::heaptuple::check_row_shape(&tuple, &tupdesc)?;
     ::types_tuple::heap_deform_tuple(&tuple, &tupdesc, &mut values, &mut nulls);
     Ok(DeformedRec { tup_type, tup_typmod, tupdesc, values, nulls, _rec: rec })
 }

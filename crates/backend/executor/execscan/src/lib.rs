@@ -262,6 +262,9 @@ fn epq_fetch_row_mark<'mcx, N: ScanNode<'mcx>>(
                     types_core::InvalidOid,
                 )
             };
+            if let Some(desc) = estate.slot_mut(ss_slot).base().tts_tupleDescriptor.as_deref() {
+                exectuples::check_row_shape(&tup, desc)?;
+            }
             exectuples::exec_force_store_heap_tuple(tup, estate.slot_mut(ss_slot), mcx)?;
         }
     }

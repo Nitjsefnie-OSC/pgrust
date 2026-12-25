@@ -201,6 +201,7 @@ fn dblink_get_conn(mcx: mcx::Mcx<'_>, conname_or_str: &str) -> PgResult<(ConnTar
     let connstr = registry::get_connect_string(mcx, conname_or_str)?
         .unwrap_or_else(|| conname_or_str.to_string());
     registry::connstr_check(&connstr)?;
+    registry::check_proxy_connstr(&connstr)?;
     let we = registry::we_get_conn()?;
     let mut conn = match pgclient::connect_db(&connstr, None, we)? {
         Ok(c) => c,
@@ -262,6 +263,7 @@ fn fc_dblink_connect(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgR
     };
     let connstr = registry::get_connect_string(mcx, &conname_or_str)?.unwrap_or(conname_or_str);
     registry::connstr_check(&connstr)?;
+    registry::check_proxy_connstr(&connstr)?;
     let we = registry::we_connect()?;
     // C dblink_connect:321 "if we need a hashtable entry, make that first,
     // since it might fail": createNewConnection (truncation NOTICE +

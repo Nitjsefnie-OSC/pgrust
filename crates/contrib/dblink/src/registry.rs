@@ -477,6 +477,19 @@ pub fn connstr_check(connstr: &str) -> PgResult<()> {
     ))
 }
 
+// CVE-2026-14661: superusers too, as dblink_connect_u is only meant to skip the password rules. A string
+// that does not parse is left to the connect attempt to report.
+pub fn check_proxy_connstr(connstr: &str) -> PgResult<()> {
+    let Ok(opts) = pgclient::parse_conninfo(connstr) else { return Ok(()) };
+    match pgclient::disallowed_proxy_option(&opts) {
+        None => Ok(()),
+        Some(keyword) => Err(Box::new(
+            PgError::error(format!("permission denied to set connection option \"{keyword}\""))
+                .with_sqlstate(types_error::ERRCODE_INSUFFICIENT_PRIVILEGE),
+        )),
+    }
+}
+
 // dblink_security_check (dblink.c:2685): post-connect, the credentials the
 // server demanded must be ones the user provided — a password from the
 // connstr (PQconnectionUsedPassword), or the session's SCRAM pass-through

@@ -594,6 +594,13 @@ fn connect_pg_server<'mcx>(
     add_scram_passthrough_options(&mut opts, server, user)?;
 
     check_conn_params(&opts, server, user)?;
+    // CVE-2026-14661
+    if let Some(keyword) = pgclient::disallowed_proxy_option(&opts) {
+        return Err(Box::new(
+            PgError::error(format!("permission denied to set connection option \"{keyword}\""))
+                .with_sqlstate(types_error::ERRCODE_INSUFFICIENT_PRIVILEGE),
+        ));
+    }
 
     let conninfo = params_conninfo(&opts)?;
 

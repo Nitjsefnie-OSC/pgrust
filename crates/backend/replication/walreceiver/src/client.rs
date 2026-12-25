@@ -98,6 +98,17 @@ pub fn connect_extended(
 ) -> PgResult<Result<PgConn, String>> {
     debug_assert!(replication || !logical);
     let opts = check_conninfo(conninfo)?;
+    // CVE-2026-14661: only primary_conninfo (never logical, no password demanded) may carry any option.
+    if logical || must_use_password {
+        if let Some(keyword) = pgclient::disallowed_proxy_option(&opts) {
+            return throw(
+                ereport(ERROR)
+                    .errcode(types_error::ERRCODE_INSUFFICIENT_PRIVILEGE)
+                    .errmsg(format!("permission denied to set connection option \"{keyword}\""))
+                    .finish(loc("libpqrcv_connect")),
+            );
+        }
+    }
 
     if must_use_password && opt(&opts, "password").map_or(true, |p| p.is_empty()) {
         return throw(

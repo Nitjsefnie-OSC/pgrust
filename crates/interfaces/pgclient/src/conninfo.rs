@@ -74,6 +74,24 @@ conn_options! {
     ("sslkeylogfile", None, None, "D"),
 }
 
+/// be-fe-helpers.c libpqsrv_is_valid_proxy_option (CVE-2026-14661): the options an unprivileged user
+/// may set on a connection the server makes. sslkeylogfile writes files and oauth_* is not ready for it.
+const PROXY_SAFE_OPTIONS: &[&str] = &[
+    "application_name", "channel_binding", "client_encoding", "connect_timeout", "dbname",
+    "fallback_application_name", "gssdelegation", "gssencmode", "gsslib", "host", "hostaddr", "keepalives",
+    "keepalives_count", "keepalives_idle", "keepalives_interval", "krbsrvname", "load_balance_hosts",
+    "max_protocol_version", "min_protocol_version", "options", "passfile", "password", "port",
+    "replication", "require_auth", "requirepeer", "scram_client_key", "scram_server_key", "service",
+    "ssl_max_protocol_version", "ssl_min_protocol_version", "sslcert", "sslcertmode", "sslcompression",
+    "sslcrl", "sslcrldir", "sslkey", "sslmode", "sslnegotiation", "sslpassword", "sslrootcert", "sslsni",
+    "target_session_attrs", "tcp_user_timeout", "user",
+];
+
+/// The first option of a parsed connection string that a server-side connection must not carry.
+pub fn disallowed_proxy_option(opts: &[(String, String)]) -> Option<&str> {
+    opts.iter().map(|(k, _)| k.as_str()).find(|k| !PROXY_SAFE_OPTIONS.contains(k))
+}
+
 pub fn lookup_option(keyword: &str) -> Option<&'static ConnOption> {
     CONNINFO_OPTIONS.iter().find(|o| o.keyword == keyword)
 }

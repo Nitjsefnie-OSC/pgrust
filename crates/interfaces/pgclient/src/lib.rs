@@ -16,7 +16,7 @@ use types_storage::waiteventset::{
 
 pub mod conninfo;
 mod errmsg;
-pub use conninfo::{lookup_option, opt, parse_conninfo, resolve_conninfo, ConnOption, CONNINFO_OPTIONS};
+pub use conninfo::{disallowed_proxy_option, lookup_option, opt, parse_conninfo, resolve_conninfo, ConnOption, CONNINFO_OPTIONS};
 
 mod auth;
 #[cfg(test)]
@@ -3410,6 +3410,14 @@ mod tests {
         assert_eq!(opt(&opts, "host"), Some("/tmp/x"));
         assert_eq!(opt(&opts, "port"), Some("5433"));
         assert_eq!(opt(&opts, "application_name"), Some("my app"));
+    }
+
+    #[test]
+    fn proxy_options_exclude_file_writing_and_oauth() {
+        let bad = |s: &str| crate::disallowed_proxy_option(&crate::parse_conninfo(s).unwrap()).map(str::to_string);
+        assert_eq!(bad("host=h user=u password=p sslmode=require options='-c a.b=1'"), None);
+        assert_eq!(bad("host=h sslkeylogfile=/tmp/x").as_deref(), Some("sslkeylogfile"));
+        assert_eq!(bad("postgresql://h/?oauth_issuer=i").as_deref(), Some("oauth_issuer"));
     }
 
     #[test]

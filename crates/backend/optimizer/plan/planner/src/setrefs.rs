@@ -5560,9 +5560,12 @@ fn clean_up_removed_plan_level<'mcx>(
                     c.parallel_safe = false;
                 }
                 c.initPlan = merged;
+                // the Params the initplans depend on, else a rescan would not run them again (PostgreSQL 14f40ee)
+                c.extParam.add_members(mcx, &pplan.extParam)?;
+                c.allParam.add_members(mcx, &pplan.allParam)
             })
         }
-        .expect("plan node");
+        .expect("plan node")?;
     }
     crate::createplan::apply_tlist_labeling(child, &pplan.targetlist);
     Ok(child)

@@ -906,6 +906,11 @@ fn out_sci_and_width_bucket() {
     assert_eq!(sci("0.00001234", 2), "1.23e-05");
     assert_eq!(sci("-1234.5678", 3), "-1.235e+03");
     assert_eq!(sci("1e100", 1), "1.0e+100");
+    // rounded up to the next power of ten (PostgreSQL cdd975b)
+    assert_eq!(sci("9.995", 2), "1.00e+01");
+    assert_eq!(sci("-99", 0), "-1e+02");
+    assert_eq!(sci("0.0999", 1), "1.0e-01");
+    assert_eq!(sci("9999.96", 1), "1.0e+04");
     let mut buf = Vec::new();
     numeric_out_sci(NumericImage::ninf().num(), 3, &mut buf);
     assert_eq!(buf, b"-Infinity");

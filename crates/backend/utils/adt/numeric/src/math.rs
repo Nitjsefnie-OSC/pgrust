@@ -1003,17 +1003,26 @@ pub fn get_str_from_var_sci(var: VarView<'_>, rscale: i32, out: &mut Vec<u8>) {
     let rscale = rscale.max(0);
 
     // Exponent putting one significant digit before the decimal point.
-    let exponent = if var.ndigits > 0 {
+    let mut exponent = if var.ndigits > 0 {
         (var.weight + 1) * DEC_DIGITS - (DEC_DIGITS - (var.digits[0] as f64).log10() as i32)
     } else {
         0 // zero displays exponent 0 for consistency
     };
 
-    let mut denom = NumericVar::new();
-    power_ten_int(exponent, &mut denom);
     let mut sig = NumericVar::new();
-    div_var(var, denom.view(), &mut sig, rscale, true, true)
-        .expect("power of ten divisor is nonzero");
+    loop {
+        let mut denom = NumericVar::new();
+        power_ten_int(exponent, &mut denom);
+        div_var(var, denom.view(), &mut sig, rscale, true, true)
+            .expect("power of ten divisor is nonzero");
+        // rounded up to 10: one more in the exponent, and again (PostgreSQL cdd975b)
+        let s = sig.view();
+        if s.ndigits > 0 && (s.weight > 0 || (s.weight == 0 && s.digits[0] >= 10)) {
+            exponent += 1;
+        } else {
+            break;
+        }
+    }
     get_str_from_var(sig.view(), out);
 
     out.push(b'e');

@@ -340,7 +340,7 @@ fn strtoul_full(s: &str) -> Option<u64> {
         i += 1;
     }
     if i == start {
-        return b.is_empty().then_some(0);
+        return None;
     }
     if i != b.len() || overflowed {
         return None;
@@ -374,7 +374,7 @@ fn parse_output_parameters(
                     conflicting_option()?;
                 }
                 protocol_version_given = true;
-                let raw = value_str.unwrap_or("");
+                let raw = def_get_string(name, value_str)?;
                 let parsed: u64 = match strtoul_full(raw) {
                     Some(v) => v,
                     None => {
@@ -398,7 +398,7 @@ fn parse_output_parameters(
                     conflicting_option()?;
                 }
                 publication_names_given = true;
-                let raw = value_str.unwrap_or("");
+                let raw = def_get_string(name, value_str)?;
                 let ctx = MemoryContext::new("publication_names");
                 match varlena::split_identifier_string(
                     ctx.mcx(),
@@ -2389,7 +2389,7 @@ mod tests {
 
     #[test]
     fn proto_version_follows_strtoul() {
-        for (raw, want) in [(" 1", 1), ("\t+2", 2), ("", 0), ("-0", 0), ("0004", 4)] {
+        for (raw, want) in [(" 1", 1), ("\t+2", 2), ("-0", 0), ("0004", 4)] {
             let mut data = fresh_data();
             parse_output_parameters(
                 &opts(&[("proto_version", Some(raw)), ("publication_names", Some("pub"))]),
@@ -2401,6 +2401,7 @@ mod tests {
         for (raw, msg) in [
             ("1 ", "invalid proto_version"),
             (" ", "invalid proto_version"),
+            ("", "invalid proto_version"),
             ("- 1", "invalid proto_version"),
             ("99999999999999999999999", "invalid proto_version"),
             ("-1", "proto_version \"-1\" out of range"),

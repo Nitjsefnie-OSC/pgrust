@@ -1105,6 +1105,9 @@ pub fn shdepDropOwned<'mcx>(
                 }
                 // Role-grant ACL rows (pg_auth_members) drop the whole row:
                 // fall through to the OWNER arm, as in C.
+                // A default ACL already to be deleted: revoking could delete it at once (PostgreSQL b51969a).
+                b'a' if form.classid == DefaultAclRelationId
+                    && deleteobjs.contains(&(form.classid, form.objid, 0)) => {}
                 b'a' if form.classid != catalog::AuthMemRelationId => {
                     if form.classid == TABLE_SPACE_RELATION_ID
                         && !lock_tablespace_and_recheck(mcx, &mut scan, tup, form.objid)?

@@ -622,10 +622,10 @@ fn fc_pg_get_acl(
     } else {
         classid
     };
+    // a class without object properties, a column default's, has no ACL (PostgreSQL 29e51d4)
     if !properties::is_objectclass_supported(catalog_id) {
-        return Err(Box::new(PgError::error(format!(
-            "unrecognized class ID: {catalog_id}"
-        ))));
+        fcinfo.isnull = true;
+        return Ok(Datum::null());
     }
     let prop = properties::get_object_property_data(catalog_id);
     let anum_acl = prop.attnum_acl;

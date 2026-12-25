@@ -742,7 +742,12 @@ pub fn heap_create_with_catalog<'mcx>(
         ));
     }
 
-    let old_type_oid = syscache_seams::lookup_pg_type_oid_by_name::call(p.relname, p.relnamespace)?;
+    // a sequence has no rowtype to collide with a type's name (PostgreSQL f199b16)
+    let old_type_oid = if make_rowtype {
+        syscache_seams::lookup_pg_type_oid_by_name::call(p.relname, p.relnamespace)?
+    } else {
+        InvalidOid
+    };
     if old_type_oid != InvalidOid
         && !pg_type::moveArrayTypeName(mcx, old_type_oid, p.relname, p.relnamespace)?
     {

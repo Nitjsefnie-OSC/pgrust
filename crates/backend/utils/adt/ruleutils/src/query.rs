@@ -1215,7 +1215,8 @@ fn get_update_query_def<'mcx>(
         "UPDATE {}{relname}",
         if !rte.inh { "ONLY " } else { "" }
     ));
-    get_rte_alias(rte, query.resultRelation as usize, false, ctx)?;
+    // Always AS: a bare alias named "set" reads as the SET keyword.
+    get_rte_alias(rte, query.resultRelation as usize, true, ctx)?;
     ctx.buf.push_str(" SET ");
     get_update_query_targetlist_def(query, &query.targetList, rte, ctx)?;
     get_from_clause(query, " FROM ", ctx)?;
@@ -1346,7 +1347,8 @@ fn get_delete_query_def<'mcx>(
         "DELETE FROM {}{relname}",
         if !rte.inh { "ONLY " } else { "" }
     ));
-    get_rte_alias(rte, query.resultRelation as usize, false, ctx)?;
+    // Always AS: a bare alias named "set" reads as the SET keyword.
+    get_rte_alias(rte, query.resultRelation as usize, true, ctx)?;
     get_from_clause(query, " USING ", ctx)?;
     if let Some(quals) = query.jointree.and_then(|jt| jt.quals) {
         append_context_keyword(ctx, " WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
@@ -1372,7 +1374,8 @@ fn get_merge_query_def<'mcx>(
         "MERGE INTO {}{relname}",
         if !rte.inh { "ONLY " } else { "" }
     ));
-    get_rte_alias(rte, query.resultRelation as usize, false, ctx)?;
+    // Always AS: a bare alias named "set" reads as the SET keyword.
+    get_rte_alias(rte, query.resultRelation as usize, true, ctx)?;
 
     get_from_clause(query, " USING ", ctx)?;
     append_context_keyword(ctx, " ON ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
@@ -2456,16 +2459,24 @@ const F_UNNEST_ANYARRAY: types_core::Oid = 2331;
 
 pub(crate) fn looks_like_function(node: Node<'_>) -> bool {
     match node.node_tag() {
-        NodeTag::T_FuncExpr => matches!(
-            node.as_func_expr().unwrap().funcformat,
-            CoercionForm::COERCE_EXPLICIT_CALL | CoercionForm::COERCE_SQL_SYNTAX
-        ),
+        NodeTag::T_FuncExpr => {
+            let f = node.as_func_expr().unwrap();
+            match f.funcformat {
+                CoercionForm::COERCE_EXPLICIT_CALL => true,
+                // AT TIME ZONE, AT LOCAL, OVERLAPS and IS NORMALIZED print as operators.
+                CoercionForm::COERCE_SQL_SYNTAX => !matches!(
+                    f.funcid,
+                    1026 | 1159 | 2037 | 2038 | 2069 | 2070 | 6334..=6336 | 1271 | 1304..=1311 | 2041..=2044 | 4351
+                ),
+                _ => false,
+            }
+        }
         NodeTag::T_NullIfExpr
         | NodeTag::T_CoalesceExpr
         | NodeTag::T_MinMaxExpr
         | NodeTag::T_SQLValueFunction
-        | NodeTag::T_XmlExpr
         | NodeTag::T_JsonExpr => true,
+        NodeTag::T_XmlExpr => !crate::deparse::is_document_test(node),
         _ => false,
     }
 }

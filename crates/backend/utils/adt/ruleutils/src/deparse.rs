@@ -275,7 +275,7 @@ pub(crate) fn get_rule_expr<'mcx>(
             get_saop_expr(node, node.as_scalar_array_op_expr().unwrap(), ctx)
         }
         NodeTag::T_BoolExpr => get_bool_expr(node, node.as_bool_expr().unwrap(), ctx),
-        NodeTag::T_SubLink => get_sublink_expr(node.as_sub_link().unwrap(), ctx),
+        NodeTag::T_SubLink => get_sublink_expr(node, node.as_sub_link().unwrap(), ctx),
         NodeTag::T_RelabelType => {
             let relabel = node.as_relabel_type().unwrap();
             if relabel.relabelformat == CoercionForm::COERCE_IMPLICIT_CAST && !showimplicit {
@@ -1140,6 +1140,11 @@ fn get_simple_binary_op_name(mcx: Mcx<'_>, expr: &OpExpr<'_>) -> Option<String> 
     (op.len() == 1).then_some(op)
 }
 
+// "x IS DOCUMENT" is a postfix test like IS NULL, unlike every other XmlExpr.
+pub(crate) fn is_document_test(node: Node<'_>) -> bool {
+    node.as_xml_expr().is_some_and(|x| x.op == types_nodes::primnodes::XmlExprOp::IS_DOCUMENT)
+}
+
 fn is_simple_node(node: Node<'_>, parent: Option<Node<'_>>, pretty_flags: i32) -> bool {
     match node.node_tag() {
         // single words: always simple (ruleutils.c:8858-8865), parent unused
@@ -1162,7 +1167,6 @@ fn is_simple_node(node: Node<'_>, parent: Option<Node<'_>>, pretty_flags: i32) -
         | NodeTag::T_CoalesceExpr
         | NodeTag::T_MinMaxExpr
         | NodeTag::T_SQLValueFunction
-        | NodeTag::T_XmlExpr
         | NodeTag::T_NextValueExpr
         | NodeTag::T_NullIfExpr
         | NodeTag::T_Aggref
@@ -1174,6 +1178,7 @@ fn is_simple_node(node: Node<'_>, parent: Option<Node<'_>>, pretty_flags: i32) -
         | NodeTag::T_JsonExpr => true,
 
         NodeTag::T_CaseExpr => true,
+        NodeTag::T_XmlExpr if !is_document_test(node) => true,
 
         NodeTag::T_FieldSelect => parent.node_tag() != NodeTag::T_FieldSelect,
         NodeTag::T_FieldStore => parent.node_tag() != NodeTag::T_FieldStore,
@@ -1248,7 +1253,8 @@ fn is_simple_node(node: Node<'_>, parent: Option<Node<'_>>, pretty_flags: i32) -
             simple_under_parent(parent)
         }
 
-        NodeTag::T_SubLink
+        NodeTag::T_XmlExpr
+        | NodeTag::T_SubLink
         | NodeTag::T_NullTest
         | NodeTag::T_BooleanTest
         | NodeTag::T_DistinctExpr
@@ -1283,13 +1289,13 @@ fn is_simple_node(node: Node<'_>, parent: Option<Node<'_>>, pretty_flags: i32) -
             | NodeTag::T_RowExpr
             | NodeTag::T_CoalesceExpr
             | NodeTag::T_MinMaxExpr
-            | NodeTag::T_XmlExpr
             | NodeTag::T_NullIfExpr
             | NodeTag::T_Aggref
             | NodeTag::T_GroupingFunc
             | NodeTag::T_WindowFunc
             | NodeTag::T_CaseExpr
             | NodeTag::T_JsonExpr => true,
+            NodeTag::T_XmlExpr => !is_document_test(parent),
             _ => false,
         },
 
@@ -1315,12 +1321,12 @@ fn simple_under_parent(parent: Node<'_>) -> bool {
         | NodeTag::T_RowExpr
         | NodeTag::T_CoalesceExpr
         | NodeTag::T_MinMaxExpr
-        | NodeTag::T_XmlExpr
         | NodeTag::T_NullIfExpr
         | NodeTag::T_Aggref
         | NodeTag::T_GroupingFunc
         | NodeTag::T_WindowFunc
         | NodeTag::T_CaseExpr => true,
+        NodeTag::T_XmlExpr => !is_document_test(parent),
         _ => false,
     }
 }
@@ -2277,7 +2283,7 @@ fn get_saop_expr<'mcx>(
     Ok(())
 }
 
-fn get_sublink_expr<'mcx>(sublink: &SubLink<'mcx>, ctx: &mut DeparseContext<'mcx>) -> PgResult<()> {
+fn get_sublink_expr<'mcx>(node: Node<'mcx>, sublink: &SubLink<'mcx>, ctx: &mut DeparseContext<'mcx>) -> PgResult<()> {
     let query = sublink
         .subselect
         .as_query()
@@ -2294,7 +2300,7 @@ fn get_sublink_expr<'mcx>(sublink: &SubLink<'mcx>, ctx: &mut DeparseContext<'mcx
         match testexpr.node_tag() {
             NodeTag::T_OpExpr => {
                 let opexpr = testexpr.as_op_expr().unwrap();
-                get_rule_expr(opexpr.args.nth(0), ctx, true)?;
+                get_rule_expr_paren(opexpr.args.nth(0), ctx, true, Some(node))?;
                 opname = Some(generate_operator_name(
                     ctx.mcx,
                     opexpr.opno,
@@ -2487,7 +2493,12 @@ fn get_xml_expr<'mcx>(node: Node<'mcx>, ctx: &mut DeparseContext<'mcx>) -> PgRes
         IS_XMLPI => ctx.buf.push_str("XMLPI("),
         IS_XMLROOT => ctx.buf.push_str("XMLROOT("),
         IS_XMLSERIALIZE => ctx.buf.push_str("XMLSERIALIZE("),
-        IS_DOCUMENT => {}
+        // A postfix test is not self-delimiting.
+        IS_DOCUMENT => {
+            if !ctx.pretty_paren() {
+                ctx.buf.push('(');
+            }
+        }
     }
     if matches!(x.op, IS_XMLPARSE | IS_XMLSERIALIZE) {
         ctx.buf.push_str(if x.xmloption == XmlOptionType::XMLOPTION_DOCUMENT {
@@ -2570,22 +2581,8 @@ fn get_xml_expr<'mcx>(node: Node<'mcx>, ctx: &mut DeparseContext<'mcx>) -> PgRes
                 }
             }
             IS_DOCUMENT => {
-                // C passes the args List to get_rule_expr_paren; a List is
-                // never "simple", so parens appear exactly under PRETTY_PAREN.
-                if ctx.pretty_paren() {
-                    ctx.buf.push('(');
-                }
-                let mut first = true;
-                for a in x.args.iter() {
-                    if !first {
-                        ctx.buf.push_str(", ");
-                    }
-                    first = false;
-                    get_rule_expr(a, ctx, false)?;
-                }
-                if ctx.pretty_paren() {
-                    ctx.buf.push(')');
-                }
+                debug_assert!(x.args.len() == 1);
+                get_rule_expr_paren(x.args.nth(0), ctx, false, Some(node))?;
             }
         }
     }
@@ -2596,6 +2593,9 @@ fn get_xml_expr<'mcx>(node: Node<'mcx>, ctx: &mut DeparseContext<'mcx>) -> PgRes
     }
     if x.op == IS_DOCUMENT {
         ctx.buf.push_str(" IS DOCUMENT");
+        if !ctx.pretty_paren() {
+            ctx.buf.push(')');
+        }
     } else {
         ctx.buf.push(')');
     }

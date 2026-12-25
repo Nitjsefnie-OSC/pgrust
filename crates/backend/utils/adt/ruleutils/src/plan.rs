@@ -83,10 +83,6 @@ pub fn set_deparse_context_plan<'mcx>(
     let mut ps = ctx.ns.plan.borrow_mut();
     ps.ancestors = ancestors;
     set_deparse_plan(&mut ps, plan, ctx.ns.subplans);
-    if let Some(mt) = plan.as_modify_table() {
-        ps.ret_old_alias = mt.returningOldAlias;
-        ps.ret_new_alias = mt.returningNewAlias;
-    }
 }
 
 pub fn select_rtable_names_for_explain<'mcx>(
@@ -169,6 +165,11 @@ pub(crate) fn set_deparse_plan<'mcx>(
     } else {
         plan.as_foreign_scan().map(|fs| &fs.fdw_scan_tlist)
     };
+
+    // Set per plan node, so a move to an ancestor ModifyTable picks up its OLD/NEW aliases.
+    let mt = plan.as_modify_table();
+    ps.ret_old_alias = mt.and_then(|m| m.returningOldAlias);
+    ps.ret_new_alias = mt.and_then(|m| m.returningNewAlias);
 }
 
 

@@ -292,6 +292,11 @@ unsafe impl Send for LibXml2 {}
 
 static LIBXML: OnceLock<Result<&'static LibXml2, String>> = OnceLock::new();
 
+/// Whether libxml2 is there; `xml2` panics where it is not.
+pub fn available() -> bool {
+    LIBXML.get_or_init(load).is_ok()
+}
+
 pub fn xml2() -> &'static LibXml2 {
     match LIBXML.get_or_init(load) {
         Ok(api) => api,

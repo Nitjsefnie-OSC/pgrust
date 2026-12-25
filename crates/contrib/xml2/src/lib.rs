@@ -108,6 +108,7 @@ unsafe fn eval_xpath(
 }
 
 fn pgxml_xpath(document: &[u8], xpath: &[u8]) -> PgResult<Workspace> {
+    adt_xml::require_libxml()?;
     let x = xml2();
     let mut ws = Workspace {
         doctree: core::ptr::null_mut(),
@@ -233,6 +234,7 @@ pub fn string_xpath(path: &[u8]) -> PgResult<Vec<u8>> {
 }
 
 fn fc_xml_encode_special_chars(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
+    adt_xml::require_libxml()?;
     let ts = arg_cstring(fcinfo, 0)?;
     // SAFETY: ts is NUL-terminated; the result is a libxml string.
     let tt = XmlStr(unsafe { (xml2().xmlEncodeSpecialChars)(core::ptr::null(), ts.as_ptr()) });
@@ -356,6 +358,7 @@ fn put_row(
 }
 
 fn fc_xpath_table(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
+    adt_xml::require_libxml()?;
     let text_arg = |fcinfo: &Fcinfo, i| -> PgResult<String> {
         let v = arg_cstring(fcinfo, i)?;
         Ok(String::from_utf8_lossy(&v[..v.len() - 1]).into_owned())

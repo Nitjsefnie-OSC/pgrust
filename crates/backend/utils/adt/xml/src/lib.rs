@@ -130,14 +130,14 @@ pub fn no_xml_support() -> PgError {
 /// D3210: xml.c's `#else` arms: C PostgreSQL built without libxml raises NO_XML_SUPPORT() at the top of each function
 /// that calls this first (xml_in, xml_recv, xmlcomment, xmltext, xmlconcat, xmlparse, xmlpi, xmlroot, xml_is_document,
 /// xml_is_well_formed*, xmltotext_with_options, xmlelement, map_sql_identifier_to_xml_name, xpath / xpath_exists /
-/// xmlexists, XmlTableInitOpaque). The wasm32 server has no libxml (no dynamic loading on wasm32-wasip1), so they raise
-/// PostgreSQL's 0A000 there, not libxml.rs `xml2`'s panic, which ended the session; natively libxml2 loads as before.
+/// xmlexists, XmlTableInitOpaque). libxml2 is loaded at run time: where it is not there (a system without the library, the
+/// wasm32 server) they raise PostgreSQL's 0A000, not libxml.rs `xml2`'s panic, which ends the whole server.
 #[inline]
-pub(crate) fn require_libxml() -> PgResult<()> {
-    if cfg!(target_family = "wasm") {
-        return Err(no_xml_support().into());
+pub fn require_libxml() -> PgResult<()> {
+    if libxml::available() {
+        return Ok(());
     }
-    Ok(())
+    Err(no_xml_support().into())
 }
 
 fn oom(msg: &str) -> PgError {

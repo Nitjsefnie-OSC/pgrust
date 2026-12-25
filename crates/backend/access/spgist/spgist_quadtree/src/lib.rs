@@ -5,6 +5,7 @@
 use ::adt_geo::point::{point_above, point_below, point_eq, point_horiz, point_left,
     point_right, point_vert};
 use ::adt_geo::proximity::box_contain_pt;
+use ::adt_geo::{FPeq, FPgt, FPlt};
 use ::datum::Datum;
 use ::mcx::Mcx;
 use ::types_core::geo::{Point, BOX};
@@ -113,10 +114,35 @@ pub fn getQuadrant(centroid: &Point, tst: &Point) -> PgResult<i16> {
     if point_above(tst, centroid) && point_left(tst, centroid) {
         return Ok(4);
     }
-    // spgquadtreeproc.c:77: `elog(ERROR, "getQuadrant: impossible case")`.
-    // Reachable from SQL with a NaN coordinate (all FP predicates false); it
-    // must raise a catchable XX000 error, not panic the backend thread.
-    Err(impossible_quadrant())
+    // The tests above can all fail on one axis, because FPeq rounds a difference while FPlt and FPgt
+    // round a sum. That axis is compared exactly; the other keeps the fuzzy answer, which searches
+    // route by.
+    let xside = axis_side(tst.x, centroid.x)?;
+    let yside = axis_side(tst.y, centroid.y)?;
+    Ok(match (xside, yside) {
+        (0.., 0..) => 1,
+        (0.., _) => 2,
+        (_, ..=0) => 3,
+        _ => 4,
+    })
+}
+
+/// getAxisSide: one coordinate of a point against the centroid's.
+fn axis_side(tst: f64, centroid: f64) -> PgResult<i32> {
+    if FPeq(tst, centroid) {
+        Ok(0)
+    } else if FPgt(tst, centroid) {
+        Ok(1)
+    } else if FPlt(tst, centroid) {
+        Ok(-1)
+    } else if tst > centroid {
+        Ok(1)
+    } else if tst < centroid {
+        Ok(-1)
+    } else {
+        // a NaN coordinate: a catchable XX000 error, not a panic of the backend thread
+        Err(impossible_quadrant())
+    }
 }
 
 #[cold]
@@ -315,7 +341,7 @@ fn fc_spg_quad_inner_consistent(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) 
                     r |= 1 << getQuadrant(&centroid, &p)?;
                     p = boxQuery.high;
                     r |= 1 << getQuadrant(&centroid, &p)?;
-                    p.x = boxQuery.low.x;
+                    p.y = boxQuery.low.y;
                     r |= 1 << getQuadrant(&centroid, &p)?;
                     which &= r;
                 }
@@ -425,3 +451,29 @@ pub const SPGIST_QUAD_BUILTINS: &[FmgrBuiltin] = &[
     b(4021, "spg_quad_inner_consistent", 2, fc_spg_quad_inner_consistent),
     b(4022, "spg_quad_leaf_consistent", 2, fc_spg_quad_leaf_consistent),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // FPeq rounds a difference and FPlt / FPgt a sum, so a coordinate about EPSILON away can pass none of them.
+    #[test]
+    fn a_coordinate_no_fuzzy_comparison_places_has_a_quadrant() {
+        let mut found = 0;
+        for i in 1..2000 {
+            let c = i as f64 * 0.1;
+            for t in [c + 1e-6, c - 1e-6] {
+                if FPeq(t, c) || FPlt(t, c) || FPgt(t, c) {
+                    continue;
+                }
+                found += 1;
+                let centroid = Point { x: c, y: c };
+                let quadrant = getQuadrant(&centroid, &Point { x: t, y: c + 1.0 }).unwrap();
+                assert_eq!(quadrant, if t > c { 1 } else { 4 }, "{t} {c}");
+            }
+        }
+        assert!(found > 0, "no such coordinate among those tried");
+        let nan = Point { x: f64::NAN, y: 0.0 };
+        assert!(getQuadrant(&Point { x: 0.0, y: 0.0 }, &nan).is_err());
+    }
+}

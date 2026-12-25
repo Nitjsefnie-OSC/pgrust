@@ -37,6 +37,8 @@ mod t_edge_region;
 mod t_fixedregs;
 #[path = "func_align.rs"]
 mod t_func_align;
+#[path = "ops_fused.rs"]
+mod t_ops_fused;
 #[path = "ops_oracle.rs"]
 mod t_ops_oracle;
 #[path = "ops_vector.rs"]

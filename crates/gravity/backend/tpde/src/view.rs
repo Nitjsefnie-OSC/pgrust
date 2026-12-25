@@ -2363,7 +2363,8 @@ impl<'s> FnView<'s> {
         let total = nv + self.num_slots as usize;
         refill(&mut self.load_zext, self.insts.len(), false);
         refill(&mut self.no_canon, self.insts.len(), false);
-        // Uses of each value as a store's value operand.
+        // Uses of each value as a store's value operand, no wider than the value: the store of a sign extension that was
+        // renamed to it (`sext_copy`) reads the extended bits.
         let mut store_uses = filled_in(self.mcx, 0u32, total);
         for ii in 0..self.insts.len() {
             if self.fused[ii] {
@@ -2371,7 +2372,10 @@ impl<'s> FnView<'s> {
             }
             let VInst::Op { block, idx } = self.insts[ii] else { continue };
             if let Op::Store { value, .. } = func.blocks[block as usize].insts[idx as usize].op {
-                store_uses[self.rename[value.index()] as usize] += 1;
+                let root = self.rename[value.index()] as usize;
+                if root < nv && func.values[value.index()].bytes() <= func.values[root].bytes() {
+                    store_uses[root] += 1;
+                }
             }
         }
         for ii in 0..self.insts.len() {

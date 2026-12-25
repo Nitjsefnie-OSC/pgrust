@@ -3048,6 +3048,63 @@ mod join {
         assert!((hj.join.plan.total_cost - 18050.0).abs() < 1e-9, "{}", hj.join.plan.total_cost);
     }
 
+    /// A hash table over the columns a CTE grouped by holds one row a key: it is priced so, not at a tenth of its rows a
+    /// bucket, as columns without statistics are.
+    #[test]
+    fn a_grouped_cte_hashes_to_one_row_a_bucket() {
+        use types_nodes::parsenodes::{CommonTableExpr, RangeTblEntry, SortGroupClause};
+        use types_nodes::primnodes::{Alias, BoolExpr, BoolExprType, OpExpr, TargetEntry};
+        let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cx = cx();
+        let mcx = cx.mcx();
+        if !guc_tables::vars::work_mem.installed() {
+            init_small::init_seams();
+        }
+        let from = |n: i32, quals| {
+            let mut fromlist = NodeList::nil();
+            (1..=n).for_each(|i| fromlist.lappend(mcx, Node::mk_range_tbl_ref(mcx, i).unwrap()).unwrap());
+            Some(alloc_leak_in(mcx, FromExpr { fromlist, quals }).unwrap())
+        };
+        // WITH s AS MATERIALIZED (SELECT a, pad FROM jt4 GROUP BY a, pad)
+        let mut sub = join_query_rels(mcx, JT4, JT4);
+        sub.rtable = NodeList::make1(mcx, sub.rtable.nth(0)).unwrap();
+        sub.jointree = from(1, None);
+        let (mut targets, mut groups, mut names) = (NodeList::nil(), NodeList::nil(), NodeList::nil());
+        for (i, name) in [(1, "a"), (2, "pad")] {
+            let te = Node::mk_target_entry(mcx, Node::mk_var(mcx, 1, i, 23, -1, 0, 0).unwrap(), i, Some(name), false).unwrap();
+            // SAFETY: a fresh node of this test's own context, no other reference to it.
+            unsafe { te.with_mut::<TargetEntry, _>(|t| t.ressortgroupref = i as u32) };
+            targets.lappend(mcx, te).unwrap();
+            let key = SortGroupClause { tleSortGroupRef: i as u32, eqop: INT4EQ_OP, sortop: 97, reverse_sort: false, nulls_first: false, hashable: true };
+            groups.lappend(mcx, Node::mk(mcx, key).unwrap()).unwrap();
+            names.lappend(mcx, Node::mk_string(mcx, name).unwrap()).unwrap();
+        }
+        (sub.targetList, sub.groupClause) = (targets, groups);
+        let cte = CommonTableExpr { ctename: Some("s"), ctequery: Some(Node::mk(mcx, sub).unwrap()), cterefcount: 2, ..Default::default() };
+        let mut rte = Node::build::<RangeTblEntry>(mcx).unwrap();
+        (rte.rtekind, rte.ctename, rte.inFromCl) = (RTEKind::RTE_CTE, Some("s"), true);
+        rte.eref = Some(alloc_leak_in(mcx, Alias { aliasname: Some("s"), colnames: names }).unwrap());
+        // SELECT .. FROM jt3 JOIN s USING (a, pad)
+        let mut q = join_query_rels(mcx, JT3, JT4);
+        q.cteList = NodeList::make1(mcx, Node::mk(mcx, cte).unwrap()).unwrap();
+        q.rtable = NodeList::make2(mcx, q.rtable.nth(0), rte.seal()).unwrap();
+        let mut keys = NodeList::nil();
+        for a in [1, 2] {
+            let args = NodeList::make2(mcx, Node::mk_var(mcx, 1, a, 23, -1, 0, 0).unwrap(), Node::mk_var(mcx, 2, a, 23, -1, 0, 0).unwrap()).unwrap();
+            let eq = OpExpr { opno: INT4EQ_OP, opfuncid: INT4EQ_PROC, opresulttype: 16, opretset: false, opcollid: 0, inputcollid: 0, args, location: -1 };
+            keys.lappend(mcx, Node::mk(mcx, eq).unwrap()).unwrap();
+        }
+        q.jointree = from(2, Some(Node::mk(mcx, BoolExpr { boolop: BoolExprType::AND_EXPR, args: keys, location: -1 }).unwrap()));
+        crate::gucs::set_enable_mergejoin(false);
+        let p = planner_seams::planner::call(mcx, leak_q(mcx, q), "WITH s AS (..) SELECT .. FROM jt3 JOIN s USING (a, pad)", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap();
+        crate::gucs::set_enable_mergejoin(true);
+        let cost = |n: Option<Node<'_>>| n.and_then(|n| n.as_plan()).unwrap().total_cost;
+        let j = p.as_plan().unwrap();
+        assert!(p.as_hash_join().is_some(), "{:?}", p.node_tag());
+        let own = j.total_cost - cost(j.lefttree) - cost(j.righttree);
+        assert!(own < 500.0, "10,000 rows meet one row a bucket, not a hundred: {own}");
+    }
+
     /// replan.rs: a plan the engine refuses is planned again under other settings, the cheapest admitted one is the
     /// statement's, and the settings are back after; with none admitted the first plan stands.
     #[test]

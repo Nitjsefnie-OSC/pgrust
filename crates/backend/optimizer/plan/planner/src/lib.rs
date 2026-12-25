@@ -195,6 +195,7 @@ pub fn init_seams() {
     planner_seams::pathkey_is_redundant::set(crate::pathkeys::pathkey_is_redundant);
     planner_seams::mergejoinscansel::set(crate::selfuncs::mergejoinscansel);
     planner_seams::estimate_hash_bucket_stats::set(crate::selfuncs::estimate_hash_bucket_stats);
+    planner_seams::hash_keys_are_distinct::set(crate::analyzejoins::hash_keys_are_distinct);
     planner_seams::estimate_multivariate_bucketsize::set(
         crate::selfuncs::estimate_multivariate_bucketsize,
     );

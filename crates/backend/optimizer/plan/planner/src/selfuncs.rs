@@ -1748,35 +1748,13 @@ fn examine_simple_variable<'mcx>(
             if varattno == 0 {
                 return Ok(SimpleVarStats::none());
             }
-            let ctename = rte.ctename.expect("CTE rte has a ctename");
-            let levelsup = rte.ctelevelsup as usize;
-            let (cteroot, cte_up): (&types_pathnodes::PlannerInfo<'mcx>, _) = if levelsup == 0 {
-                (root, up)
-            } else {
-                up.ancestor(levelsup)
-                    .unwrap_or_else(|| panic!("bad levelsup for CTE \"{ctename}\""))
-            };
-            // cte_list is SS_process_ctes' snapshot: a mid-preprocessing
-            // ancestor (CTE cross-reference) has no sealed parse yet.
-            let ndx = cteroot
-                .cte_list
-                .iter()
-                .position(|c| {
-                    c.as_common_table_expr().expect("cteList cell").ctename == Some(ctename)
-                })
-                .unwrap_or_else(|| panic!("could not find CTE \"{ctename}\""));
-            assert!(
-                ndx < cteroot.cte_plan_ids.len(),
-                "could not find plan for CTE \"{ctename}\""
-            );
-            let plan_id = cteroot.cte_plan_ids[ndx];
-            assert!(plan_id > 0, "no plan was made for CTE \"{ctename}\"");
+            let (cteroot, cte_up, subroot) = cte_roots(run, root, up, rte);
             let sub_up = RootAncestors::Link { parent: cteroot, up: &cte_up };
             examine_subroot_output(
                 run,
                 sub_up,
                 rte,
-                &run.subroots[(plan_id - 1) as usize].root,
+                subroot,
                 varattno,
             )
         }
@@ -1792,6 +1770,52 @@ fn examine_simple_variable<'mcx>(
         | RTEKind::RTE_GROUP
         | RTEKind::RTE_CTE => Ok(SimpleVarStats::none()),
     }
+}
+
+/// The query level that owns the CTE `rte` names, what lies above it, and the CTE's own planned level.
+fn cte_roots<'a, 'mcx>(
+    run: &'a PlannerRun<'mcx>,
+    root: &'a types_pathnodes::PlannerInfo<'mcx>,
+    up: RootAncestors<'a, 'mcx>,
+    rte: &types_nodes::parsenodes::RangeTblEntry<'mcx>,
+) -> (
+    &'a types_pathnodes::PlannerInfo<'mcx>,
+    RootAncestors<'a, 'mcx>,
+    &'a types_pathnodes::PlannerInfo<'mcx>,
+) {
+    let ctename = rte.ctename.expect("CTE rte has a ctename");
+    let levelsup = rte.ctelevelsup as usize;
+    let (cteroot, cte_up): (&types_pathnodes::PlannerInfo<'mcx>, _) = if levelsup == 0 {
+        (root, up)
+    } else {
+        up.ancestor(levelsup)
+            .unwrap_or_else(|| panic!("bad levelsup for CTE \"{ctename}\""))
+    };
+    // cte_list is SS_process_ctes' snapshot: a mid-preprocessing
+    // ancestor (CTE cross-reference) has no sealed parse yet.
+    let ndx = cteroot
+        .cte_list
+        .iter()
+        .position(|c| {
+            c.as_common_table_expr().expect("cteList cell").ctename == Some(ctename)
+        })
+        .unwrap_or_else(|| panic!("could not find CTE \"{ctename}\""));
+    assert!(
+        ndx < cteroot.cte_plan_ids.len(),
+        "could not find plan for CTE \"{ctename}\""
+    );
+    let plan_id = cteroot.cte_plan_ids[ndx];
+    assert!(plan_id > 0, "no plan was made for CTE \"{ctename}\"");
+    (cteroot, cte_up, &run.subroots[(plan_id - 1) as usize].root)
+}
+
+/// The planned query of the CTE that `rte`, a relation of the level being planned, names.
+pub(crate) fn cte_query<'mcx>(
+    run: &PlannerRun<'mcx>,
+    rte: &types_nodes::parsenodes::RangeTblEntry<'mcx>,
+) -> &'mcx types_nodes::Query<'mcx> {
+    let up = RootAncestors::swapped(run, run.swapped_parent_subroot);
+    run.queries[cte_roots(run, &run.root, up, rte).2.parse.0 as usize]
 }
 
 // The RTE_SUBQUERY/RTE_CTE tail of C examine_simple_variable, on the

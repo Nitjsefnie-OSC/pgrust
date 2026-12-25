@@ -235,6 +235,12 @@ pub struct FnView<'s> {
     /// `Load`s whose only use was a `zext` to I64 (`fuse_narrow_moves`):
     /// the load zero-extends and the `zext` is renamed to it.
     pub load_zext: PgVec<'s, bool>,
+    /// `Select`s whose condition is a compare (`fuse_selects`): the frontend emits the compare and the conditional move;
+    /// the operands are `[a, b (unless an immediate), then, else]`.
+    pub select_cmp: VMap<'s, u32, FusedCmp>,
+    /// Loads, stores and `ptr_add`s whose address took in the `ptr_add`s under it (`fuse_memory_operands`): `(base, index
+    /// and scale, displacement)`, the operands `[base, index, ..]`.
+    pub address: VMap<'s, u32, (u32, Option<(u32, u32)>, i64)>,
     /// Zero stores widened by `fuse_stores`: two zero stores of one
     /// integer width to consecutive cells become one zero store of the
     /// next width (`strb wzr` x2 -> `strh wzr`, ...), keyed by the first.
@@ -567,6 +573,8 @@ impl<'s> FnView<'s> {
             icmp_flags: PgVec::new_in(mcx),
             load_zext: PgVec::new_in(mcx),
             store_zero_wide: VMap::new_in(mcx),
+            select_cmp: VMap::new_in(mcx),
+            address: VMap::new_in(mcx),
             fusions: 0,
             sink: PgVec::new_in(mcx),
         }
@@ -585,7 +593,7 @@ impl<'s> FnView<'s> {
     /// function (or the next compile, through `crate::Scratch`) reuses
     /// the allocations.
     pub fn clear(&mut self) {
-        let FnView { mcx: _, pass_ns: _, direct_uses, uses, def_inst, blocks, insts, splits, operands, ops_begin, ops_end, results, phis, num_values, num_slots, entry, has_calls, fused, term_fuse, term_const, force_fixed, no_fixed, block_freq, loops, preds, block_calls, rename, weight, const_of, nowrap, const_fused, phi_reuse, icmp_self_ext, shifted, trunc_sbfx, no_canon, ptr_add_override, load_override, store_override, icmp_flags, load_zext, store_pair, store_zero_wide, fusions: _, sink } = self;
+        let FnView { mcx: _, pass_ns: _, direct_uses, uses, def_inst, blocks, insts, splits, operands, ops_begin, ops_end, results, phis, num_values, num_slots, entry, has_calls, fused, term_fuse, term_const, force_fixed, no_fixed, block_freq, loops, preds, block_calls, rename, weight, const_of, nowrap, const_fused, phi_reuse, icmp_self_ext, shifted, trunc_sbfx, no_canon, ptr_add_override, load_override, store_override, icmp_flags, load_zext, store_pair, store_zero_wide, select_cmp, address, fusions: _, sink } = self;
         direct_uses.clear();
         uses.clear();
         def_inst.clear();
@@ -627,6 +635,8 @@ impl<'s> FnView<'s> {
         load_zext.clear();
         store_pair.clear();
         store_zero_wide.clear();
+        select_cmp.clear();
+        address.clear();
         sink.clear();
     }
 
@@ -696,10 +706,10 @@ impl<'s> FnView<'s> {
     /// shapecheck: the `FUSION_NAMES` bits this function's fusion passes took (narrow moves are marked at their sites).
     fn fusion_bits(&self) -> u8 {
         let mut b = 0u8;
-        b |= (self.term_fuse.iter().any(|t| t.is_some()) as u8) << 0;
+        b |= ((self.term_fuse.iter().any(|t| t.is_some()) || !self.select_cmp.is_empty()) as u8) << 0;
         b |= (self.const_fused.iter().any(|&c| c) as u8) << 1;
         b |= ((!self.icmp_self_ext.is_empty() || !self.shifted.is_empty() || !self.trunc_sbfx.is_empty()) as u8) << 2;
-        b |= ((!self.load_override.is_empty() || !self.ptr_add_override.is_empty() || !self.store_override.is_empty()) as u8) << 4;
+        b |= ((!self.load_override.is_empty() || !self.ptr_add_override.is_empty() || !self.store_override.is_empty() || !self.address.is_empty()) as u8) << 4;
         b |= ((!self.store_pair.is_empty() || !self.store_zero_wide.is_empty()) as u8) << 5;
         b |= (self.icmp_flags.iter().any(|&f| f) as u8) << 6;
         b
@@ -873,6 +883,7 @@ impl<'s> FnView<'s> {
         view.eliminate_dead(func);
         marks[9] = pass_end();
         view.fuse_compares(func, rules);
+        view.fuse_selects(func, rules);
         marks[10] = pass_end();
         view.fuse_immediates(func, rules);
         marks[11] = pass_end();
@@ -881,6 +892,7 @@ impl<'s> FnView<'s> {
         view.fuse_narrow_moves(func);
         marks[13] = pass_end();
         view.fuse_addresses(func, rules);
+        view.fuse_memory_operands(func, rules);
         marks[14] = pass_end();
         view.fuse_stores(func, rules);
         marks[15] = pass_end();
@@ -1627,6 +1639,25 @@ impl<'s> FnView<'s> {
             self.clear_operands(ii as u32);
             self.results[ii] = u32::MAX;
         }
+        // The bits of a value taken as another type and back (`bitcast (bitcast x)`) are `x`.
+        for ii in 0..self.insts.len() {
+            let VInst::Op { block, idx } = self.insts[ii] else { continue };
+            let inst = &func.blocks[block as usize].insts[idx as usize];
+            let (Some(r), Op::Conv { op: ConvOp::Bitcast, a, .. }) = (inst.result, &inst.op) else { continue };
+            let def = rename[a.index()] as usize;
+            if self.fused[ii] || not_of.get(def).is_none_or(|&d| d == u32::MAX) {
+                continue;
+            }
+            let VInst::Op { block: db, idx: di } = self.insts[not_of[def] as usize] else { continue };
+            let Op::Conv { op: ConvOp::Bitcast, a: x, .. } = func.blocks[db as usize].insts[di as usize].op else { continue };
+            if self.const_of[x.index()].is_some() || func.values[x.index()] != func.values[r.index()] {
+                continue;
+            }
+            rename[r.index()] = rename[x.index()];
+            self.fused[ii] = true;
+            self.clear_operands(ii as u32);
+            self.results[ii] = u32::MAX;
+        }
         // A `ptr_add` whose constant index and offset sum to zero (`base + 0 * s + 0`: the lowerer's state pointer
         // spelled from a stack slot) is its base.
         for ii in 0..self.insts.len() {
@@ -1984,6 +2015,168 @@ impl<'s> FnView<'s> {
         fuse
     }
 
+    /// Fuse a compare into the `Select`s that are its only uses, in the compare's block (`ImmRules::select_compare`): the
+    /// flags pick the value, the bool is never made. More than one select repeats the compare in the place of its test of
+    /// the bool; with a register on the right that keeps a second value alive, so only against an immediate.
+    fn fuse_selects(&mut self, func: &Function, rules: &dyn ImmRules) {
+        if !rules.select_compare() {
+            return;
+        }
+        let m = self.mcx;
+        let uses = self.uses_snapshot();
+        let def_inst = self.defs_snapshot(true);
+        let rename = copied_in(&self.rename, m);
+        let rn = |v: usize| rename.get(v).map_or(v, |r| *r as usize);
+        let nv = func.values.len();
+        let mut selects = filled_in(m, 0u32, uses.len());
+        let mut plan: PgVec<(u32, u32)> = PgVec::new_in(m); // (the compare's value, the select)
+        for ii in 0..self.insts.len() {
+            if self.fused[ii] {
+                continue;
+            }
+            let VInst::Op { block, idx } = self.insts[ii] else { continue };
+            let Op::Select { cond, .. } = func.blocks[block as usize].insts[idx as usize].op else { continue };
+            let c = rn(cond.index());
+            if c >= nv || def_inst[c] == u32::MAX {
+                continue;
+            }
+            let VInst::Op { block: cb, idx: ci } = self.insts[def_inst[c] as usize] else { continue };
+            if cb == block && matches!(func.blocks[cb as usize].insts[ci as usize].op, Op::Icmp { .. } | Op::Fcmp { .. }) {
+                selects[c] += 1;
+                plan.push_hot((c as u32, ii as u32));
+            }
+        }
+        let mut fused: PgVec<Option<FusedCmp>> = filled_in(m, None, uses.len());
+        for (c, ii) in plan {
+            let (c, ci) = (c as usize, def_inst[c as usize]);
+            if fused[c].is_none() {
+                let VInst::Op { block, idx } = self.insts[ci as usize] else { continue };
+                let imm = match func.blocks[block as usize].insts[idx as usize].op {
+                    Op::Icmp { b, .. } => self.const_of[b.index()].is_some_and(|(t, k)| rules.branch_cmp_imm(const_canon(t, k))),
+                    _ => false,
+                };
+                if selects[c] != uses[c] || (selects[c] > 1 && !imm) {
+                    continue;
+                }
+                fused[c] = Some(self.fuse_one_compare(func, rules, &uses, &def_inst, &rn, block as usize, ci, idx));
+            }
+            let f = fused[c].unwrap();
+            let VInst::Op { block, idx } = self.insts[ii as usize] else { continue };
+            let Op::Select { a, b, .. } = func.blocks[block as usize].insts[idx as usize].op else { continue };
+            match f.b {
+                Some(r) => self.set_operands(ii, &[f.a.0, r.0, a.0, b.0]),
+                None => self.set_operands(ii, &[f.a.0, a.0, b.0]),
+            }
+            put(&mut self.select_cmp, ii, f);
+        }
+        self.uses = uses;
+        self.def_inst = def_inst;
+    }
+
+    /// Memory operands (`ImmRules::memory_operands`, x86-64: `[base + index * scale + disp]`): a `ptr_add` whose every use
+    /// can take its sum goes into those uses. With a constant index the sum is a displacement, which a load, a store and
+    /// a `ptr_add` over it all take: the base lives on in the place of the sum. With an index in a register only one or two
+    /// loads and stores of its own block take it, since base and index then both live on.
+    fn fuse_memory_operands(&mut self, func: &Function, rules: &dyn ImmRules) {
+        if !rules.memory_operands() {
+            return;
+        }
+        const REACH: i64 = 1 << 20; // a term's bound: no chain of them leaves 32 bits
+        let m = self.mcx;
+        let uses = self.uses_snapshot();
+        let def_inst = self.defs_snapshot(true);
+        let rename = copied_in(&self.rename, m);
+        let rn = |v: usize| rename.get(v).map_or(v, |r| *r as usize);
+        let nv = func.values.len();
+        // a `ptr_add`'s sum: base, index and scale (none: constant), displacement
+        let sum = |this: &Self, op: &Op| -> Option<(u32, Option<(u32, u32)>, i64)> {
+            let Op::PtrAdd { base, index, scale, offset } = *op else { return None };
+            let (base, offset) = (rn(base.index()) as u32, offset as i64);
+            match this.const_of[index.index()] {
+                Some((t, k)) => Some((base, None, const_canon(t, k).checked_mul(scale as i64)?.checked_add(offset)?)),
+                None if scale == 0 => Some((base, None, offset)),
+                None => Some((base, Some((rn(index.index()) as u32, scale as u32)), offset)),
+            }
+        };
+        let op_at = |this: &Self, i: u32| -> Option<(u32, &Op)> {
+            match this.insts[i as usize] {
+                VInst::Op { block, idx } if !this.fused[i as usize] => Some((block, &func.blocks[block as usize].insts[idx as usize].op)),
+                _ => None,
+            }
+        };
+        // the `ptr_add` that defines `v`, where a use of block `ub` may take its sum in (`over`: the use is a `ptr_add`)
+        let under = |this: &Self, v: usize, ub: u32, over: bool| -> Option<(u32, Option<(u32, u32)>, i64)> {
+            let d = *def_inst.get(v).filter(|&&d| v < nv && d != u32::MAX)?;
+            let (db, op) = op_at(this, d)?;
+            let s = sum(this, op).filter(|s| s.2.abs() <= REACH)?;
+            match s.1 {
+                None => Some(s),
+                Some((_, scale)) => (!over && db == ub && uses[v] <= 2 && matches!(scale, 1 | 2 | 4 | 8)).then_some(s),
+            }
+        };
+        let mut takes = filled_in(m, 0u32, uses.len());
+        for ii in 0..self.insts.len() as u32 {
+            let Some((block, op)) = op_at(self, ii) else { continue };
+            let (ptr, reach, over, other) = match *op {
+                Op::Load { ptr, offset, .. } | Op::LoadZext { ptr, offset, .. } => (ptr, offset as i64, false, None),
+                Op::Store { ptr, offset, value, .. } if !func.values[value.index()].is_vector() => (ptr, offset as i64, false, Some(value)),
+                Op::PtrAdd { base, index, .. } => (base, sum(self, op).map_or(i64::MAX, |s| s.2), true, Some(index)),
+                _ => continue,
+            };
+            let p = rn(ptr.index());
+            if reach.checked_abs().is_some_and(|r| r <= REACH) && other.is_none_or(|o| rn(o.index()) != p) && under(self, p, block, over).is_some() {
+                takes[p] += 1;
+            }
+        }
+        let gone = |v: usize| takes[v] != 0 && takes[v] == uses[v];
+        let mut dead: PgVec<u32> = PgVec::new_in(m);
+        let mut plan: PgVec<(u32, (u32, Option<(u32, u32)>, i64))> = PgVec::new_in(m);
+        for ii in 0..self.insts.len() as u32 {
+            let Some((block, op)) = op_at(self, ii) else { continue };
+            let (mut base, mut index, mut disp, over) = match *op {
+                Op::Load { ptr, offset, .. } | Op::LoadZext { ptr, offset, .. } | Op::Store { ptr, offset, .. } => (rn(ptr.index()), None, offset as i64, false),
+                Op::PtrAdd { .. } => {
+                    if self.results[ii as usize] != u32::MAX && gone(rn(self.results[ii as usize] as usize)) {
+                        dead.push_hot(ii);
+                        continue;
+                    }
+                    let Some(s) = sum(self, op) else { continue };
+                    (s.0 as usize, s.1, s.2, true)
+                }
+                _ => continue,
+            };
+            let first = base;
+            while gone(base) {
+                let Some(s) = under(self, base, block, over || index.is_some() || base != first) else { break };
+                (base, disp) = (s.0 as usize, disp + s.2);
+                index = index.or(s.1);
+            }
+            if base != first {
+                plan.push_hot((ii, (base as u32, index, disp)));
+            }
+        }
+        for (ii, at) in plan {
+            // a load's address is its first operand, a `ptr_add`'s are all; what follows a store's is its value
+            let rest = match op_at(self, ii) {
+                Some((_, Op::Store { .. })) => self.inst_operands(ii).get(1).copied(),
+                _ => None,
+            };
+            let mut ops: PgVec<u32> = PgVec::new_in(m);
+            ops.push_hot(at.0);
+            ops.extend_hot(at.1.map(|x| x.0));
+            ops.extend_hot(rest);
+            self.set_operands(ii, &ops);
+            put(&mut self.address, ii, at);
+        }
+        for d in dead {
+            self.fused[d as usize] = true;
+            self.clear_operands(d);
+            self.results[d as usize] = u32::MAX;
+        }
+        self.uses = uses;
+        self.def_inst = def_inst;
+    }
+
     /// Fuse constants into immediate operands. A `Const` all of whose uses
     /// accept it as an immediate is never materialized.
     fn fuse_immediates(&mut self, func: &Function, rules: &dyn ImmRules) {
@@ -2020,6 +2213,23 @@ impl<'s> FnView<'s> {
                 if foldable[r.index()] == uses[r.index()] {
                     self.fused[ii] = true;
                     self.const_fused[r.index()] = true;
+                }
+            }
+        }
+        // Where every use that can fold does (`ImmRules::fold_each_use`), a constant other uses keep in a register is no
+        // operand of the ones that fold.
+        if rules.fold_each_use() {
+            for ii in 0..self.insts.len() {
+                if self.fused[ii] {
+                    continue;
+                }
+                let VInst::Op { block, idx } = self.insts[ii] else { continue };
+                let inst = &func.blocks[block as usize].insts[idx as usize];
+                let Some(c) = imm_operand(func, &self.const_of, &inst.op, rules).filter(|c| !self.const_fused[c.index()]) else { continue };
+                let mut ops = copied_in(self.inst_operands(ii as u32), self.mcx);
+                if let Some(at) = ops.iter().rposition(|&o| o == c.0) {
+                    ops.remove(at);
+                    self.set_operands(ii as u32, &ops);
                 }
             }
         }
@@ -3556,6 +3766,35 @@ pub trait ImmRules {
     fn bitfield_extract(&self) -> bool {
         false
     }
+    /// A `Select` on a compare is the compare and a conditional move (`fuse_selects`).
+    fn select_compare(&self) -> bool {
+        false
+    }
+    /// Loads and stores take `[base + index * scale + disp]` (`fuse_memory_operands`).
+    fn memory_operands(&self) -> bool {
+        false
+    }
+    /// A constant folds into every use that takes it, whether or not another use needs it in a register.
+    fn fold_each_use(&self) -> bool {
+        false
+    }
+    /// `k` folds into a store of an integer or a pointer.
+    fn store_imm(&self, k: i64) -> bool {
+        self.select_zero() && k == 0
+    }
+    /// `k` folds into a multiplication.
+    fn mul_imm(&self, k: i64) -> bool {
+        let _ = k;
+        false
+    }
+    /// The and/or/xor of a `Bool` and a constant folds.
+    fn bool_imm(&self) -> bool {
+        false
+    }
+    /// An `iand` with the low 32 bits' mask is a 32-bit move.
+    fn mask32(&self) -> bool {
+        false
+    }
     /// A constant passed to a phi is materialized at the edge
     /// (`fuse_immediates` counts such uses as folded).
     fn phi_const(&self) -> bool {
@@ -3590,10 +3829,12 @@ pub fn imm_operand(func: &Function, consts: &[Option<(Type, u64)>], op: &Op, rul
     match *op {
         Op::IntBin { op, a, b } => {
             let ty = func.values[a.index()];
-            if ty == Type::Bool {
+            if ty == Type::Bool && !(rules.bool_imm() && matches!(op, IntBinOp::And | IntBinOp::Or | IntBinOp::Xor)) {
                 return None;
             }
             let fold = |k: i64, v: Value| match op {
+                IntBinOp::And if k == u32::MAX as i64 && rules.mask32() => Some(v),
+                IntBinOp::Mul => rules.mul_imm(k).then_some(v),
                 IntBinOp::Add | IntBinOp::Sub => rules.add_imm(k).then_some(v),
                 IntBinOp::And | IntBinOp::Or | IntBinOp::Xor => rules.logical_imm(k).then_some(v),
                 IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr | IntBinOp::Rotl => (k >= 0 && k < ty.bytes() as i64 * 8).then_some(v),
@@ -3606,7 +3847,7 @@ pub fn imm_operand(func: &Function, consts: &[Option<(Type, u64)>], op: &Op, rul
             // way (`k + x`: the lowerer's running offsets start from a
             // constant); the frontend takes the other operand as the
             // register source.
-            if matches!(op, IntBinOp::Add | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) {
+            if matches!(op, IntBinOp::Add | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor | IntBinOp::Mul) {
                 if let Some(k) = c(a) {
                     return fold(k, a);
                 }
@@ -3627,8 +3868,9 @@ pub fn imm_operand(func: &Function, consts: &[Option<(Type, u64)>], op: &Op, rul
             rules.cmp_imm(k).then_some(b)
         }
         Op::Store { value, .. } => {
-            // A stored integer zero comes from the zero register.
-            (rules.select_zero() && c(value) == Some(0) && !func.values[value.index()].is_float()).then_some(value)
+            // A stored integer zero comes from the zero register, or the constant is the store's immediate.
+            let ty = func.values[value.index()];
+            (!ty.is_float() && !ty.is_vector() && c(value).is_some_and(|k| rules.store_imm(k))).then_some(value)
         }
         Op::Select { cond, a, b } => {
             let _ = cond;

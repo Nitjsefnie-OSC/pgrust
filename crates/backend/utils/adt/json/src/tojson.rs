@@ -89,6 +89,22 @@ fn resolve_output(typoid: Oid) -> PgResult<(Oid, Option<FmgrInfo>)> {
 }
 
 /// C: json_categorize_type (jsonfuncs.c:5999) with is_jsonb=false.
+/// CVE-2026-116303: a type's cast to json is called for the current user only with EXECUTE on it.
+pub fn check_cast_execute(mcx: Mcx<'_>, funcid: Oid) -> PgResult<()> {
+    let userid = miscinit_seams::get_user_id::call();
+    // PROCEDURE_RELATION_ID, ACL_EXECUTE (1 << 7).
+    let aclresult = aclchk_seams::object_aclcheck::call(types_core::catalog::PROCEDURE_RELATION_ID, funcid, userid, 1 << 7)?;
+    if aclresult != 0 {
+        let name = lsyscache::get_func_name(mcx, funcid)?;
+        aclchk_seams::aclcheck_error::call(
+            aclresult,
+            types_nodes::parsenodes::ObjectType::OBJECT_FUNCTION as i32,
+            name.as_ref().map(|n| n.as_str()).unwrap_or(""),
+        )?;
+    }
+    objectaccess::InvokeFunctionExecuteHook(funcid)
+}
+
 pub fn json_categorize_type(typoid: Oid) -> PgResult<TypeCat> {
     let typoid = lsyscache::getBaseType(typoid)?;
     let (category, (outfuncoid, outfunc)) = match typoid {
@@ -346,6 +362,7 @@ pub fn datum_to_json_internal(
         Cast => {
             // outfunc is the cast function: returns json text, appended
             // verbatim (json.c JSONTYPE_CAST arm).
+            check_cast_execute(mcx, cat.outfuncoid)?;
             let flinfo = cat.outfunc.as_mut().expect("cast function");
             let d = types_fmgr::function_call1_coll_in(flinfo, InvalidOid, mcx, val)?;
             // SAFETY: the cast to json returns a live text varlena datum.

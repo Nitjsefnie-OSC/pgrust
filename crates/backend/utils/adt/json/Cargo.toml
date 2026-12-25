@@ -9,6 +9,10 @@ name = "adt_json"
 path = "src/lib.rs"
 
 [dependencies]
+types_nodes = { path = "../../../../_support/types/nodes" }
+objectaccess = { path = "../../../catalog/objectaccess" }
+miscinit_seams = { path = "../../init/miscinit_seams" }
+aclchk_seams = { path = "../../../catalog/aclchk_seams" }
 adt_date = { path = "../adt_date" }
 adt_datetime = { path = "../adt_datetime" }
 adt_timestamp = { path = "../adt_timestamp" }

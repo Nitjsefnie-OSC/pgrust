@@ -220,6 +220,7 @@ pub fn datum_to_jsonb_internal<'mcx>(
             // outfunc is the cast function: json text parsed into the builder
             // (jsonb.c JSONTYPE_CAST falls into the JSONTYPE_JSON arm).
             let flinfo = cat.outfunc.as_mut().expect("cast function");
+            adt_json::tojson::check_cast_execute(mcx, flinfo.fn_oid)?;
             let d = types_fmgr::function_call1_coll_in(flinfo, InvalidOid, mcx, val)?;
             let image = detoast_datum(mcx, d)?;
             return crate::io::parse_json_into(mcx, ps, varlena_payload(image));

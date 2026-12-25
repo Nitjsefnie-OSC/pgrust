@@ -436,6 +436,7 @@ dependencies = [
 name = "adt_json"
 version = "0.1.0"
 dependencies = [
+ "aclchk_seams",
  "adt_date",
  "adt_datetime",
  "adt_timestamp",
@@ -448,6 +449,8 @@ dependencies = [
  "lsyscache",
  "mbutils",
  "mcx",
+ "miscinit_seams",
+ "objectaccess",
  "pg_string",
  "pqformat",
  "stack_depth",
@@ -458,6 +461,7 @@ dependencies = [
  "types_core",
  "types_error",
  "types_fmgr",
+ "types_nodes",
  "types_tuple",
  "varlena",
  "wchar",

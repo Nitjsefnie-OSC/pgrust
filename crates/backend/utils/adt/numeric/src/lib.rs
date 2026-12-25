@@ -52,6 +52,7 @@ pub use math::{
     numeric_sqrt_into, power_var, sqrt_var, width_bucket_numeric,
 };
 pub use ops::*;
+pub use short::scaled_image;
 pub use var::{
     make_result, make_result_into, make_result_opt_error, var_to_uint64, NumericImage, NumericVar,
     VarView,

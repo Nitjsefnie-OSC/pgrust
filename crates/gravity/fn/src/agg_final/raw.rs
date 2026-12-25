@@ -97,6 +97,9 @@ fn dyn_term(x: &[u8]) -> DynTerm {
 
 /// The image of the `NumDyn` sum `v`, its display scale `dscale`.
 fn dyn_image(v: i128, dscale: u64) -> PgResult<NumericImage> {
+    if let Some(img) = adt_numeric::scaled_image(v, NUM_DYN_SCALE as i32, dscale as i32) {
+        return Ok(img);
+    }
     let top = (v >> 127) as u64;
     wide_image([v as u64, (v >> 64) as u64, top, top], NUM_DYN_SCALE, dscale as i64)
 }

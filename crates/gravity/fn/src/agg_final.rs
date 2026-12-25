@@ -122,10 +122,7 @@ gravity_abi::host! {
 
 /// D4567: mantissa `m` at `scale` as an image of display scale `d` (at least `scale`): its digits, then zeros.
 fn padded(m: i128, scale: i64, d: i64) -> types_error::PgResult<adt_numeric::NumericImage> {
-    let img = adt_numeric::fixed_scale::fixed_scale_unpack_i128(m, scale as i32)?;
-    let mut v = adt_numeric::NumericVar::from_view(img.num().view());
-    v.dscale = d.max(scale) as i32;
-    adt_numeric::make_result(v.view())
+    adt_numeric::scaled_image(m, scale as i32, d.max(scale) as i32).ok_or_else(|| adt_numeric::numeric_overflow_error().into())
 }
 
 /// A sum slot's sticky special (lowerv2 M6 §4.10): `hi == SENT_HI`, `lo` the code — a NaN, `Infinity` or `-Infinity` sum as PostgreSQL's.

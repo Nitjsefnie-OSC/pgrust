@@ -703,6 +703,9 @@ fn rounded_integer_var(var: VarView<'_>) -> NumericVar {
 }
 
 pub fn var_to_int64(var: VarView<'_>) -> Option<i64> {
+    if let Some(v) = crate::short::to_int(&var) {
+        return Some(v);
+    }
     let rounded = rounded_integer_var(var);
     let ndigits = rounded.ndigits;
     if ndigits == 0 {

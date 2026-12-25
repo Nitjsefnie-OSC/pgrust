@@ -69,6 +69,28 @@ pub(crate) fn int(val: i64, out: &mut NumericImage) {
     put(out, val < 0, val.unsigned_abs() as u128, 0, 0);
 }
 
+/// `val` times 10 to the -`scale` at display scale `dscale`, which no digit of it lies past; `None`: past the format or
+/// the 128 bits.
+pub fn scaled_image(val: i128, scale: i32, dscale: i32) -> Option<NumericImage> {
+    let pad = -scale & (DEC_DIGITS - 1);
+    let mag = val.unsigned_abs().checked_mul(POW10[pad as usize])?;
+    let mut out = NumericImage::empty();
+    put(&mut out, val < 0, mag, -(scale + pad) / DEC_DIGITS, dscale).then_some(out)
+}
+
+/// `v` rounded half away from zero, if its whole part has four digits at most; `v` is finite.
+#[inline]
+pub(crate) fn to_int(v: &VarView<'_>) -> Option<i64> {
+    if v.weight > 3 {
+        return None;
+    }
+    let digits = v.digits.get(..v.ndigits as usize)?;
+    let at = |i: i32| usize::try_from(i).ok().and_then(|i| digits.get(i)).map_or(0, |&d| d as i64);
+    let whole = (0..=v.weight).fold(0, |t, i| t * NBASE as i64 + at(i));
+    let mag = whole + (at(v.weight + 1) >= NBASE as i64 / 2) as i64;
+    Some(if v.sign == NUMERIC_NEG { -mag } else { mag })
+}
+
 pub(crate) fn mul(a: &VarView<'_>, b: &VarView<'_>, out: &mut NumericImage) -> bool {
     let (Some((x, ex)), Some((y, ey))) = (load(a), load(b)) else { return false };
     let dscale = a.dscale + b.dscale;
@@ -109,7 +131,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let (mut served, mut quotients) = (0, 0);
+        let (mut served, mut quotients, mut whole) = (0, 0, 0);
         for round in 0..200_000 {
             let mut text = |n: u64| {
                 let mag = next() % 10u64.pow((n % 17) as u32);
@@ -135,8 +157,24 @@ mod tests {
                 assert!(out == image(&r), "{x:?} / {y:?}");
                 quotients += 1;
             }
+            if let Some(v) = to_int(&x) {
+                let mut r = NumericVar::from_view(x);
+                r.round(0);
+                r.strip();
+                assert!(image(&crate::var::int64_to_var(v)) == image(&r), "{x:?} is not {v}");
+                whole += 1;
+            }
         }
-        assert!(served > 100_000 && quotients > 50_000, "{served} products, {quotients} quotients served");
+        assert!(served > 100_000 && quotients > 50_000 && whole > 100_000, "{served} products, {quotients} quotients, {whole} casts served");
+        for (v, scale, dscale) in [(0, 3, 3), (1, 0, 0), (-1, 20, 20), (120_000, 4, 9), (-5_000_050, 5, 5), (i128::MAX / 1000, 3, 7), (i64::MIN as i128, 1, 1), (10i128.pow(30), 20, 20)] {
+            let mut r = NumericVar::new();
+            crate::var::int128_to_var(v * 10i128.pow((-scale & 3) as u32), &mut r);
+            if v != 0 {
+                r.weight -= (scale + 3) / 4;
+            }
+            r.dscale = dscale;
+            assert!(scaled_image(v, scale, dscale) == Some(image(&r)), "{v} at {scale}");
+        }
         for v in [0, 1, -1, 9999, 10_000, -10_000, 120_000_000, i64::MAX, i64::MIN] {
             let mut out = NumericImage::empty();
             int(v, &mut out);

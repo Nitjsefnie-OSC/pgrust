@@ -25,7 +25,7 @@
 //! (at a shared S, value ↦ value·10^S is order-preserving), so i64 zone maps
 //! over packed chunks are sound.
 
-use crate::var::{int128_to_var, make_result, NumericImage, NumericVar};
+use crate::var::NumericImage;
 pub use crate::float_cast::{fixed_scale_to_f32, fixed_scale_to_f64};
 use crate::{Num, NBASE, NUMERIC_DSCALE_MAX, NUMERIC_NEG, NUMERIC_POS};
 use types_error::PgResult;
@@ -126,21 +126,7 @@ pub fn fixed_scale_fit(num: Num<'_>, scale: i32) -> Option<i64> {
 pub fn fixed_scale_unpack(v: i64, scale: i32) -> PgResult<NumericImage> {
     debug_assert!((0..=NUMERIC_DSCALE_MAX).contains(&scale));
     debug_assert!(v.unsigned_abs() <= FIXED_SCALE_MANT_ABS_MAX as u64);
-    let mut var = NumericVar::new();
-    if v == 0 {
-        var.set_zero();
-        var.dscale = scale;
-        return make_result(var.view());
-    }
-    // value = (v × 10^shift) × 10000^-((scale+shift)/4): pad the fraction to
-    // a whole base-10000 digit, then shift whole digits via the weight
-    // (keypack's reconstruction, with dscale fixed at the shared scale).
-    let shift = (4 - (scale % 4)) % 4;
-    let mval = (v as i128) * 10i128.pow(shift as u32);
-    int128_to_var(mval, &mut var);
-    var.weight -= (scale + shift) / 4;
-    var.dscale = scale;
-    make_result(var.view())
+    fixed_scale_unpack_i128(v as i128, scale)
 }
 
 /// [`fixed_scale_unpack`] widened to i128 mantissas — the AGGREGATE-side
@@ -155,20 +141,7 @@ pub fn fixed_scale_unpack(v: i64, scale: i32) -> PgResult<NumericImage> {
 /// arm exists so the law stays total, never wrapping.
 pub fn fixed_scale_unpack_i128(v: i128, scale: i32) -> PgResult<NumericImage> {
     debug_assert!((0..=NUMERIC_DSCALE_MAX).contains(&scale));
-    let mut var = NumericVar::new();
-    if v == 0 {
-        var.set_zero();
-        var.dscale = scale;
-        return make_result(var.view());
-    }
-    let shift = (4 - (scale % 4)) % 4;
-    let mval = v
-        .checked_mul(10i128.pow(shift as u32))
-        .ok_or_else(|| Box::new(crate::numeric_overflow_error()))?;
-    int128_to_var(mval, &mut var);
-    var.weight -= (scale + shift) / 4;
-    var.dscale = scale;
-    make_result(var.view())
+    crate::scaled_image(v, scale, scale).ok_or_else(|| crate::numeric_overflow_error().into())
 }
 
 /// Why a chunk refused the fast lane (the writer's demotion reason).

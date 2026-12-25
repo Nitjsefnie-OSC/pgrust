@@ -554,7 +554,8 @@ fn prune_apply(
                 relation,
                 buffer,
                 conflict_xid,
-                true,
+                // freezing alone needs no cleanup lock in redo
+                do_prune,
                 reason,
                 &mut frozen[..*nfrozen],
                 &redirected[..*nredirected * 2],

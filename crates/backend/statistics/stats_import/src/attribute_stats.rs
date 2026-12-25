@@ -249,14 +249,14 @@ fn attribute_statistics_update(mcx: Mcx<'_>, args: &[Arg]) -> PgResult<bool> {
         result = false;
     }
 
-    let StatType { atttypid, atttypmod, atttyptype, mut atttypcoll, eq_opr, lt_opr } =
+    let StatType { atttypid, basetypid, atttypmod, atttyptype, mut atttypcoll, eq_opr, lt_opr } =
         get_attr_stat_type(mcx, reloid, attnum)?;
     let _ = &mut atttypcoll;
 
     let mut elemtypid = InvalidOid;
     let mut elem_eq_opr = InvalidOid;
     if do_mcelem || do_dechist {
-        match get_elem_stat_type(atttypid)? {
+        match get_elem_stat_type(basetypid)? {
             Some((etid, eeo)) => {
                 elemtypid = etid;
                 elem_eq_opr = eeo;
@@ -489,10 +489,10 @@ fn attribute_statistics_update(mcx: Mcx<'_>, args: &[Arg]) -> PgResult<bool> {
         // upstream 08454e8b2def (18.5): Fix multirange type handling in pg_restore_attribute_stats()
         // A multirange steps down to its range type for the bounds histogram
         // only, as multirange_typanalyze does.
-        let bounds_typid = if lsyscache::type_is_multirange(atttypid)? {
-            lsyscache::get_multirange_range(atttypid)?
+        let bounds_typid = if lsyscache::type_is_multirange(basetypid)? {
+            lsyscache::get_multirange_range(basetypid)?
         } else {
-            atttypid
+            basetypid
         };
 
         match text_to_stavalues(
@@ -575,6 +575,8 @@ fn attribute_statistics_update(mcx: Mcx<'_>, args: &[Arg]) -> PgResult<bool> {
 
 struct StatType {
     atttypid: Oid,
+    /// The type behind any domain; `atttyptype` is its typtype.
+    basetypid: Oid,
     atttypmod: i32,
     atttyptype: i8,
     atttypcoll: Oid,
@@ -642,9 +644,10 @@ fn get_attr_stat_type(mcx: Mcx<'_>, reloid: Oid, attnum: AttrNumber) -> PgResult
     // are the column type's own (MCVs and histograms of a multirange column
     // are multirange arrays); only range_bounds_histogram steps down.
 
-    // finds the right operators even if atttypid is a domain
+    // Statistics of a domain are those of its base type.
+    let basetypid = lsyscache::getBaseType(atttypid)?;
     let tce = typcache::lookup_type_cache(
-        atttypid,
+        basetypid,
         typcache::TYPECACHE_LT_OPR | typcache::TYPECACHE_EQ_OPR,
     )?;
     let atttyptype = tce.typtype();
@@ -652,13 +655,13 @@ fn get_attr_stat_type(mcx: Mcx<'_>, reloid: Oid, attnum: AttrNumber) -> PgResult
     let lt_opr = tce.lt_opr();
 
     // Collation for tsvector is DEFAULT_COLLATION_OID (compute_tsvector_stats).
-    if atttypid == TSVECTOROID {
+    if basetypid == TSVECTOROID {
         atttypcoll = DEFAULT_COLLATION_OID;
     }
 
     rel.close(NoLock as LOCKMODE)?;
 
-    Ok(StatType { atttypid, atttypmod, atttyptype, atttypcoll, eq_opr, lt_opr })
+    Ok(StatType { atttypid, basetypid, atttypmod, atttyptype, atttypcoll, eq_opr, lt_opr })
 }
 
 fn get_elem_stat_type(atttypid: Oid) -> PgResult<Option<(Oid, Oid)>> {

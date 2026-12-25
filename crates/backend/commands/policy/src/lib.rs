@@ -12,7 +12,7 @@ use types_core::{AttrNumber, InvalidOid, Oid, RELATION_RELATION_ID};
 use types_error::{
     PgError, PgResult, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INSUFFICIENT_PRIVILEGE,
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_WRONG_OBJECT_TYPE, WARNING,
+    ERRCODE_WARNING_PRIVILEGE_NOT_REVOKED, ERRCODE_WRONG_OBJECT_TYPE, WARNING,
 };
 use types_nodes::parsenodes::{AlterPolicyStmt, CreatePolicyStmt, ObjectType, RenameStmt};
 use types_nodes::{Node, NodeList};
@@ -766,6 +766,26 @@ pub fn RemoveRoleFromObjectPolicy<'mcx>(
     let td = pg_policy_rel.descr();
     let (relid_d, _) = getattr(td, tuple, Anum_pg_policy_polrelid);
     let relid = relid_d.as_oid();
+
+    // Only the table's owner takes the role out of the policy (CVE-2026-116311); true: the policy stays as it is.
+    if !aclchk::object_ownercheck(RELATION_RELATION_ID, relid, miscinit::GetUserId())? {
+        let (name, _) = getattr(td, tuple, Anum_pg_policy_polname);
+        // SAFETY: a name attribute of the scanned tuple, NUL-terminated and alive until the scan's end below
+        let name = unsafe { core::ffi::CStr::from_ptr(name.as_usize() as *const core::ffi::c_char) }.to_string_lossy();
+        let role = miscinit::GetUserNameFromId(mcx, roleid, false)?.expect("noerr=false");
+        let table = lsyscache::relation::get_rel_name(mcx, relid)?;
+        elog::ereport(WARNING)
+            .errcode(ERRCODE_WARNING_PRIVILEGE_NOT_REVOKED)
+            .errmsg(format!(
+                "role \"{}\" could not be removed from policy \"{name}\" for table \"{}\"",
+                role.as_str(),
+                table.as_ref().map_or("", |t| t.as_str()),
+            ))
+            .finish(types_error::ErrorLocation::new("policy.c", 0, "RemoveRoleFromObjectPolicy"))?;
+        genam::systable_endscan(mcx, scan)?;
+        pg_policy_rel.close(RowExclusiveLock)?;
+        return Ok(true);
+    }
 
     let roles = polroles_attr(td, tuple)?;
     let remaining: Vec<Oid> = roles.iter().copied().filter(|&r| r != roleid).collect();

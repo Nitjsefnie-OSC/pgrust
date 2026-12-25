@@ -1429,6 +1429,21 @@ fn cases() -> Vec<Case> {
         }
         v.push(one(format!("{name}->text NULL"), move |m| coerce_via_io(m, konst(m, t.0, t.1, t.2, None), TEXTOID)));
     }
+    // --- casts between integers and numerics by a leaf (`host::leaf`), and a quotient of two ---
+    for (name, t, p, f) in [("int2", i2, &i16d, 1782), ("int4", i4, &i32d, 1740), ("int8", i8, &i64d, 1781)] {
+        for (i, &a) in p.iter().enumerate() {
+            v.push(one(format!("{name}->numeric [{i}]"), move |m| funcexpr(m, f, NUMERICOID, 0, &[konst(m, t.0, t.1, t.2, Some(a))])));
+            v.push(one(format!("{name}->numeric / 7 [{i}]"), move |m| {
+                opexpr(m, 1727, NUMERICOID, 0, &[funcexpr(m, f, NUMERICOID, 0, &[konst(m, t.0, t.1, t.2, Some(a))]), funcexpr(m, 1740, NUMERICOID, 0, &[int4(m, Some(7))])])
+            }));
+        }
+        v.push(one(format!("{name}->numeric NULL"), move |m| funcexpr(m, f, NUMERICOID, 0, &[konst(m, t.0, t.1, t.2, None)])));
+    }
+    for a in ["0", "0.5", "-0.5", "2.4999", "-9999.5", "2147483647.4", "2147483647.5", "-2147483648.5", "9999999999999999.5", "9223372036854775807", "9223372036854775808", "NaN", "Infinity"] {
+        for (name, f, rt) in [("int4", 1744, INT4OID), ("int8", 1779, INT8OID)] {
+            v.push(one(format!("numeric->{name} {a}"), move |m| funcexpr(m, f, rt, 0, &[lit(m, NUMERICOID, a)])));
+        }
+    }
     for not in [false, true] {
         v.push(one(format!("text in: NULL scalar not={not}"), move |m| text_in(m, not, konst(m, TEXTOID, -1, false, None), &[Some("a"), Some("b")])));
     }

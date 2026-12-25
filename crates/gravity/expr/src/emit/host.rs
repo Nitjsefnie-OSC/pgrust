@@ -178,12 +178,22 @@ pub fn leaf(call: &Call) -> Option<Leaf> {
         return None;
     }
     let by_value = |name, addr| Some(Leaf { name, addr, region: false });
+    let in_region = |name, addr| Some(Leaf { name, addr, region: true });
     match shim.name {
         "texteq" if varlena::bytes_decide_equality(call.collation) => by_value("gravity_expr::text_eq", text_eq as *const () as usize),
         "textne" if varlena::bytes_decide_equality(call.collation) => by_value("gravity_expr::text_ne", text_ne as *const () as usize),
         "numeric_float8" => by_value("gravity_expr::numeric_f8", numeric_f8 as *const () as usize),
-        "textcat" => Some(Leaf { name: "gravity_expr::text_cat", addr: text_cat as *const () as usize, region: true }),
-        "text_right" => Some(Leaf { name: "gravity_expr::text_right", addr: text_right as *const () as usize, region: true }),
+        "numeric_int4" => by_value("gravity_expr::numeric_i4", numeric_i4 as *const () as usize),
+        "numeric_int8" => by_value("gravity_expr::numeric_i8", numeric_i8 as *const () as usize),
+        "int2_numeric" => in_region("gravity_expr::int2_num", int2_num as *const () as usize),
+        "int4_numeric" => in_region("gravity_expr::int4_num", int4_num as *const () as usize),
+        "int8_numeric" => in_region("gravity_expr::int8_num", int8_num as *const () as usize),
+        "numeric_add" => in_region("gravity_expr::num_add", num_add as *const () as usize),
+        "numeric_sub" => in_region("gravity_expr::num_sub", num_sub as *const () as usize),
+        "numeric_mul" => in_region("gravity_expr::num_mul", num_mul as *const () as usize),
+        "numeric_div" => in_region("gravity_expr::num_div", num_div as *const () as usize),
+        "textcat" => in_region("gravity_expr::text_cat", text_cat as *const () as usize),
+        "text_right" => in_region("gravity_expr::text_right", text_right as *const () as usize),
         _ => None,
     }
 }
@@ -381,6 +391,112 @@ gravity_abi::host! {
             }
             None => STATUS_NULL as u64,
         }
+    }
+}
+
+/// `STATUS_OK` with numeric `a` as an integer in `out`, if `T` holds it, else a miss.
+/// # Safety — as `numeric_f8`.
+#[inline(always)]
+unsafe fn num_int<T: TryFrom<i64>>(a: u64, out: u64) -> u64 {
+    match digits_of(a, |p| adt_numeric::short_int(adt_numeric::Num::from_payload(p))) {
+        Some(v) if T::try_from(v).is_ok() => {
+            *(out as *mut i64) = v;
+            STATUS_OK as u64
+        }
+        _ => STATUS_NULL as u64,
+    }
+}
+
+/// `STATUS_OK` with `image` in `region` and its address in `out`; a miss without an image or room for it.
+/// # Safety — as `new_text`.
+#[inline(always)]
+unsafe fn put_num(image: Option<adt_numeric::ShortImage>, region: u64, out: u64) -> u64 {
+    let Some(image) = image else { return STATUS_NULL as u64 };
+    let b = image.as_bytes();
+    let Some(p) = (*(region as *mut Region)).reserve(b.len()) else { return STATUS_NULL as u64 };
+    core::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+    *(out as *mut i64) = p as i64;
+    STATUS_OK as u64
+}
+
+/// `a op b` as `put_num`.
+/// # Safety — `a` and `b` are non-null numeric datums; the rest as `new_text`.
+#[inline(always)]
+unsafe fn num_op(op: adt_numeric::Op, a: u64, b: u64, region: u64, out: u64) -> u64 {
+    use adt_numeric::Num;
+    let image = digits_of(a, |a| digits_of(b, |b| adt_numeric::short_op(op, Num::from_payload(a), Num::from_payload(b))));
+    put_num(image, region, out)
+}
+
+gravity_abi::host! {
+    /// `numeric_int4`'s leaf (`leaf`).
+    /// # Safety — as `numeric_f8`.
+    pub unsafe fn numeric_i4(a: u64, out: u64) -> u64 {
+        num_int::<i32>(a, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `numeric_int8`'s leaf.
+    /// # Safety — as `numeric_f8`.
+    pub unsafe fn numeric_i8(a: u64, out: u64) -> u64 {
+        num_int::<i64>(a, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `int2_numeric`'s leaf.
+    /// # Safety — `region` is a live `Region`, `out` a live word.
+    pub unsafe fn int2_num(v: u64, region: u64, out: u64) -> u64 {
+        put_num(Some(adt_numeric::int_image(v as i16 as i64)), region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `int4_numeric`'s leaf.
+    /// # Safety — `region` is a live `Region`, `out` a live word.
+    pub unsafe fn int4_num(v: u64, region: u64, out: u64) -> u64 {
+        put_num(Some(adt_numeric::int_image(v as i32 as i64)), region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `int8_numeric`'s leaf.
+    /// # Safety — `region` is a live `Region`, `out` a live word.
+    pub unsafe fn int8_num(v: u64, region: u64, out: u64) -> u64 {
+        put_num(Some(adt_numeric::int_image(v as i64)), region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `numeric_add`'s leaf: short numerics.
+    /// # Safety — as `num_op`.
+    pub unsafe fn num_add(a: u64, b: u64, region: u64, out: u64) -> u64 {
+        num_op(adt_numeric::Op::Add, a, b, region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `numeric_sub`'s leaf: short numerics.
+    /// # Safety — as `num_op`.
+    pub unsafe fn num_sub(a: u64, b: u64, region: u64, out: u64) -> u64 {
+        num_op(adt_numeric::Op::Sub, a, b, region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `numeric_mul`'s leaf: short numerics.
+    /// # Safety — as `num_op`.
+    pub unsafe fn num_mul(a: u64, b: u64, region: u64, out: u64) -> u64 {
+        num_op(adt_numeric::Op::Mul, a, b, region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// `numeric_div`'s leaf: short numerics.
+    /// # Safety — as `num_op`.
+    pub unsafe fn num_div(a: u64, b: u64, region: u64, out: u64) -> u64 {
+        num_op(adt_numeric::Op::Div, a, b, region, out)
     }
 }
 

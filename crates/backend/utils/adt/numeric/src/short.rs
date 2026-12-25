@@ -1,10 +1,10 @@
-//! Products, quotients and casts of short numerics (four digits of NBASE at most) in 128-bit integers, written straight into
+//! Sums, products, quotients and casts of short numerics (four digits of NBASE at most) in 128-bit integers, written straight into
 //! the packed image: the digits `mul_var`, `div_var` and `make_result_into` give, without their work space. Each function
 //! says whether it served; the caller's general way takes the rest, the errors among it.
 
-use crate::var::{make_result_into, NumericImage, VarView};
+use crate::var::{make_result_into, short_header, NumericImage, VarView};
 use crate::{
-    numeric_can_be_short, select_div_scale, NumericDigit, DEC_DIGITS, NBASE, NUMERIC_DSCALE_MAX,
+    numeric_can_be_short, select_div_scale, Num, NumericDigit, DEC_DIGITS, NBASE, NUMERIC_DSCALE_MAX,
     NUMERIC_NEG, NUMERIC_POS, NUMERIC_SHORT, NUMERIC_SHORT_SIGN_MASK,
 };
 
@@ -28,9 +28,9 @@ fn load(v: &VarView<'_>) -> Option<(u64, i32)> {
     Some((d.iter().fold(0, |t, &x| t * NBASE as u64 + x as u64), v.weight - v.ndigits + 1))
 }
 
-/// `mag` times NBASE to the `exp`, negated if `neg`, with `dscale` as an image.
-#[inline]
-fn put(out: &mut NumericImage, neg: bool, mag: u128, exp: i32, dscale: i32) -> bool {
+/// `mag`'s digits, without zeros at either end, as `buf[at..end]`; `buf[DIGITS - 1]` counts ones.
+#[inline(always)]
+fn digits(mag: u128) -> ([NumericDigit; DIGITS], usize, usize) {
     let mut buf = [0 as NumericDigit; DIGITS];
     let mut at = DIGITS;
     let mut rest = mag;
@@ -50,12 +50,19 @@ fn put(out: &mut NumericImage, neg: bool, mag: u128, exp: i32, dscale: i32) -> b
         buf[at] = (rest % NBASE as u64) as NumericDigit;
         rest /= NBASE as u64;
     }
-    let weight = if mag == 0 { 0 } else { exp + (DIGITS - at) as i32 - 1 };
-    let neg = neg && mag != 0;
     let mut end = DIGITS;
     while end > at && buf[end - 1] == 0 {
         end -= 1;
     }
+    (buf, at, end)
+}
+
+/// `mag` times NBASE to the `exp`, negated if `neg`, with `dscale` as an image.
+#[inline]
+fn put(out: &mut NumericImage, neg: bool, mag: u128, exp: i32, dscale: i32) -> bool {
+    let (buf, at, end) = digits(mag);
+    let weight = if mag == 0 { 0 } else { exp + (DIGITS - at) as i32 - 1 };
+    let neg = neg && mag != 0;
     let digits = &buf[at..end];
     if numeric_can_be_short(dscale, weight) {
         out.set_short(neg, dscale, weight, digits);
@@ -65,13 +72,33 @@ fn put(out: &mut NumericImage, neg: bool, mag: u128, exp: i32, dscale: i32) -> b
     make_result_into(VarView { ndigits: digits.len() as i32, weight, sign, dscale, digits }, out)
 }
 
-/// An integer's image, always the short form, in place.
-pub struct IntImage {
-    words: [u16; 8],
+/// `put` in place; `None`: not the short form.
+#[inline]
+fn image(neg: bool, mag: u128, exp: i32, dscale: i32) -> Option<ShortImage> {
+    let (buf, at, end) = digits(mag);
+    let weight = if mag == 0 { 0 } else { exp + (DIGITS - at) as i32 - 1 };
+    if !numeric_can_be_short(dscale, weight) {
+        return None;
+    }
+    let n = end - at;
+    let mut words = [0u16; 16];
+    let bytes = (((6 + 2 * n) as u32) << 2).to_ne_bytes();
+    words[0] = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    words[1] = u16::from_ne_bytes([bytes[2], bytes[3]]);
+    words[2] = short_header(neg && mag != 0, dscale, weight);
+    for i in 0..n {
+        words[3 + i] = buf[at + i] as u16;
+    }
+    Some(ShortImage { words, n: 3 + n })
+}
+
+/// A short form image in place.
+pub struct ShortImage {
+    words: [u16; 16],
     n: usize,
 }
 
-impl IntImage {
+impl ShortImage {
     pub(crate) fn words(&self) -> &[u16] {
         &self.words[..self.n]
     }
@@ -85,8 +112,8 @@ impl IntImage {
 }
 
 #[inline]
-pub fn int_image(val: i64) -> IntImage {
-    let mut buf = [0u16; 8];
+pub fn int_image(val: i64) -> ShortImage {
+    let mut buf = [0u16; 16];
     let mut rest = val.unsigned_abs();
     // the digits, lowest first, without the zeros below them
     let (mut digits, mut n, mut len) = ([0u16; 5], 0, 0);
@@ -106,7 +133,7 @@ pub fn int_image(val: i64) -> IntImage {
     for i in 0..n {
         buf[3 + i] = digits[n - 1 - i];
     }
-    IntImage { words: buf, n: 3 + n }
+    ShortImage { words: buf, n: 3 + n }
 }
 
 /// `val` times 10 to the -`scale` at display scale `dscale`, which no digit of it lies past; `None`: past the format or
@@ -131,23 +158,78 @@ pub(crate) fn to_int(v: &VarView<'_>) -> Option<i64> {
     Some(if v.sign == NUMERIC_NEG { -mag } else { mag })
 }
 
-pub(crate) fn mul(a: &VarView<'_>, b: &VarView<'_>, out: &mut NumericImage) -> bool {
-    let (Some((x, ex)), Some((y, ey))) = (load(a), load(b)) else { return false };
+/// The four operations of `short_op`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// `a` and `b` under `op` as the operators give it; `None`: an operand or the result is not short, or the operator raises.
+#[inline]
+pub fn short_op(op: Op, a: Num<'_>, b: Num<'_>) -> Option<ShortImage> {
+    if a.is_special() || b.is_special() {
+        return None;
+    }
+    let (a, b) = (&a.view(), &b.view());
+    let (neg, mag, exp, dscale) = match op {
+        Op::Add | Op::Sub => sum(a, b, op == Op::Sub)?,
+        Op::Mul => product(a, b)?,
+        Op::Div => quotient(a, b)?,
+    };
+    image(neg, mag, exp, dscale)
+}
+
+/// `num` as an integer, rounded as its casts round, if its whole part has four digits at most.
+#[inline]
+pub fn short_int(num: Num<'_>) -> Option<i64> {
+    if num.is_special() { None } else { to_int(&num.view()) }
+}
+
+/// Sign, magnitude, exponent and display scale of a result, as `put` takes them.
+type Parts = (bool, u128, i32, i32);
+
+#[inline]
+fn sum(a: &VarView<'_>, b: &VarView<'_>, minus: bool) -> Option<Parts> {
+    let ((x, ex), (y, ey)) = (load(a)?, load(b)?);
+    let exp = ex.min(ey);
+    let at = |mag: u64, e: i32, neg: bool| {
+        let v = POW10.get((e - exp) as usize * DEC_DIGITS as usize)?.checked_mul(mag as u128)?;
+        // two of them stay within an i128
+        i128::try_from(v).ok().filter(|v| *v < 1 << 126).map(|v| if neg { -v } else { v })
+    };
+    let v = at(x, ex, a.sign == NUMERIC_NEG)? + at(y, ey, (b.sign == NUMERIC_NEG) != minus)?;
+    Some((v < 0, v.unsigned_abs(), exp, a.dscale.max(b.dscale)))
+}
+
+#[inline]
+fn product(a: &VarView<'_>, b: &VarView<'_>) -> Option<Parts> {
+    let ((x, ex), (y, ey)) = (load(a)?, load(b)?);
     let dscale = a.dscale + b.dscale;
-    dscale <= NUMERIC_DSCALE_MAX && put(out, a.sign != b.sign, x as u128 * y as u128, ex + ey, dscale)
+    (dscale <= NUMERIC_DSCALE_MAX).then_some((a.sign != b.sign, x as u128 * y as u128, ex + ey, dscale))
 }
 
 /// Rounded half away from zero at PostgreSQL's scale for a quotient, as `div_var` with `round` and `exact`.
-pub(crate) fn div(a: &VarView<'_>, b: &VarView<'_>, out: &mut NumericImage) -> bool {
-    let (Some((x, ex)), Some((y @ 1.., ey))) = (load(a), load(b)) else { return false };
+#[inline]
+fn quotient(a: &VarView<'_>, b: &VarView<'_>) -> Option<Parts> {
+    let ((x, ex), (y @ 1.., ey)) = (load(a)?, load(b)?) else { return None };
     let rscale = select_div_scale(*a, *b);
     let pad = -rscale & (DEC_DIGITS - 1);
-    let pow = |n: i32| usize::try_from(n).ok().and_then(|n| POW10.get(n)).copied();
-    let Some(n) = pow(rscale + DEC_DIGITS * (ex - ey)).and_then(|p| p.checked_mul(x as u128)) else { return false };
+    let n = POW10.get(usize::try_from(rscale + DEC_DIGITS * (ex - ey)).ok()?)?.checked_mul(x as u128)?;
     let q = n / y as u128;
     let up = (n - q * y as u128) * 2 >= y as u128;
-    let Some(mag) = (q + up as u128).checked_mul(POW10[pad as usize]) else { return false };
-    put(out, a.sign != b.sign, mag, -(rscale + pad) / DEC_DIGITS, rscale)
+    let mag = (q + up as u128).checked_mul(POW10[pad as usize])?;
+    Some((a.sign != b.sign, mag, -(rscale + pad) / DEC_DIGITS, rscale))
+}
+
+pub(crate) fn mul(a: &VarView<'_>, b: &VarView<'_>, out: &mut NumericImage) -> bool {
+    product(a, b).is_some_and(|(neg, mag, exp, dscale)| put(out, neg, mag, exp, dscale))
+}
+
+pub(crate) fn div(a: &VarView<'_>, b: &VarView<'_>, out: &mut NumericImage) -> bool {
+    quotient(a, b).is_some_and(|(neg, mag, exp, dscale)| put(out, neg, mag, exp, dscale))
 }
 
 #[cfg(test)]
@@ -171,7 +253,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let (mut served, mut quotients, mut whole) = (0, 0, 0);
+        let (mut served, mut quotients, mut whole, mut sums) = (0, 0, 0, 0);
         for round in 0..200_000 {
             let mut text = |n: u64| {
                 let mag = next() % 10u64.pow((n % 17) as u32);
@@ -197,6 +279,17 @@ mod tests {
                 assert!(out == image(&r), "{x:?} / {y:?}");
                 quotients += 1;
             }
+            for op in [Op::Add, Op::Sub, Op::Mul, Op::Div] {
+                let Some(img) = short_op(op, a.num(), b.num()) else { continue };
+                let general = match op {
+                    Op::Add => crate::numeric_add_common(a.num(), b.num()),
+                    Op::Sub => crate::numeric_sub_common(a.num(), b.num()),
+                    Op::Mul => crate::numeric_mul_common(a.num(), b.num()),
+                    Op::Div => crate::numeric_div_common(a.num(), b.num()),
+                };
+                assert_eq!(img.as_bytes(), general.unwrap().as_bytes(), "{op:?}: {x:?}, {y:?}");
+                sums += matches!(op, Op::Add | Op::Sub) as u32;
+            }
             if let Some(v) = to_int(&x) {
                 let mut r = NumericVar::from_view(x);
                 r.round(0);
@@ -205,7 +298,7 @@ mod tests {
                 whole += 1;
             }
         }
-        assert!(served > 100_000 && quotients > 50_000 && whole > 100_000, "{served} products, {quotients} quotients, {whole} casts served");
+        assert!(served > 100_000 && quotients > 50_000 && whole > 100_000 && sums > 200_000, "{sums} sums, {served} products, {quotients} quotients, {whole} casts served");
         for (v, scale, dscale) in [(0, 3, 3), (1, 0, 0), (-1, 20, 20), (120_000, 4, 9), (-5_000_050, 5, 5), (i128::MAX / 1000, 3, 7), (i64::MIN as i128, 1, 1), (10i128.pow(30), 20, 20)] {
             let mut r = NumericVar::new();
             crate::var::int128_to_var(v * 10i128.pow((-scale & 3) as u32), &mut r);

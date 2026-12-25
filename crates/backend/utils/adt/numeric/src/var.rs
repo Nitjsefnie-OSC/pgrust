@@ -411,6 +411,15 @@ impl Default for NumericVar {
     }
 }
 
+/// The short form's header (`numeric_can_be_short`).
+#[inline]
+pub(crate) fn short_header(neg: bool, dscale: i32, weight: i32) -> u16 {
+    (if neg { NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK } else { NUMERIC_SHORT })
+        | ((dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
+        | (if weight < 0 { NUMERIC_SHORT_WEIGHT_SIGN_MASK } else { 0 })
+        | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK)
+}
+
 /// Owned packed numeric: the full varlena image (4-byte varlena header +
 /// numeric payload). u16-backed so the digit array is always 2-byte aligned;
 /// backing storage cycles through the TLS pool (C pallocs per result).
@@ -491,17 +500,7 @@ impl NumericImage {
     #[inline]
     pub(crate) fn set_short(&mut self, neg: bool, dscale: i32, weight: i32, digits: &[NumericDigit]) {
         self.reset_payload_len(NUMERIC_HDRSZ_SHORT - VARHDRSZ + digits.len() * 2);
-        self.words[2] = (if neg {
-            NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK
-        } else {
-            NUMERIC_SHORT
-        }) | ((dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
-            | (if weight < 0 {
-                NUMERIC_SHORT_WEIGHT_SIGN_MASK
-            } else {
-                0
-            })
-            | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK);
+        self.words[2] = short_header(neg, dscale, weight);
         copy_digits(&mut self.words[3..], digits);
     }
 

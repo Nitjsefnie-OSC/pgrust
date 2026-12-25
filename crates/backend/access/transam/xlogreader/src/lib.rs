@@ -1142,7 +1142,6 @@ impl<'mcx> XLogReaderState<'mcx> {
             let slot = slot.unwrap();
 
             let mcx = self.mcx;
-            let read_rec_ptr = self.v.ReadRecPtr;
             let next_lsn = self.NextRecPtr;
             let decoded = {
                 let XLogReaderState {
@@ -1170,7 +1169,7 @@ impl<'mcx> XLogReaderState<'mcx> {
                     &slot,
                     &record_hdr,
                     src,
-                    read_rec_ptr,
+                    rec_ptr,
                     &mut err,
                 )
             };
@@ -1904,7 +1903,7 @@ fn decode_record<'mcx>(
     slot: &AllocSlot,
     record_hdr: &XLogRecord,
     record_bytes: &[u8],
-    read_rec_ptr: XLogRecPtr,
+    rec_ptr: XLogRecPtr,
     err: &mut ErrSink<'_, '_>,
 ) -> Option<DecodedXLogRecord<'mcx>> {
     let mut ptr: usize = SIZE_OF_XLOG_RECORD;
@@ -1923,7 +1922,7 @@ fn decode_record<'mcx>(
         ($size:expr) => {{
             let sz = $size;
             if (remaining as usize) < sz {
-                let (h, l) = lsn_fmt(read_rec_ptr);
+                let (h, l) = lsn_fmt(rec_ptr);
                 report_invalid!(err, "record with invalid length at {:X}/{:X}", h, l);
                 return None;
             }
@@ -1951,7 +1950,7 @@ fn decode_record<'mcx>(
             toplevel_xid = read_u32(header_field!(4), 0);
         } else if (block_id as usize) <= XLR_MAX_BLOCK_ID {
             if (block_id as i32) <= max_block_id {
-                let (h, l) = lsn_fmt(read_rec_ptr);
+                let (h, l) = lsn_fmt(rec_ptr);
                 report_invalid!(err, "out-of-order block_id {} at {:X}/{:X}", block_id, h, l);
                 return None;
             }
@@ -1970,7 +1969,7 @@ fn decode_record<'mcx>(
 
             blk.data_len = read_u16(header_field!(2), 0);
             if blk.has_data && blk.data_len == 0 {
-                let (h, l) = lsn_fmt(read_rec_ptr);
+                let (h, l) = lsn_fmt(rec_ptr);
                 report_invalid!(
                     err,
                     "BKPBLOCK_HAS_DATA set, but no data included at {:X}/{:X}",
@@ -1980,7 +1979,7 @@ fn decode_record<'mcx>(
                 return None;
             }
             if !blk.has_data && blk.data_len != 0 {
-                let (h, l) = lsn_fmt(read_rec_ptr);
+                let (h, l) = lsn_fmt(rec_ptr);
                 report_invalid!(
                     err,
                     "BKPBLOCK_HAS_DATA not set, but data length is {} at {:X}/{:X}",
@@ -2020,7 +2019,7 @@ fn decode_record<'mcx>(
                         || blk.hole_length == 0
                         || blk.bimg_len as usize == BLCKSZ)
                 {
-                    let (h, l) = lsn_fmt(read_rec_ptr);
+                    let (h, l) = lsn_fmt(rec_ptr);
                     report_invalid!(
                         err,
                         "BKPIMAGE_HAS_HOLE set, but hole offset {} length {} block image length {} at {:X}/{:X}",
@@ -2035,7 +2034,7 @@ fn decode_record<'mcx>(
                 if blk.bimg_info & BKPIMAGE_HAS_HOLE == 0
                     && (blk.hole_offset != 0 || blk.hole_length != 0)
                 {
-                    let (h, l) = lsn_fmt(read_rec_ptr);
+                    let (h, l) = lsn_fmt(rec_ptr);
                     report_invalid!(
                         err,
                         "BKPIMAGE_HAS_HOLE not set, but hole offset {} length {} at {:X}/{:X}",
@@ -2047,7 +2046,7 @@ fn decode_record<'mcx>(
                     return None;
                 }
                 if BKPIMAGE_COMPRESSED(blk.bimg_info) && blk.bimg_len as usize == BLCKSZ {
-                    let (h, l) = lsn_fmt(read_rec_ptr);
+                    let (h, l) = lsn_fmt(rec_ptr);
                     report_invalid!(
                         err,
                         "BKPIMAGE_COMPRESSED set, but block image length {} at {:X}/{:X}",
@@ -2061,11 +2060,11 @@ fn decode_record<'mcx>(
                     && !BKPIMAGE_COMPRESSED(blk.bimg_info)
                     && blk.bimg_len as usize != BLCKSZ
                 {
-                    let (h, l) = lsn_fmt(read_rec_ptr);
+                    let (h, l) = lsn_fmt(rec_ptr);
                     report_invalid!(
                         err,
                         "neither BKPIMAGE_HAS_HOLE nor BKPIMAGE_COMPRESSED set, but block image length is {} at {:X}/{:X}",
-                        blk.data_len,
+                        blk.bimg_len,
                         h,
                         l
                     );
@@ -2080,7 +2079,7 @@ fn decode_record<'mcx>(
             } else {
                 match rlocator {
                     None => {
-                        let (h, l) = lsn_fmt(read_rec_ptr);
+                        let (h, l) = lsn_fmt(rec_ptr);
                         report_invalid!(
                             err,
                             "BKPBLOCK_SAME_REL set but no previous rel at {:X}/{:X}",
@@ -2094,14 +2093,14 @@ fn decode_record<'mcx>(
             }
             blk.blkno = read_u32(header_field!(4), 0);
         } else {
-            let (h, l) = lsn_fmt(read_rec_ptr);
+            let (h, l) = lsn_fmt(rec_ptr);
             report_invalid!(err, "invalid block_id {} at {:X}/{:X}", block_id, h, l);
             return None;
         }
     }
 
     if remaining != datatotal {
-        let (h, l) = lsn_fmt(read_rec_ptr);
+        let (h, l) = lsn_fmt(rec_ptr);
         report_invalid!(err, "record with invalid length at {:X}/{:X}", h, l);
         return None;
     }
@@ -2116,7 +2115,7 @@ fn decode_record<'mcx>(
         ($len:expr) => {{
             let len = $len as usize;
             if (remaining as usize) < len {
-                let (h, l) = lsn_fmt(read_rec_ptr);
+                let (h, l) = lsn_fmt(rec_ptr);
                 report_invalid!(err, "record with invalid length at {:X}/{:X}", h, l);
                 return None;
             }

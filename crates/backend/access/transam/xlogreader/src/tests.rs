@@ -267,7 +267,8 @@ fn crc_failure_reports_checksum_error() {
 }
 
 // Decodes a single record whose raw body is `body` (framed + CRC'd by
-// WalSim::append) and returns the reader's deferred error message.
+// WalSim::append) and returns the reader's deferred error message without
+// its location.
 fn decode_corrupt_body(body: &[u8]) -> String {
     let mut w = WalSim::new();
     let l1 = w.append(0, 0, 0, body);
@@ -277,16 +278,17 @@ fn decode_corrupt_body(body: &[u8]) -> String {
     r.XLogBeginRead(l1);
     let res = r.XLogReadRecord(&mut src).unwrap();
     assert_eq!(res, None, "corrupt record must fail to decode");
-    r.errormsg().expect("decode failure reports an error").to_owned()
+    let msg = r.errormsg().expect("decode failure reports an error");
+    // the location is that of the record being decoded, not of the last one consumed
+    let at = format!(" at {:X}/{:X}", l1 >> 32, l1 as u32);
+    msg.strip_suffix(&at).unwrap_or_else(|| panic!("{msg:?} ends not in {at:?}")).to_owned()
 }
 
 // Cargo-fuzz decoder crashes (2026-07-08): wire-controlled u32/u16 arithmetic
 // in decode_record must reject the record with C's report_invalid_record
 // error, not abort (overflow-checks) or panic (unconditional slice bound).
 // Bytes are the minimized libFuzzer repros; message strings are byte-identical
-// to xlogreader.c DecodeXLogRecord (PG 18.3). The LSN is 0/0 because C
-// prints state->ReadRecPtr, which only advances on record consumption — it
-// is still InvalidXLogRecPtr while decoding the first record.
+// to xlogreader.c DecodeXLogRecord (PG 18.3).
 #[test]
 fn fuzz_add_overflow_lib1827_reports_invalid_length() {
     // DATA_LONG main_data_len = 0xFFFFFFFF wraps datatotal (l177 27-byte repro).
@@ -296,7 +298,7 @@ fn fuzz_add_overflow_lib1827_reports_invalid_length() {
     ];
     assert_eq!(
         decode_corrupt_body(body),
-        "record with invalid length at 0/0"
+        "record with invalid length"
     );
 }
 
@@ -306,7 +308,7 @@ fn fuzz_subtract_underflow_lib1890_reports_invalid_length() {
     let body = &[0x06, 0xfb, 0x01, 0x00, 0x00, 0xc2, 0x1e, 0x00, 0x00];
     assert_eq!(
         decode_corrupt_body(body),
-        "BKPIMAGE_HAS_HOLE not set, but hole offset 30 length 24064 at 0/0"
+        "BKPIMAGE_HAS_HOLE not set, but hole offset 30 length 24064"
     );
 }
 
@@ -323,7 +325,7 @@ fn fuzz_bimg_slice_oob_wave2_reports_invalid_length() {
     ];
     assert_eq!(
         decode_corrupt_body(body),
-        "record with invalid length at 0/0"
+        "record with invalid length"
     );
 }
 

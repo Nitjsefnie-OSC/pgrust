@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::sync::atomic::Ordering::{Relaxed, Release, SeqCst};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 
 pub(crate) use adt_timestamp::TimestampDifferenceMilliseconds as timestamp_difference_milliseconds;
 use elog::{elog, ereport, PCT_M};
@@ -269,8 +270,12 @@ fn require_empty_or_seam(rel: &str, installed: bool, what: &str) {
     }
 }
 
+/// Whether hot standby's start has started pg_subtrans in this recovery.
+static RECOVERY_SUBTRANS_STARTED: AtomicBool = AtomicBool::new(false);
+
 pub fn StartupXLOG() -> PgResult<()> {
     let ctl = XLogCtl();
+    RECOVERY_SUBTRANS_STARTED.store(false, Release);
 
     if !XRecOffIsValid(control_file().checkPoint) {
         return ereport(FATAL)
@@ -520,6 +525,7 @@ pub fn StartupXLOG() -> PgResult<()> {
             );
 
             subtrans_seams::startup_subtrans::call(oldest_active_xid)?;
+            RECOVERY_SUBTRANS_STARTED.store(true, Release);
 
             if was_shutdown {
                 // C: fake running-xacts record for a shut-down server — only
@@ -1634,7 +1640,8 @@ pub fn CreateRestartPoint(flags: i32) -> PgResult<bool> {
     PreallocXlogFiles(endptr, replay_tli)?;
 
     // DEBT(savepoint lane): same TruncateSUBTRANS skip as CreateCheckPoint.
-    if guc_tables::vars::EnableHotStandby.read()
+    // Recovery without hot standby never starts pg_subtrans.
+    if RECOVERY_SUBTRANS_STARTED.load(Acquire)
         && subtrans_seams::truncate_subtrans::is_installed()
     {
         subtrans_seams::truncate_subtrans::call(

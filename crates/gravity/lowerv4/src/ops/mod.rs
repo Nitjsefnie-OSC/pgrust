@@ -270,6 +270,7 @@ pub fn strategy_rows(r: Strategy) -> &'static [Mech] {
         strategy::NUM_SCALE => const { &[crate::ops::agg::numeric::strategies::num_window::ROWS.strategies[1].1] },
         strategy::NUM_DIV => const { &[crate::ops::agg::numeric::strategies::num_window::ROWS.strategies[2].1] },
         strategy::NUM_SIDE => const { &[crate::ops::agg::numeric::num_dyn::ROWS.strategies[0].1] },
+        strategy::VALUE_LIST => const { &[crate::ops::agg::trans::value_list::ROWS.strategies[0].1] },
         strategy::NUM_CTE => const { &[crate::ops::agg::numeric::strategies::num_window::ROWS.strategies[3].1] },
         strategy::OWNER_COUNT => const { &[crate::ops::sort::topn::strategies::owner_count::ROWS.strategies[0].1] },
         strategy::PERCODE_LENGTH => const { &[crate::dict::percode_len::ROWS.strategies[0].1] },

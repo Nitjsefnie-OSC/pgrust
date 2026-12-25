@@ -154,7 +154,7 @@ pub(crate) fn make<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize) -> PgBox<'g,
     if let Some(d) = distinct.as_mut() {
         d.set_at = at(W_RECORD + rec.layout.size().div_ceil(8) as u8); // the set's words after the record's
     }
-    let copies = rec.aggs.iter().any(|a| crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode || crate::ops::shared::agg::order_keyed(&a.d) || crate::ops::agg::numeric::num_dyn::of(&a.d).is_some()) || (0..rec.reps.len()).any(|i| crate::table::emit_key::copies(&rec, i)); // N13: a keyed numeric extreme's side copies
+    let copies = rec.aggs.iter().any(|a| crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode || crate::ops::shared::agg::order_keyed(&a.d) || crate::ops::agg::numeric::num_dyn::of(&a.d).is_some() || crate::ops::agg::trans::value_list::listed(&a.d)) || (0..rec.reps.len()).any(|i| crate::table::emit_key::copies(&rec, i)); // N13: a keyed numeric extreme's side copies
     let ncols = g.keys.iter().map(|kd| kd.resno.max(0) as usize).max().unwrap_or(0);
     let count = !rec.sentinel_owned() && distinct.is_none();
     let flag = union.map(|(union, _)| px.frame_word(WordKey::UnionFlag { union }));
@@ -481,6 +481,10 @@ pub(crate) fn finals_of<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, e
         }
         // D3224 A3: an avg sharing its sum's slot (rec.rs `share`) finishes over that slot and its own count
         let (v, null) = match (r.share(a), r.layout.slot_kind(a.d.slot as usize)) {
+            (s, _) if crate::ops::agg::trans::value_list::listed(&a.d) => {
+                let d = direct(r, b, env, a, row).unwrap_or_else(|| crate::refuse!(r.node, Reason::Bug { payload: "a percentile without its fraction" }));
+                a.class.finish_direct(b, env, &r.decl(a), r.slot(rec, s.unwrap_or(a).d.slot), &d[..])
+            }
             (Some(s), _) => a.class.finish_shared(b, env, &r.decl(a), r.slot(rec, s.d.slot), r.slot(rec, a.d.slot)),
             (None, kind) => match (kind, direct(r, b, env, a, row)) {
                 (SlotKind::AggState | SlotKind::AggHome, None) => a.class.finish(b, env, &r.decl(a), r.slot(rec, a.d.slot)), // V4R-375
@@ -512,13 +516,15 @@ pub(crate) fn finals_of<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, e
 fn direct<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, a: &Agg<'_>, row: &RowVals) -> Option<PgVec<'e, (Value, Value)>> {
     let ag = a.d.node.as_aggref()?;
     let args = &ag.aggdirectargs;
-    if args.iter().all(|n| n.as_const().is_some_and(|c| !c.constisnull)) {
+    // a value list's final is no host's with bound arguments: its constant is given, compiled as any expression
+    let listed = crate::ops::agg::trans::value_list::listed(&a.d);
+    if !listed && args.iter().all(|n| n.as_const().is_some_and(|c| !c.constisnull)) {
         return None;
     }
     let node = r.node;
     let mut out = mcx::reserved_in(args.len(), env.mcx);
     for (i, n) in args.iter().enumerate() {
-        if let Some(c) = n.as_const() {
+        if let Some(c) = n.as_const().filter(|_| !listed) {
             out.push_in((env.zero, b.iconst(Type::I64, (if c.constisnull { DIRECT_NULL } else { DIRECT_BOUND }) as i64)));
             continue;
         }
@@ -579,7 +585,7 @@ pub(crate) fn direct_exprs<'g, 'p>(px: &mut Px<'g, 'p>, g: &GroupDecl<'p>, node:
         let Some(r) = d.node.as_aggref() else { continue };
         for (i, n) in r.aggdirectargs.iter().enumerate() {
             let bare = n.as_relabel_type().map_or(n, |x| x.arg).as_var().is_some(); // `direct` reads a key of one image itself
-            if n.as_const().is_some() || bare || !keyed(n) || effects::of_expr(&cx, n, &effects::PLAIN).acts {
+            if n.as_const().is_some() && !crate::ops::agg::trans::value_list::listed(d) || bare || !keyed(n) || effects::of_expr(&cx, n, &effects::PLAIN).acts {
                 continue;
             }
             let cell = crate::cell::Cell::of_expr(crate::step::project::out_of(gx, n, node), 0, 0, crate::cell::Nullable::Maybe);

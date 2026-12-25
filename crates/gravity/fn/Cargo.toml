@@ -47,6 +47,7 @@ adt_cash = { path = "../../backend/utils/adt/cash" }
 adt_char = { path = "../../backend/utils/adt/char" }
 adt_date = { path = "../../backend/utils/adt/adt_date" }
 adt_float = { path = "../../backend/utils/adt/float" }
+fp_contract = { path = "../../_support/fp_contract" }
 adt_int = { path = "../../backend/utils/adt/int" }
 adt_int8 = { path = "../../backend/utils/adt/int8" }
 adt_like = { path = "../../backend/utils/adt/like" }

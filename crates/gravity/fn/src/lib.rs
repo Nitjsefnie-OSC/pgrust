@@ -588,3 +588,4 @@ unsafe fn payload_of<R>(datum: *const u8, f: impl FnOnce(&[u8]) -> R) -> Result<
 /// The datum types the shims and `FmgrCall` speak (a kernel names them through this crate, never `datum` itself).
 pub use datum::{Datum, NullableDatum};
 pub mod typesem;
+pub mod value_list;

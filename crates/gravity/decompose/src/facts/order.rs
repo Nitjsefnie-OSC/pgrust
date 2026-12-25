@@ -206,9 +206,24 @@ pub fn unordered_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child:
 }
 
 /// One call with no DISTINCT, ORDER BY or direct argument of its own whose class is `absorb_free`: a count, an exact sum
-/// or average (integer, numeric, money, interval), an integer / tid / byte-identical min or max, a bool or bit fold.
+/// or average (integer, numeric, money, interval), an integer / tid / byte-identical min or max, a bool or bit fold; or a
+/// percentile kept as its values (`value_listed`).
 pub(crate) fn call_order_free(b: &Builder<'_, '_>, r: &Aggref<'_>) -> bool {
-    r.agglevelsup == 0 && r.aggorder.is_nil() && r.aggdistinct.is_nil() && r.aggdirectargs.is_nil() && class_absorb_free(b, r)
+    r.agglevelsup == 0 && r.aggorder.is_nil() && r.aggdistinct.is_nil() && r.aggdirectargs.is_nil() && class_absorb_free(b, r) || value_listed(b, r)
+}
+
+/// percentile_cont(float8) WITHIN GROUP (ORDER BY float8, ascending) at one constant fraction, folded whole: its
+/// answer is the group's values' alone, so a group that hashes its rows keeps them as a list in its record (road
+/// `agg.value_list`) and needs no Sort.
+pub(crate) fn value_listed(b: &Builder<'_, '_>, r: &Aggref<'_>) -> bool {
+    const PERCENTILE_CONT_FLOAT8: u32 = 3974;
+    const FLOAT8_LT: u32 = 672;
+    r.aggfnoid == PERCENTILE_CONT_FLOAT8
+        && (r.agglevelsup, r.aggsplit, r.args.len(), r.aggorder.len(), r.aggdirectargs.len()) == (0, 0, 1, 1, 1)
+        && r.aggdistinct.is_nil()
+        && r.aggorder.nth(0).as_sort_group_clause().is_some_and(|c| c.sortop == FLOAT8_LT)
+        && r.aggdirectargs.nth(0).as_const().is_some_and(|c| !c.constisnull)
+        && b.facts.default_on_road_on(crate::ops::shared::agg::VALUE_LIST_ROAD)
 }
 
 /// A DISTINCT call with no ORDER BY or direct argument whose distinct set folds the same in any row order: a count

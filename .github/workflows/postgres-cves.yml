@@ -1,5 +1,5 @@
-# Files an issue when PostgreSQL publishes a security fix this port has not looked at (scripts/postgres-cves.py): an
-# advisory comes without any commit here, so only a schedule sees it.
+# Files an issue when a security hole of PostgreSQL or of a library built in is published that this server has not on record
+# (scripts/postgres-cves.py): an advisory comes without any commit here, so only a schedule sees it.
 name: postgres CVEs
 
 on:
@@ -27,6 +27,7 @@ jobs:
           sparse-checkout: |
             scripts/postgres-cves.py
             postgres-reference.lock
+            Cargo.lock
           sparse-checkout-cone-mode: false
       - run: python3 -m doctest scripts/postgres-cves.py
       - run: python3 scripts/postgres-cves.py

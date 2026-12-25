@@ -1085,6 +1085,14 @@ pub fn AlterSubscription<'mcx>(
 
                 CheckAlterSubOption(&sub, "failover", update_failover, is_top_level)?;
 
+                // the slot to alter is looked up by its name (PostgreSQL 74f9265)
+                if is_set(opts.specified_opts, SUBOPT_SLOT_NAME) {
+                    return Err(err(
+                        "\"slot_name\" and \"failover\" cannot be altered at the same time",
+                        ERRCODE_SYNTAX_ERROR,
+                    ));
+                }
+
                 values[(Anum_pg_subscription_subfailover - 1) as usize] =
                     Datum::from_bool(opts.failover);
                 replaces[(Anum_pg_subscription_subfailover - 1) as usize] = true;

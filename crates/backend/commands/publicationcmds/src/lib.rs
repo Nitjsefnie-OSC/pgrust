@@ -373,7 +373,6 @@ fn OpenTableList<'mcx>(
         }
 
         let relkind = rel.rd_rel.relkind as u8;
-        let relname = rel.name().to_string();
         rels.push(PubRelOpen {
             relation: rel,
             whereClause: t.whereClause,
@@ -393,18 +392,19 @@ fn OpenTableList<'mcx>(
                 // publicationcmds.c:1745: same cancel point per partition child
                 check_for_interrupts()?;
                 if relids.contains(&childrelid) {
-                    // publicationcmds.c:1763/1775 name `rel`: the relation
-                    // opened most recently, the parent or a prior child.
-                    let last_opened = rels.last().map_or(relname.as_str(), |r| r.relation.name());
+                    // the table listed twice (PostgreSQL f574b2e)
+                    let listed = |e: fn(&str) -> Box<PgError>| -> PgResult<Box<PgError>> {
+                        Ok(e(lsyscache::get_rel_name(mcx, childrelid)?.as_deref().unwrap_or_default()))
+                    };
                     if childrelid != myrelid
                         && (t.whereClause.is_some() || relids_with_rf.contains(&childrelid))
                     {
-                        return Err(conflicting_rf(last_opened));
+                        return Err(listed(conflicting_rf)?);
                     }
                     if childrelid != myrelid
                         && (!t.columns.is_nil() || relids_with_collist.contains(&childrelid))
                     {
-                        return Err(conflicting_collist(last_opened));
+                        return Err(listed(conflicting_collist)?);
                     }
                     continue;
                 }

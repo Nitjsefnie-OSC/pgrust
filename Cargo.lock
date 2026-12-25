@@ -11250,6 +11250,7 @@ name = "logicalrelation"
 version = "0.1.0"
 dependencies = [
  "amapi",
+ "catalog",
  "catalog_namespace",
  "datum",
  "elog",
@@ -20921,6 +20922,7 @@ dependencies = [
  "init_small",
  "launcher",
  "lmgr",
+ "logicalrelation",
  "lsyscache",
  "mbutils",
  "mcx",

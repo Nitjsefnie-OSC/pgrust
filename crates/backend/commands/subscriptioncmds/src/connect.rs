@@ -458,11 +458,7 @@ pub(crate) fn AlterSubscription_refresh<'mcx>(
                 location: -1,
             };
             let relid = catalog_namespace::RangeVarGetRelid(&rv, types_rel::AccessShareLock, false)?;
-            crate::CheckSubscriptionRelkind(
-                lsyscache::get_rel_relkind(relid)? as u8,
-                nspname,
-                relname,
-            )?;
+            logicalrelation::check_target_rel(relid, nspname, relname)?;
             pubrel_local_oids.push(relid);
 
             if subrel_local_oids.binary_search(&relid).is_err() {

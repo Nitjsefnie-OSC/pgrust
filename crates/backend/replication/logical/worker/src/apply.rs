@@ -1659,7 +1659,7 @@ fn apply_handle_tuple_routing<'mcx>(
     // The partition set can change, so CREATE/ALTER SUBSCRIPTION-time
     // checks are insufficient.
     let (partnsp, partname) = partition_names(mcx, &partrel)?;
-    logicalrelation::check_relkind(partrel.rd_rel.relkind as u8, &partnsp, &partname)?;
+    logicalrelation::check_target_rel(partrel.rd_id, &partnsp, &partname)?;
 
     let root_to_leaf = proute.leaf_attrmap(idx);
     let mut remoteslot_part = tableam_real::table_slot_create(mcx, &partrel)?;
@@ -1788,7 +1788,7 @@ fn apply_handle_tuple_routing<'mcx>(
                 )?;
                 let newpartrel = proute.leaf_rel(new_idx).alias();
                 let (newnsp, newname) = partition_names(mcx, &newpartrel)?;
-                logicalrelation::check_relkind(newpartrel.rd_rel.relkind as u8, &newnsp, &newname)?;
+                logicalrelation::check_target_rel(newpartrel.rd_id, &newnsp, &newname)?;
 
                 do_delete(mcx, &partrel, &mut localslot)?;
 

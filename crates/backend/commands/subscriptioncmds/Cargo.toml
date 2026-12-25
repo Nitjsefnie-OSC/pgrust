@@ -9,6 +9,7 @@ name = "subscriptioncmds"
 path = "src/lib.rs"
 
 [dependencies]
+logicalrelation = { path = "../../replication/logical/relation" }
 twophase = { path = "../../access/transam/twophase" }
 launcher = { path = "../../replication/launcher" }
 pgstat = { path = "../../utils/activity/pgstat" }

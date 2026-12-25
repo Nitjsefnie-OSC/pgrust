@@ -349,6 +349,23 @@ pub fn check_relkind(relkind: u8, nspname: &str, relname: &str) -> PgResult<()> 
     Ok(())
 }
 
+// CVE-2026-120145: the publisher names the target and need not be a PostgreSQL server.
+pub fn check_target_rel(relid: Oid, nspname: &str, relname: &str) -> PgResult<()> {
+    check_relkind(lsyscache::get_rel_relkind(relid)? as u8, nspname, relname)?;
+    let detail = if catalog::IsCatalogRelationOid(relid) {
+        "This operation is not supported for system tables."
+    } else if lsyscache::get_rel_persistence(relid)? as u8 == b't' {
+        "This operation is not supported for temporary tables."
+    } else {
+        return Ok(());
+    };
+    ereport(ERROR)
+        .errcode(ERRCODE_WRONG_OBJECT_TYPE)
+        .errmsg(format!("cannot use relation \"{nspname}.{relname}\" as logical replication target"))
+        .errdetail(detail.to_string())
+        .finish(loc("logicalrep_rel_open"))
+}
+
 // logicalrep_rel_open (relation.c:349): returns the (possibly rebuilt) entry
 // metadata plus the opened+locked local relation.
 pub fn logicalrep_rel_open<'mcx>(
@@ -408,7 +425,7 @@ pub fn logicalrep_rel_open<'mcx>(
         let rel = table::table_open(mcx, relid, types_rel::NoLock)?;
         entry.localreloid = relid;
 
-        check_relkind(rel.rd_rel.relkind as u8, &remoterel.nspname, &remoterel.relname)?;
+        check_target_rel(rel.rd_id, &remoterel.nspname, &remoterel.relname)?;
 
         // Local-offset -> remote-column attrmap by column name; track remote
         // columns with no local counterpart and local generated columns

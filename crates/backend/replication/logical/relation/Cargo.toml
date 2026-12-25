@@ -8,6 +8,7 @@ name = "logicalrelation"
 path = "src/lib.rs"
 
 [dependencies]
+catalog = { path = "../../../catalog/catalog" }
 types_fmgr = { path = "../../../../_support/types/fmgr" }
 
 datum = { path = "../../../../_support/types/datum" }

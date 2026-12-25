@@ -747,11 +747,7 @@ pub fn CreateSubscription<'mcx>(
                     types_rel::AccessShareLock,
                     false,
                 )?;
-                CheckSubscriptionRelkind(
-                    lsyscache::get_rel_relkind(relid)? as u8,
-                    &nspname,
-                    &relname,
-                )?;
+                logicalrelation::check_target_rel(relid, &nspname, &relname)?;
                 pg_subscription::AddSubscriptionRelState(
                     mcx,
                     subid,
@@ -1672,23 +1668,6 @@ pub fn AlterSubscriptionOwner_oid<'mcx>(
 
 pub fn init_seams() {
     pg_shdepend::alter_subscription_owner_oid::set(AlterSubscriptionOwner_oid);
-}
-
-// CheckSubscriptionRelkind (execReplication.c:877-886): logical replication
-// targets must be plain or partitioned tables; the DETAIL is
-// errdetail_relkind_not_supported(relkind).
-fn CheckSubscriptionRelkind(relkind: u8, nspname: &str, relname: &str) -> PgResult<()> {
-    // RELKIND_RELATION 'r' / RELKIND_PARTITIONED_TABLE 'p'.
-    if relkind != b'r' && relkind != b'p' {
-        let detail = pg_class_seams::errdetail_relkind_not_supported::call(relkind)?;
-        return Err((*err(
-            format!("cannot use relation \"{nspname}.{relname}\" as logical replication target"),
-            types_error::ERRCODE_WRONG_OBJECT_TYPE,
-        ))
-        .with_detail(detail)
-        .into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

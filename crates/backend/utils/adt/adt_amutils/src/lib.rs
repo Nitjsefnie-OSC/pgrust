@@ -579,13 +579,12 @@ pub fn fc_pg_index_column_has_property(
     Ok(bool_or_null(fcinfo, r))
 }
 
-// PG_GETARG_INT32 truncation of the int8 arg is C-exact.
 pub fn fc_pg_indexam_progress_phasename(
     _flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
     let amoid = fcinfo.arg_oid(0);
-    let phasenum = fcinfo.arg_i64(1) as i32 as i64;
+    let phasenum = fcinfo.arg_i64(1);
     let name = match canonical_index_am(amoid) {
         BTREE_AM_OID => bt_phasename(phasenum),
         GIN_AM_OID => gin_phasename(phasenum),

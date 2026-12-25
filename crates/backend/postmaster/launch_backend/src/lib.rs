@@ -2517,7 +2517,7 @@ pub mod rtpool {
             EXTRA_RUNTIMES.get().and_then(|v| v.get(pool - 1).cloned())
         };
         let Some(rt2) = rt else { return };
-        if spawn_worker_in(pool, ordinal, Box::new(move || runtime::worker_loop(&rt2, ordinal)))
+        if spawn_worker_in(pool, ordinal, None, Box::new(move || runtime::worker_loop(&rt2, ordinal)))
             .is_err()
         {
             let _ = elog::elog(
@@ -2570,7 +2570,10 @@ pub mod rtpool {
                 super::rtgang::gang_procs_wanted().max(0) as usize,
             );
             let rt = runtime::Runtime::new(cfg);
-            let pool = runtime::WorkerPool::spawn_with(Arc::clone(&rt), spawn_worker)
+            let first = first_work(&rt);
+            let pool = runtime::WorkerPool::spawn_with(Arc::clone(&rt), move |ordinal, body| {
+                spawn_worker_in(0, ordinal, first.clone(), body)
+            })
                 .expect("runtime worker pool spawn failed");
             // Process-lifetime pool: the handles are never joined; leak the
             // pool handle so its Drop (if any ever grows one) can't fire.
@@ -2594,8 +2597,9 @@ pub mod rtpool {
                 let mut cfg_k = cfg;
                 cfg_k.workers = set.len().max(1);
                 let rt_k = runtime::Runtime::new(cfg_k);
+                let first = first_work(&rt_k);
                 let p = runtime::WorkerPool::spawn_with(Arc::clone(&rt_k), move |ordinal, body| {
-                    spawn_worker_in(pool_ix, ordinal, body)
+                    spawn_worker_in(pool_ix, ordinal, first.clone(), body)
                 })
                 .expect("runtime per-node worker pool spawn failed");
                 std::mem::forget(p);
@@ -2627,18 +2631,20 @@ pub mod rtpool {
         })
     }
 
-    fn spawn_worker(
-        ordinal: usize,
-        body: Box<dyn FnOnce() + Send>,
-    ) -> std::io::Result<std::thread::JoinHandle<()>> {
-        spawn_worker_in(0, ordinal, body)
+    /// What a new pool's threads wait for before they take on their process-local state (settings registry, contexts,
+    /// latch; some 0.5 MiB each): the epoch before any work was published, so a publish between here and a thread's
+    /// park is seen. None where wakes are directed at registered workers only (`PGRUST_POOL_WAKE_{SPINNER,TREE}`).
+    fn first_work(rt: &Arc<runtime::Runtime>) -> Option<(Arc<runtime::Runtime>, u64)> {
+        (!rt.wake_spinner_armed() && !rt.wake_tree_armed()).then(|| (Arc::clone(rt), rt.park_epoch()))
     }
 
     /// Spawn rtworker `ordinal` of pool `pool` (pool 0 = the process pool;
-    /// k >= 1 = the per-node pools, named `pg:rtn<k>w<ordinal>`).
+    /// k >= 1 = the per-node pools, named `pg:rtn<k>w<ordinal>`); `first`
+    /// ([`first_work`]): what it waits for first, none for a respawn.
     fn spawn_worker_in(
         pool: usize,
         ordinal: usize,
+        first: Option<(Arc<runtime::Runtime>, u64)>,
         body: Box<dyn FnOnce() + Send>,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
         let Some(pid) = super::reserve_child_pid() else {
@@ -2686,6 +2692,9 @@ pub mod rtpool {
                     }
                 }
                 let _charge = PopulationCharge;
+                if let Some((rt, seen)) = first {
+                    rt.park(seen);
+                }
                 inherited.apply();
                 let _ = stack_depth::set_stack_base();
                 stack_depth::set_thread_stack_ceiling(stack_size);

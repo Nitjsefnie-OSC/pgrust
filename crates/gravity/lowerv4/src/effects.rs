@@ -2424,7 +2424,7 @@ mod tests {
         use gravity_program::ArenaVec;
         use types_nodes::primnodes::WindowFunc;
         let m = mcx();
-        let arena: &'static Arena = Box::leak(Box::new(Arena::new(1 << 12))); // alloc: Cold
+        let arena: &'static Arena = Box::leak(Box::new(Arena::new(1 << 14))); // alloc: Cold
         let rank = n(m, WindowFunc { winfnoid: 3100, wintype: 20, ..Default::default() });
         let lag = n(m, WindowFunc { winfnoid: 3106, wintype: 23, ..Default::default() });
         let min = n(m, WindowFunc { winfnoid: 2132, wintype: 23, winagg: true, ..Default::default() });

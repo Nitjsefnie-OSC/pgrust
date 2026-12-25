@@ -514,13 +514,26 @@ pub fn fc_numrange_subdiff(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> Pg
         fcinfo.result_mcx(),
         fcinfo.arg(0),
         fcinfo.arg(1),
-    )?;
-    ::types_fmgr::direct_function_call1_coll_in(
-        ::adt_numeric::builtins::fc_numeric_float8,
-        InvalidOid,
-        fcinfo.result_mcx(),
-        diff,
-    )
+    );
+    // No caller can take an error here: a difference out of numeric's or float8's range is infinite.
+    match diff {
+        Ok(d) => {
+            // SAFETY: numeric_sub's result is a live numeric varlena.
+            let image = unsafe { ::types_fmgr::datum_varlena_packed(d, fcinfo.result_mcx()) }?;
+            Ok(Datum::from_f64(::adt_numeric::numeric_float8_no_overflow_any(image.data())))
+        }
+        Err(e) if e.sqlstate() == ::types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE => {
+            let less = ::types_fmgr::direct_function_call2_coll_in(
+                ::adt_numeric::builtins::fc_numeric_lt,
+                InvalidOid,
+                fcinfo.result_mcx(),
+                fcinfo.arg(0),
+                fcinfo.arg(1),
+            )?;
+            Ok(Datum::from_f64(if less.as_bool() { f64::NEG_INFINITY } else { f64::INFINITY }))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn fc_range_sortsupport(_f: Option<&mut FmgrInfo>, _fcinfo: &mut Fcinfo) -> PgResult<Datum> {

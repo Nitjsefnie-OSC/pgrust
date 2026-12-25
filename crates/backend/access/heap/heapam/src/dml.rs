@@ -579,17 +579,12 @@ pub fn heap_multi_insert<'mcx>(
     slots: &mut [&mut ::types_slot::SlotData<'mcx>],
     cid: CommandId,
     options: i32,
-    mut bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+    bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
 ) -> PgResult<()> {
     use ::types_slot::SlotData;
 
     debug_assert!(options & crate::hio::HEAP_INSERT_NO_LOGICAL == 0);
-    let need_tuple_data = relation_is_logically_logged(relation);
-    let need_cids = relation_is_accessible_in_logical_decoding(relation);
     let xid = xact_seams::get_current_transaction_id::call()?;
-    let needwal = relation_needs_wal(relation);
-    let save_free_space =
-        relation.get_target_page_free_space(crate::hio::HEAP_DEFAULT_FILLFACTOR) as usize;
     let ntuples = slots.len();
 
     // std Vecs: droppy owners (contexts) and per-call scratch views — neither
@@ -698,6 +693,52 @@ pub fn heap_multi_insert<'mcx>(
         }
     }
 
+    place_tuples(relation, &mut heaptuples, options, bistate)?;
+
+    for (slot, t) in slots.iter_mut().zip(&heaptuples) {
+        slot.base_mut().tts_tid = t.t_self;
+        if let Some(tuple) = match &mut **slot {
+            SlotData::Heap(h) => h.tuple.as_mut(),
+            SlotData::BufferHeap(b) => b.base.tuple.as_mut(),
+            _ => None,
+        } {
+            tuple.t_self = t.t_self;
+        }
+    }
+    Ok(())
+}
+
+/// Tuples a row by row caller formed, each as `heap_insert` would store it and in their order, a page's at a time; their
+/// `t_self` receive the TIDs. None is to be toasted (`heap_wants_toast`: `heap_insert`'s).
+pub fn heap_insert_many(relation: &RelationData<'_>, tuples: &mut [HeapTupleData<'_>], cid: CommandId) -> PgResult<()> {
+    let xid = xact_seams::get_current_transaction_id::call()?;
+    for t in tuples.iter_mut() {
+        debug_assert!(!needs_toast(relation, t));
+        heap_prepare_insert(relation, t, xid, cid, 0)?;
+    }
+    // a relation extended by many pages hands them out through the free space map, in any order
+    place_tuples(relation, tuples, crate::hio::HEAP_INSERT_SINGLE_PAGE_EXTEND, None)
+}
+
+/// Whether `heap_insert` would toast this tuple.
+pub fn heap_wants_toast(relation: &RelationData<'_>, tup: &HeapTupleData<'_>) -> bool {
+    needs_toast(relation, tup)
+}
+
+/// `heap_multi_insert` past its toasting: prepared tuples into pages.
+fn place_tuples(
+    relation: &RelationData<'_>,
+    heaptuples: &mut [HeapTupleData<'_>],
+    options: i32,
+    mut bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+) -> PgResult<()> {
+    let need_tuple_data = relation_is_logically_logged(relation);
+    let need_cids = relation_is_accessible_in_logical_decoding(relation);
+    let needwal = relation_needs_wal(relation);
+    let save_free_space =
+        relation.get_target_page_free_space(crate::hio::HEAP_DEFAULT_FILLFACTOR) as usize;
+    let ntuples = heaptuples.len();
+
     predicate_seams::check_for_serializable_conflict_in::call(relation, None, InvalidBlockNumber)?;
 
     // C's PGAlignedBlock WAL scratch.
@@ -718,7 +759,7 @@ pub fn heap_multi_insert<'mcx>(
             npages = 1;
             npages_used = 0;
         } else if ndone == 0 || !starting_with_empty_page {
-            npages = heap_multi_insert_pages(&heaptuples, ndone, save_free_space);
+            npages = heap_multi_insert_pages(heaptuples, ndone, save_free_space);
             npages_used = 0;
         } else {
             npages_used += 1;
@@ -936,19 +977,8 @@ pub fn heap_multi_insert<'mcx>(
     predicate_seams::check_for_serializable_conflict_in::call(relation, None, InvalidBlockNumber)?;
 
     if catalog_seams::is_catalog_relation::call(relation) {
-        for t in &heaptuples {
+        for t in heaptuples.iter() {
             inval::invalidate::CacheInvalidateHeapTuple(relation, t, None)?;
-        }
-    }
-
-    for (slot, t) in slots.iter_mut().zip(&heaptuples) {
-        slot.base_mut().tts_tid = t.t_self;
-        if let Some(tuple) = match &mut **slot {
-            SlotData::Heap(h) => h.tuple.as_mut(),
-            SlotData::BufferHeap(b) => b.base.tuple.as_mut(),
-            _ => None,
-        } {
-            tuple.t_self = t.t_self;
         }
     }
 
@@ -959,8 +989,6 @@ pub fn heap_multi_insert<'mcx>(
             ntuples as i64,
         );
     }
-
-    drop(scratch_ctxs);
     Ok(())
 }
 

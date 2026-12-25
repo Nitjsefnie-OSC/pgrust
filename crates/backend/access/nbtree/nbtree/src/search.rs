@@ -190,11 +190,14 @@ impl BtScanInsert {
     /// # Safety
     /// `itup` is a live, untruncated leaf tuple of the index `tupdesc` describes.
     pub(crate) unsafe fn refill(&mut self, itup: ITup, tupdesc: &TupleDescData<'_>) {
+        let mut nulls = false;
         for (i, k) in self.keys_mut().iter_mut().enumerate() {
             let mut is_null = false;
             k.sk_argument = index_getattr(itup, i as i16 + 1, tupdesc, &mut is_null);
             k.sk_flags = if is_null { k.sk_flags | SK_ISNULL } else { k.sk_flags & !SK_ISNULL };
+            nulls |= is_null;
         }
+        self.anynullkeys = nulls;
         self.scantid = bt_tuple_get_heap_tid(itup);
         self.resolve_words(tupdesc);
     }

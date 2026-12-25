@@ -200,6 +200,12 @@ impl IndexMaint {
         self.hold = on;
     }
 
+    /// Every index's holder where each of them holds its entries back in this execution; after `open`.
+    pub(crate) fn holders(&self) -> Option<Vec<Rc<RefCell<Later>>>> {
+        let all = || self.slots.iter().map(|s| s.later.clone()).collect(); // alloc: Exec
+        (self.hold && self.generic.is_none()).then(all).flatten()
+    }
+
     /// `open` ran for this execution (C's `ri_IndexRelationDescs != NULL`).
     pub fn is_open(&self) -> bool {
         self.opened
@@ -223,6 +229,7 @@ impl IndexMaint {
             self.generic = Some(Generic { state: execindexing::ExecOpenIndices(cache, heap, false)?, updated: None });
             return Ok(true);
         }
+        let mut unique = true; // one unique index held at most: two would report their conflicts out of the rows' order
         // bounded("catalog-sized: one per index of the relation (its pg_index rows), locked and opened as ExecOpenIndices does")
         for s in self.slots.iter_mut() {
             lmgr_seams::lock_relation_oid::call(s.recipe.oid, RowExclusiveLock)?;
@@ -244,7 +251,8 @@ impl IndexMaint {
             // unbind, never in the node context a parked Node keeps (D263)
             s.exclusion = if rel.rd_index.as_ref().is_some_and(|f| f.indisexclusion) { Some(Box::new(BuildIndexInfo(cache, &rel)?)) } else { None }; // alloc: Exec
             s.general = if rel.rd_index.as_ref().is_some_and(|f| f.has_indpred || f.indexprs_src.is_some()) { Some(Box::new(BuildIndexInfo(cache, &rel)?)) } else { None }; // alloc: Exec
-            s.later = if self.hold { Later::hold(heap, &rel) } else { None };
+            s.later = if self.hold { Later::hold(heap, &rel, unique) } else { None };
+            unique &= !s.later.as_ref().is_some_and(|l| l.borrow().is_unique());
             s.rel = Some(rel);
         }
         Ok(true)
@@ -353,10 +361,13 @@ impl IndexMaint {
     }
 
     /// The new row's entry in every index (`only_summarizing`: in the summarizing ones alone — a HOT update
-    /// that answered `TU_Summarizing`; `update`: an UPDATE's new version, which passes each index's `indexUnchanged`).
-    pub fn insert(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>, tid: &ItemPointerData, values: &[Word], isnull: &[u8], only_summarizing: bool, update: bool) -> PgResult<()> {
+    /// that answered `TU_Summarizing`; `update`: an UPDATE's new version, which passes each index's `indexUnchanged`). No
+    /// `tid`: the row waits for its place too (rows_later.rs, where `holders` gave every index's).
+    pub fn insert(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>, tid: Option<&ItemPointerData>, values: &[Word], isnull: &[u8], only_summarizing: bool, update: bool) -> PgResult<()> {
         let cache = self.cache_mcx();
+        let placed = "gravity: a row held back from an index that takes each entry as it comes";
         if let Some(g) = self.generic.as_mut() {
+            let tid = tid.expect(placed);
             // D765: ExecInsertIndexTuples over the row as the executor holds it (its TID, its table)
             if self.slot.is_none() {
                 self.slot = Some(tableam::table_slot_create(cache, heap)?); // alloc: Exec
@@ -425,6 +436,7 @@ impl IndexMaint {
                 }
                 continue;
             }
+            let tid = tid.expect(placed);
             let check = match (s.recipe.unique, s.deferred) {
                 (false, _) => IndexUniqueCheck::UNIQUE_CHECK_NO,
                 (true, false) => IndexUniqueCheck::UNIQUE_CHECK_YES,

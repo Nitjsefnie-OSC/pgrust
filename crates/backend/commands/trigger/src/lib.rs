@@ -15,7 +15,7 @@ pub use exec::{
     TriggerEnabled, TriggerFmgrCache, TriggerWhenCache, TriggerWhenEval,
 };
 pub use queue::{
-    before_stmt_triggers_fired, check_foreign_transition_capture, query_depth, ri_trigger_kind, AfterTriggerBeginQuery, AfterTriggerBeginSubXact,
+    before_stmt_triggers_fired, check_foreign_transition_capture, insert_checks_by_value, query_depth, ri_trigger_kind, AfterTriggerBeginQuery, AfterTriggerBeginSubXact,
     AfterTriggerBeginXact, AfterTriggerEndQuery, AfterTriggerEndSubXact, AfterTriggerEndXact,
     AfterTriggerInstrSink, AfterTriggerQueryHasEvents,
     AfterTriggerFireDeferred, AfterTriggerPendingOnRel, ExecARDeleteTriggers,

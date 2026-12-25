@@ -215,6 +215,7 @@ fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, 
     snapmgr::PushActiveSnapshot(&snap)?;
     let out = match bounded_step(entry, a, slot, amcx, max_rows, remote, receiver) {
         Ok(Some(rows)) => crate::ops::modifytable::after_query::end(slot.cmd).map(|()| Some(rows)),
+        Err(e) => Err(gravity_hosts::ops::modifytable::trigger_stmt::earlier_conflict(e)),
         o => o,
     };
     snapmgr::PopActiveSnapshot()?;

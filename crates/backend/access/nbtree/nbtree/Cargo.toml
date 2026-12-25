@@ -52,6 +52,8 @@ init_small = { path = "../../../utils/init/init_small" }
 postgres_seams = { path = "../../../tcop/postgres_seams" }
 heaptuple = { path = "../../common/heaptuple" }
 tableam = { path = "../../table/tableam" }
+types_slot = { path = "../../../../_support/types/types_slot" }
+exectuples = { path = "../../../executor/exectuples" }
 freespace = { path = "../../../storage/freespace/freespace" }
 rmgr = { path = "../../transam/rmgr" }
 procarray_seams = { path = "../../../storage/ipc/procarray_seams" }

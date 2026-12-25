@@ -136,7 +136,7 @@ fn install() -> std::sync::MutexGuard<'static, ()> {
     let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        genam_seams::build_index_value_description::set(|_, _, _| Ok(None));
+        genam_seams::build_index_value_description::set(|_, v, _| Ok(Some(v[0].as_i32().to_string())));
         syscache_seams::pg_namespace_nspname::set(|_| Ok(None));
         ::elog_seams::ereport::set(|err| {
             assert!(
@@ -3676,7 +3676,7 @@ fn batches_leave_the_index_single_inserts_would() {
                 batch.sort_unstable();
             }
             let icx = MemoryContext::new("ins");
-            crate::btinsert_batch(icx.mcx(), &rel, &rel, batch.len(), &mut |i, v, z| {
+            crate::btinsert_batch(icx.mcx(), &rel, &rel, batch.len(), None, &mut |i, v, z| {
                 (v[0], z[0]) = (Datum::from_i32(batch[i].0), false);
                 tid(batch[i].1, 1)
             })
@@ -3696,4 +3696,55 @@ fn batches_leave_the_index_single_inserts_would() {
         assert_eq!(init_small::globals::CritSectionCount(), 0);
         assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
     }
+}
+
+/// A unique index's batch over keys whose rows are deleted goes in by runs, entries of one key among them; the error is
+/// that of the first row in conflict, with an entry of the index or with an earlier row of its own batch.
+#[test]
+#[cfg_attr(miri, ignore)] // bulk-insert loop: not Miri-feasible
+fn a_unique_batch_passes_dead_rows_and_names_the_first_conflict() {
+    let _serial = install();
+    build_empty_index(true);
+    HEAP_PAGES.with(|p| {
+        let mut pages = p.borrow_mut();
+        pages.extend((0..4).map(|_| leak_page(build_dead_heap_page(200))));
+        pages.extend((0..8).map(|_| leak_page(build_heap_page(&[0; 200]))));
+    });
+    let cx = MemoryContext::new("t");
+    let rel = index_rel_opts(cx.mcx(), true);
+    prime_supportinfo(&rel);
+    let heap = heap_relation(cx.mcx());
+    // (key, row, heap page, whether the key is NULL), the row the TID's offset too
+    let put = |batch: &[(i32, u16, u32, bool)]| {
+        let icx = MemoryContext::new("ins");
+        crate::btinsert_batch(icx.mcx(), &rel, &heap, batch.len(), Some(&|i| batch[i].1 as u64), &mut |i, v, z| {
+            let (k, row, page, null) = batch[i];
+            (v[0], z[0]) = (Datum::from_i32(k), null);
+            tid(page, row)
+        })
+    };
+    let dead: Vec<_> = (0..800).map(|k| (k, k as u16 % 200 + 1, k as u32 / 200, false)).collect();
+    put(&dead).unwrap();
+    reset_wal();
+    let live: Vec<_> = (0..1000).map(|k| (k, k as u16 % 200 + 1, 4 + k as u32 / 200, false)).collect();
+    put(&live).unwrap();
+    let infos = wal_infos();
+    let single = infos.iter().filter(|i| **i == ::types_nbtree::XLOG_BTREE_INSERT_LEAF).count();
+    assert!(infos.contains(&WAL_FPI) && single < 200, "{single} records of one entry");
+    // a dead row's entry is marked and no longer read
+    assert_eq!(drain_forward(cx.mcx(), &rel).len(), 1000);
+
+    // NULLs beside each other; 1500 alone; row 7 meets row 2, row 5 a live row, rows 4 and 5 follow each other
+    let nulls = [(0, 1, 9, true), (0, 2, 9, true)];
+    put(&nulls).unwrap();
+    let named = |batch: &[(i32, u16, u32, bool)]| {
+        let e = put(batch).err().unwrap();
+        assert_eq!(e.sqlstate(), ::types_error::ERRCODE_UNIQUE_VIOLATION);
+        e.detail().unwrap().to_owned()
+    };
+    assert_eq!(named(&[(30, 9, 9, false), (1500, 2, 9, false), (1500, 7, 9, false), (1600, 1, 9, false)]), "Key 1500 already exists.");
+    assert_eq!(named(&[(30, 5, 9, false), (1700, 2, 9, false), (1700, 7, 9, false), (1800, 1, 9, false)]), "Key 30 already exists.");
+    // what came before the first conflict went in, what came after it did not
+    assert_eq!(drain_forward(cx.mcx(), &rel).len(), 1000 + 2 + 2 + 2);
+    assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
 }

@@ -1905,6 +1905,23 @@ pub fn check_foreign_transition_capture(rel: &Relation<'_>, capturing: bool) -> 
     Ok(())
 }
 
+/// The columns by whose values an INSERT's rows are checked, where every AFTER ROW INSERT trigger of `rel` is a foreign
+/// key's check of one by-value column, made at the statement's end: a row that brings no new value then needs no event.
+/// `None`: another trigger, or an EXPLAIN ANALYZE that counts their calls.
+pub fn insert_checks_by_value(rel: &Relation<'_>, desc: &TriggerDesc<'static>) -> PgResult<Option<Vec<i16>>> {
+    let mut columns = Vec::new();
+    for t in desc.triggers.iter().filter(|t| TRIGGER_FOR_ROW(t.tgtype) && TRIGGER_FOR_AFTER(t.tgtype) && TRIGGER_FOR_INSERT(t.tgtype)) {
+        if t.tgfoid != F_RI_FKEY_CHECK_INS || t.tgdeferrable || crate::instr::active() {
+            return Ok(None);
+        }
+        match ri_triggers_seams::ri_fkey_check_column::call(t, rel)? {
+            Some(a) if rel.rd_att.compact_attr(a as usize - 1).attbyval => columns.push(a),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(columns))
+}
+
 pub fn ExecARInsertTriggers<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,

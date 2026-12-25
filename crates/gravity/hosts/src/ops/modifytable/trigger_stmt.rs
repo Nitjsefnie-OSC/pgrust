@@ -5,7 +5,7 @@ use gravity_program::Cmd;
 use mcx::Mcx;
 use trigger::{TransitionCaptureState, TrigTargetDesc, TriggerFmgrCache, TriggerWhenCache, TriggerWhenEval};
 use types_core::Oid;
-use types_error::{PgError, PgResult, ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED};
+use types_error::{PgError, PgResult, ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED, ERRCODE_UNIQUE_VIOLATION};
 use types_nodes::nodes_enums::CmdType;
 use types_rel::Relation;
 use types_storage::lock::NoLock;
@@ -14,6 +14,7 @@ use types_trigger_call::TriggerData;
 
 use crate::scratch::NodeScratch;
 use crate::ops::modifytable::index_later::Later;
+use crate::ops::modifytable::rows_later::HeldRows;
 use crate::ops::modifytable::write_constraints::ModifiedCols;
 
 /// The statement half of a served write's triggers (`fireBSTriggers` / `fireASTriggers`, one statement's
@@ -54,7 +55,7 @@ leader_tls::leader_tls! {
         /// D2830 (`target`): per query level, the served writes' root-less targets with the descriptor each bind took.
         static TARGETS: RefCell<Vec<(i32, TrigTargetDesc)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// The index entries held back (index_later.rs) with their query depth, put in at `put_later`.
-        static LATER: RefCell<Vec<(i32, Rc<RefCell<Later>>)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
+        static LATER: RefCell<Vec<(i32, Held)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D3293 (`am_written`): per query level, the routed leaves written through their table AM (write.rs `insert_via_am`).
         static AM_WRITTEN: RefCell<Vec<(i32, Oid)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D3361: the running statement's crosscheck snapshot (write.rs `Crosscheck`), `None` outside one that carries it.
@@ -236,21 +237,52 @@ pub fn am_written(relid: Oid) {
     });
 }
 
-/// `l` filed for the end of the statement being run; `false`: none is (its entries could never go in).
-pub(crate) fn later(l: &Rc<RefCell<Later>>) -> bool {
+/// What a statement holds back of its rows until their places or their entries are asked for.
+#[derive(Clone)]
+pub(crate) enum Held {
+    Rows(Rc<RefCell<HeldRows>>),
+    Entries(Rc<RefCell<Later>>),
+}
+
+/// `h` filed for the end of the statement being run; `false`: none is (what it holds could never go in).
+pub(crate) fn later(h: Held) -> bool {
     let d = trigger::query_depth();
     if d >= 0 {
-        LATER.with(|x| x.borrow_mut().push((d, Rc::clone(l)))); // alloc: Exec
+        LATER.with(|x| x.borrow_mut().push((d, h))); // alloc: Exec
     }
     d >= 0
 }
 
-/// The index entries the statement has held back so far, into their indexes: before anything reads the rows it wrote. The
-/// holders stay filed, more rows may come.
+/// What the statement has held back so far, into its tables and then their indexes: before anything reads the rows it
+/// wrote. The holders stay filed, more rows may come.
 fn put_later() -> PgResult<()> {
     let d = trigger::query_depth();
-    let mine: Vec<Rc<RefCell<Later>>> = LATER.with(|x| x.borrow().iter().filter(|e| e.0 == d).map(|e| Rc::clone(&e.1)).collect()); // alloc: Exec
-    mine.iter().try_for_each(|l| l.borrow_mut().finish())
+    let mine: Vec<Held> = LATER.with(|x| x.borrow().iter().filter(|e| e.0 == d).map(|e| e.1.clone()).collect()); // alloc: Exec
+    for h in &mine {
+        if let Held::Rows(r) = h {
+            r.borrow_mut().finish()?;
+        }
+    }
+    for h in &mine {
+        if let Held::Entries(l) = h {
+            l.borrow_mut().finish()?;
+        }
+    }
+    Ok(())
+}
+
+/// The error a statement's row raised, or the conflict of an earlier row whose unique entry still waits (index_later.rs):
+/// PostgreSQL meets that one first. Only an error of the row's data can stand behind one: after any other the transaction
+/// is no longer fit to write.
+pub fn earlier_conflict(e: Box<PgError>) -> Box<PgError> {
+    const ROW: [[u8; 2]; 5] = [*b"21", *b"22", *b"23", *b"44", *b"P0"];
+    if !LATER.with(|x| x.borrow().iter().any(|h| matches!(&h.1, Held::Entries(l) if l.borrow().is_unique()))) || !ROW.iter().any(|c| types_error::unpack_sqlstate(e.sqlstate()).starts_with(c)) {
+        return e;
+    }
+    match put_later() {
+        Err(first) if first.sqlstate() == ERRCODE_UNIQUE_VIOLATION => first,
+        _ => e,
+    }
 }
 
 /// D3293 (`after_query::finish`, before the level's AFTER STATEMENT events): `table_finish_bulk_insert` over every leaf

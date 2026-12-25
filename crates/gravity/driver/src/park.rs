@@ -623,7 +623,7 @@ impl RegionDepot {
                 doomed.push(victim); // alloc: Cold
             }
         }
-        drop(doomed);
+        doomed.into_iter().for_each(RegionBuf::make_way);
     }
 
     /// A region whose life ended mid-statement: its charge handed to the pool (G's room back), then parked; dropped without capacity.

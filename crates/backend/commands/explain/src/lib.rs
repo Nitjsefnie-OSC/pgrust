@@ -344,6 +344,7 @@ fn ExplainOneUtility<'mcx>(
                 query_string,
                 params,
                 query_env,
+                into.is_some(),
                 &mut |pstmt, prepared_query, param_li, planduration, is_last| {
                     // SAFETY: retention contract (dispatch unify_stmt_lifetime
                     // precedent) — the cplan refcount held across this call

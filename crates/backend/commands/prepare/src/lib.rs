@@ -228,14 +228,8 @@ pub fn ExecuteQuery<'mcx>(
 
         let (eflags, count) = match into_clause {
             Some(into) => {
-                let is_select = stmt_slice.len() == 1
-                    && stmt_slice[0].commandType == types_nodes::nodes_enums::CmdType::CMD_SELECT;
-                if !is_select {
-                    return Err(ereport(ERROR)
-                        .errcode(ERRCODE_WRONG_OBJECT_TYPE)
-                        .errmsg("prepared statement is not a SELECT")
-                        .into_error()
-                        .into());
+                if !is_one_select(stmt_slice) {
+                    return Err(not_a_select());
                 }
                 let eflags = createas_seams::get_into_rel_eflags::call(into.skipData);
                 (eflags, if into.skipData { 0 } else { FETCH_ALL })
@@ -496,12 +490,25 @@ pub fn DropAllPreparedStatements() -> PgResult<()> {
     Ok(())
 }
 
+fn is_one_select(stmts: &[types_nodes::plannodes::PlannedStmt<'_>]) -> bool {
+    matches!(stmts, [s] if s.commandType == types_nodes::nodes_enums::CmdType::CMD_SELECT)
+}
+
+fn not_a_select() -> Box<types_error::PgError> {
+    ereport(ERROR)
+        .errcode(ERRCODE_WRONG_OBJECT_TYPE)
+        .errmsg("prepared statement is not a SELECT")
+        .into_error()
+        .into()
+}
+
 pub fn ExplainExecuteQuery<'mcx>(
     mcx: Mcx<'mcx>,
     stmt: &ExecuteStmt<'mcx>,
     source_text: &str,
     _params: ParamListHandle,
     query_env: QueryEnvHandle,
+    into: bool,
     explain_one_plan: &mut dyn FnMut(
         &'static types_nodes::plannodes::PlannedStmt<'static>,
         &'static str,
@@ -541,11 +548,15 @@ pub fn ExplainExecuteQuery<'mcx>(
     let stmts = plancache::CachedPlanStmtList(cplan);
     let last = stmts.len().saturating_sub(1);
     let mut result = Ok(());
+    // CREATE TABLE AS EXECUTE wants a single SELECT, as in ExecuteQuery (PostgreSQL 7bf4274)
+    if into && !is_one_select(stmts) {
+        result = Err(not_a_select());
+    }
     for (i, pstmt) in stmts.iter().enumerate() {
-        result = explain_one_plan(pstmt, query_string, param_li, planduration, i == last);
         if result.is_err() {
             break;
         }
+        result = explain_one_plan(pstmt, query_string, param_li, planduration, i == last);
     }
     plancache::ReleaseCachedPlan(cplan);
     types_portal::params::free(param_li);

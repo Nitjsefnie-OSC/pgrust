@@ -522,6 +522,7 @@ fn explain_execute_utility_invokes_callback() {
         "EXPLAIN EXECUTE eu",
         ParamListHandle::NULL,
         QueryEnvHandle::NULL,
+        false,
         &mut |pstmt, _, _, _, _| {
             assert_eq!(pstmt.commandType, CmdType::CMD_UTILITY);
             saw_utility = true;
@@ -530,6 +531,19 @@ fn explain_execute_utility_invokes_callback() {
     )
     .unwrap();
     assert!(saw_utility);
+
+    // under CREATE TABLE AS nothing but a SELECT is explained (PostgreSQL 7bf4274)
+    let err = ExplainExecuteQuery(
+        ctx.mcx(),
+        &exec,
+        "EXPLAIN CREATE TABLE t AS EXECUTE eu",
+        ParamListHandle::NULL,
+        QueryEnvHandle::NULL,
+        true,
+        &mut |_, _, _, _, _| panic!("explained"),
+    )
+    .unwrap_err();
+    assert_eq!(err.message(), "prepared statement is not a SELECT");
 }
 
 #[test]

@@ -1,4 +1,5 @@
 //! sort's raw half (rule R6: the family's new unsafe code lives here).
+pub(crate) mod apart;
 pub(crate) mod cosplit;
 pub(crate) mod packed;
 pub(crate) mod place;

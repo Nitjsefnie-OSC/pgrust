@@ -1153,7 +1153,10 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
             let cmp = runmerge::Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) };
             let opened = match var_shape(tbl) {
                 None => runmerge::open_by(ctx, own, usable, row_bytes, nkey as u16, true, stream, cmp),
-                Some(v) => runmerge::open_var_in(ctx, own, usable, row_bytes, v.rec_off as u16, stream, cmp),
+                Some(v) => match super::apart::open(ctx, own, usable, tbl, v.rec_off as u16, stream) {
+                    Ok(None) => runmerge::open_var_in(ctx, own, usable, row_bytes, v.rec_off as u16, stream, cmp),
+                    laid => laid.map(|_| true),
+                },
             };
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort merge compare failed");
@@ -1418,7 +1421,10 @@ pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode:
             CMP_ERR.with(|c| c.set(false));
             // the merge's fills declare their place: one call a buffer, none a row
             m.based = (stream != 0) as u8;
-            let row = super::runmerge::next(ctx, own, runmerge::Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) });
+            let row = match super::apart::reads(m) {
+                true => super::apart::next(ctx, own, rc),
+                false => super::runmerge::next(ctx, own, runmerge::Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) }),
+            };
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort merge compare failed") as *const u8;
             }

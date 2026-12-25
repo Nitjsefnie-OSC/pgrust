@@ -392,6 +392,19 @@ unsafe fn put_var_res_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, regi
     if (*run).len == 0 {
         return 0;
     }
+    let shape = RunShape { cmp, rb: (*run).row_bytes as usize, var: Some(v) };
+    let put_in = |order: Option<&[u32]>| match shape.compact_in(ctx, run, order) {
+        Err(e) => e,
+        Ok(()) => {
+            super::declare_rows(ctx, (*run).row_bytes, &v);
+            put_at(ctx, run, region)
+        }
+    };
+    match super::apart::note(ctx, run, tbl) {
+        Err(e) => return e,
+        Ok(true) => return put_in(None),
+        Ok(false) => {}
+    }
     CMP_ERR.with(|c| c.set(false));
     let mut at = [0u32; SMALL_SORT_ROWS];
     let small = if small_on() && small_len(run) { small_index_by(run, tbl_shape(tbl).1, &cmp, &mut at) } else { None };
@@ -403,12 +416,7 @@ unsafe fn put_var_res_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, regi
         Ok(idx) => idx,
         Err(e) => return e,
     };
-    let order = small.map_or(idx.as_deref(), |n| Some(&at[..n]));
-    if let Err(e) = (RunShape { cmp, rb: (*run).row_bytes as usize, var: Some(v) }.compact_in(ctx, run, order)) {
-        return e;
-    }
-    super::declare_rows(ctx, (*run).row_bytes, &v);
-    put_at(ctx, run, region)
+    put_in(small.map_or(idx.as_deref(), |n| Some(&at[..n])))
 }
 
 impl RunShape {

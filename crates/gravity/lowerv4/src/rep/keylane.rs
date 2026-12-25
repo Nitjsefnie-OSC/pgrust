@@ -53,6 +53,9 @@ pub(crate) struct Key {
     /// A text key ordered by its fingerprint's first word, then by its bytes (decompose `SortKey::hashed`): the table flags
     /// it `KFLAG_HASHED` (face/runs.rs). It has its text for a tail, the fingerprint being no order by itself.
     pub hashed: bool,
+    /// A leading key of a window's partition whose order no reader sees (decompose `SortKey::apart`): the table flags it
+    /// `KFLAG_APART` where the run's reader allows it (ops/sort/exact_feed.rs `lone_reader`).
+    pub apart: bool,
     /// USEROP: the key's comparator may be the user's (`cmp_proc`): the table flags it `KFLAG_USER` (face/runs.rs), so the
     /// run orders by PostgreSQL's qsort over the arrival order and calls the comparator on the pairs PostgreSQL's does,
     /// the first raise being PostgreSQL's.
@@ -106,7 +109,7 @@ pub(crate) fn keys(node: i32, sk: &[SortKey], tlist: Option<&NodeList<'_>>, tail
         if sk.compare_fn() && proc == 0 {
             shape("a sort key of a non-default btree family off its comparator (D1346)");
         }
-        keys.push(Key { col, desc: sk.desc, nulls_first: sk.nulls_first, coll: sk.coll, tail, bpchar: sk.is_bpchar(), proc, dflt: proc != 0 && !sk.own_family, eq_tie: proc != 0 && sk.eq_tie, hashed: sk.hashed && proc == 0 && tail >> 8 & 0x7f == VAR_WIDTH, user: proc != 0 && user, total: proc != 0 && !user && total }); // alloc: Program
+        keys.push(Key { col, desc: sk.desc, nulls_first: sk.nulls_first, coll: sk.coll, tail, bpchar: sk.is_bpchar(), proc, dflt: proc != 0 && !sk.own_family, eq_tie: proc != 0 && sk.eq_tie, hashed: sk.hashed && proc == 0 && tail >> 8 & 0x7f == VAR_WIDTH, apart: sk.apart, user: proc != 0 && user, total: proc != 0 && !user && total }); // alloc: Program
     }
     (keys, spec)
 }
@@ -434,7 +437,7 @@ mod tests {
             let row = RowVals { row: Row { cells: mcx::pg_vec![in rig.mcx(); cell] }, vals: mcx::pg_vec![in rig.mcx(); (v, Some(null))], cols: mcx::pg_vec![in rig.mcx(); Some(0)], carry: Carry::new(zero, rig.mcx()), next: one, at: zero };
             let out = {
                 let mut cx = Lx::new(&mut b, 9, rig.mcx());
-                pairs(&mut cx, 9, &row, &[Key { col: 0, desc, nulls_first, coll: C, tail: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, hashed: false, user: false, total: false }], &[tf], rig.mcx())
+                pairs(&mut cx, 9, &row, &[Key { col: 0, desc, nulls_first, coll: C, tail: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, hashed: false, apart: false, user: false, total: false }], &[tf], rig.mcx())
             };
             b.ret(&out[0]);
             let prog = pb.finish();
@@ -514,7 +517,7 @@ mod tests {
             let cell = Cell { rep: Rep::Code { dict: gravity_program::DictRef::lane(0) }, typid: 25, num: NumTypmod::NONE, life: CellLife { until: Until::Row, home: CellHome::RowCx }, at: At::Value(0), null: Nullable::Never };
             let row = RowVals { row: Row { cells: mcx::pg_vec![in rig.mcx(); cell] }, vals: mcx::pg_vec![in rig.mcx(); (v, None)], cols: mcx::pg_vec![in rig.mcx(); Some(0)], carry: Carry::new(zero, rig.mcx()), next: zero, at: zero };
             let mut cx = Lx::new(&mut b, 9, rig.mcx());
-            pairs(&mut cx, 9, &row, &[Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, hashed: false, user: false, total: false }], &[tf], rig.mcx());
+            pairs(&mut cx, 9, &row, &[Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, hashed: false, apart: false, user: false, total: false }], &[tf], rig.mcx());
         });
         let e = r.expect_err("a code key refuses");
         assert!(format!("{e:?}").contains("RepVarlenaOrder"), "{e:?}");
@@ -528,7 +531,7 @@ mod tests {
     fn a_var_key_carries_its_tail_entry() {
         use gravity_decompose::ops::shared::sort::KeyImage;
         use gravity_abi::breaker::KeyKind;
-        let sk = |resno: i16, desc: bool| SortKey { resno, opno: 0, desc, nulls_first: false, kind: KeyKind::I64, image: KeyImage::Raw, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let sk = |resno: i16, desc: bool| SortKey { resno, opno: 0, desc, nulls_first: false, kind: KeyKind::I64, image: KeyImage::Raw, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         let tails = [None, Some((96, VAR_WIDTH))];
         let (ks, spec) = keys(9, &[sk(1, false), sk(2, true)], None, &tails, &|_, _| (0, false, false));
         let t = 12 | VAR_WIDTH << 8 | 1 << 15;
@@ -573,11 +576,11 @@ mod tests {
     fn a_bpchar_key_over_text_trims() {
         use gravity_abi::breaker::KeyKind;
         use gravity_decompose::ops::shared::sort::KeyImage;
-        let key = |bpchar: bool| Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, bpchar, proc: 0, dflt: false, eq_tie: false, hashed: false, user: false, total: false };
+        let key = |bpchar: bool| Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, bpchar, proc: 0, dflt: false, eq_tie: false, hashed: false, apart: false, user: false, total: false };
         let trims = |t: u32, bpchar: bool| key_tf(row_of(t).unwrap(), &key(bpchar)).image.is_bpchar();
         assert!(trims(25, true) && trims(1043, true) && trims(1042, true) && trims(1042, false), "bpchar's order trims");
         assert!(!trims(25, false) && !trims(1043, false) && !trims(19, true) && !trims(17, true), "any other key compares every byte");
-        let sk = |opno: u32| SortKey { resno: 1, opno, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let sk = |opno: u32| SortKey { resno: 1, opno, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         let (ks, _) = keys(9, &[sk(1058), sk(1060), sk(664)], None, &[Some((96, VAR_WIDTH))], &|_, _| (0, false, false));
         assert_eq!(ks.iter().map(|k| k.bpchar).collect::<Vec<_>>(), [true, true, false], "bpcharlt / bpchargt, not textlt");
     }
@@ -588,7 +591,7 @@ mod tests {
     fn only_a_builtin_total_comparator_key_is_total() {
         use gravity_abi::breaker::KeyKind;
         use gravity_decompose::ops::shared::sort::KeyImage;
-        let sk = SortKey { resno: 1, opno: 0, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false };
+        let sk = SortKey { resno: 1, opno: 0, desc: false, nulls_first: false, kind: KeyKind::Fp128, image: KeyImage::ByRef, scale: 0, coll: C, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false };
         let total = |cmp: (u32, bool, bool)| keys(9, &[sk], None, &[Some((96, VAR_WIDTH))], &|_, _| cmp).0[0].total;
         assert!(total((7, false, true)), "a builtin total comparator");
         assert!(!total((7, true, true)) && !total((7, false, false)) && !total((0, false, true)), "a user's, one that may reach user code, none");

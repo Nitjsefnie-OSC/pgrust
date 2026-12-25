@@ -53,7 +53,7 @@ impl SortKey {
     /// A key from its type's catalog facts alone (no child to read a numeric scale through; V4R-84).
     pub fn of_type(facts: &dyn Facts, resno: i16, opno: u32, desc: bool, nulls_first: bool, typid: u32, coll: KeyColl) -> SortKey {
         let (kind, image) = crate::catalog::keysem::image::sort_key_form(facts, typid, coll.oid);
-        SortKey { resno, opno, desc, nulls_first, kind, image, scale: NO_SCALE, coll, own_family: false, no_proc: None, eq_tie: false, hashed: false, per_row: false }
+        SortKey { resno, opno, desc, nulls_first, kind, image, scale: NO_SCALE, coll, own_family: false, no_proc: None, eq_tie: false, hashed: false, apart: false, per_row: false }
     }
 }
 
@@ -149,14 +149,15 @@ fn sort_keys<'p>(b: &Builder<'p, '_>, child: &Open<'p>, s: &Sort<'p>, k: Kind, i
         // a partition's text key only brings equal texts together: under "C", by a fingerprint first. A key the planner put
         // under another order than its window's own is one of these too
         let text = |t: u32| typefacts::facts_of(b.facts, t).is_some_and(|f| f.typlen == -1 && f.image.is_plain_text());
-        let hashed = k == Kind::Sort && !own_family && no_proc.is_none() && b.partition.contains(&resno) && b.facts.coll(coll).bytes_eq && crate::catalog::expr_type::type_of(e.expr).is_some_and(text);
+        let apart = k == Kind::Sort && !own_family && no_proc.is_none() && b.partition.contains(&resno) && keys.iter().all(|x: &SortKey| x.apart);
+        let hashed = apart && b.facts.coll(coll).bytes_eq && crate::catalog::expr_type::type_of(e.expr).is_some_and(text);
         let coll = if hashed { typefacts::C_COLLATION } else { coll };
         let key = match crate::ops::agg::key_facts(b, child, e.expr, coll) {
             Some((kind, image, scale)) => {
                 let (kind, image) = crate::catalog::expr_type::type_of(e.expr).map_or((kind, image), |t| crate::catalog::keysem::image::order_image(b.facts, t, kind, image));
-                SortKey { resno, opno, desc, nulls_first: s.nullsFirst[i], kind, image, scale, coll: b.facts.coll(coll), own_family, no_proc, eq_tie, hashed, per_row }
+                SortKey { resno, opno, desc, nulls_first: s.nullsFirst[i], kind, image, scale, coll: b.facts.coll(coll), own_family, no_proc, eq_tie, hashed, apart, per_row }
             }
-            None => SortKey { own_family, no_proc, eq_tie, hashed, per_row, ..SortKey::of_type(b.facts, resno, opno, desc, s.nullsFirst[i], crate::catalog::expr_type::type_of(e.expr).ok_or(Refusal::shape(k, id, "a key of unknown type"))?, b.facts.coll(coll)) },
+            None => SortKey { own_family, no_proc, eq_tie, hashed, apart, per_row, ..SortKey::of_type(b.facts, resno, opno, desc, s.nullsFirst[i], crate::catalog::expr_type::type_of(e.expr).ok_or(Refusal::shape(k, id, "a key of unknown type"))?, b.facts.coll(coll)) },
         };
         keys.push(key);
     }

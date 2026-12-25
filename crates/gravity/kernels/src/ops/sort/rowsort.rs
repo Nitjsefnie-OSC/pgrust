@@ -181,6 +181,9 @@ pub const KFLAG_TOTAL: u32 = 64;
 /// A text key whose word is its fingerprint's, not its first 8 bytes (`SortKey::hashed`: only equal texts side by side are
 /// wanted): on a tie of the words the whole texts compare, so the order is total whatever the fingerprint.
 pub const KFLAG_HASHED: u32 = 128;
+/// A leading key of a window's partition whose order no reader sees (`SortKey::apart`, one reader): a row alone in its
+/// partition may be handed on where it lies (raw/apart.rs).
+pub const KFLAG_APART: u32 = 256;
 /// A key at 4 or past: its `SortSpec` entry in `kflags >> KFLAG_SPEC_SHIFT` (a var run's `RowCmp` compares its tail; `cmp_rows` never does).
 pub const KFLAG_SPEC_SHIFT: u32 = 16;
 /// The keys a `RowCmp` holds; a var run's keys past them are read from its table (`RowCmp::cmp_far`, W8-SETOP-WIDEKEYS).

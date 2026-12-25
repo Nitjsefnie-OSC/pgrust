@@ -19,7 +19,27 @@ pub(crate) fn shape(px: &Px<'_, '_>, k: usize, keys: &[SortKey], tlist: Option<&
     let node = px.gx.pipelines()[k].node_id;
     // D1596 (D3375): or the Sort PG put under a plain group whose presorted DISTINCT reads PG's comparator calls and tie order
     let exact = tlist.is_some() && (crate::effects::visible::sort::feeds_user_sort(px.gx, k) || crate::frame::iface::presorted_exact(px.gx, px.arena, k));
-    (if exact { Shape::plan_exact(px, node, keys, tlist, cols) } else { Shape::plan(px, node, keys, tlist, cols) }, exact)
+    let shape = match exact {
+        true => Shape::plan_exact(px, node, keys, tlist, cols),
+        false if keys.first().is_some_and(|x| x.apart) && lone_reader(px.gx, k) => Shape::plan_apart(px, node, keys, tlist, cols),
+        false => Shape::plan(px, node, keys, tlist, cols),
+    };
+    (shape, exact)
+}
+
+/// Sort pipeline `k`'s run has one reader, a window step that takes its rows one by one as they come (`Op::Running`): the
+/// rows alone in their partition may come before the others (kernels ops/sort/raw/apart.rs, `KFLAG_APART`).
+fn lone_reader(gx: &Gx<'_, '_>, k: usize) -> bool {
+    let ps = gx.pipelines();
+    let Some(Op::Sort(d)) = ps[k].ops.last() else { return false };
+    let reads = |r: usize| matches!(ps[r].source, Source::Breaker { slot } if gx.life_of(r, slot).is_some_and(|l| l.0 as usize == k));
+    let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.iter().any(|&s| gx.life_of(r, s).is_some_and(|l| l.0 as usize == k)) || reads(r));
+    let (Some(r), None) = (readers.next(), readers.next()) else { return false };
+    matches!(d.form, SortForm::Runs)
+        && d.presorted == 0
+        && reads(r)
+        && ps[r].ops.iter().find(|o| !matches!(o, Op::Project(_) | Op::Filter(_))).is_some_and(|o| matches!(o, Op::Running(_)))
+        && [k, r].iter().all(|&p| !crate::rerun::sets::in_owner_set(gx, p) && !crate::rerun::sets::in_term_set(gx, p))
 }
 
 /// Pipeline `r`'s rows come from a feeding sort (`feeds_user_sort`), so they arrive in PostgreSQL's order.

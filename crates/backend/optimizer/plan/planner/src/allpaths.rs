@@ -564,20 +564,14 @@ fn set_append_rel_size(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgRe
             .clone()
             .expect("child AppendRelInfo");
 
-        // Child joininfo = parent joininfo translated, skipping quals from
-        // above outer joins that can null this rel (C's nullingrels-on-non-Var
-        // translation restriction).
+        // Child joininfo = parent joininfo translated, where the child has a use for it.
         {
             let parent_joininfo =
                 crate::relnode::pgvec_clone_shallow(mcx, &run.root.rel(rel).joininfo);
-            let nulling = crate::relnode::relids_copy(mcx, &run.root.rel(rel).nulling_relids);
             let mut childrinfos: mcx::PgVec<'_, types_pathnodes::RinfoId> =
                 mcx::PgVec::new_in(mcx);
             for &rid in parent_joininfo.iter() {
-                if !crate::relnode::relids_overlap(
-                    &run.root.rinfo(rid).clause_relids,
-                    &nulling,
-                ) {
+                if join_qual_of_use_to_children(run, rel, rid) {
                     childrinfos.push(crate::inherit::adjust_child_rinfo(
                         run,
                         rid,
@@ -683,6 +677,19 @@ fn set_append_rel_size(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgRe
         set_dummy_rel_pathlist(run, rel)?;
     }
     Ok(())
+}
+
+/// Whether a child scan of appendrel `rel` may apply join qual `rid`: not a qual from above an outer join that can null
+/// `rel` (whose nullingrels a non-Var translation cannot carry), and not one over a rel that laterally references `rel`:
+/// no scan of `rel` can apply it, and it may hold such a reference out of clause_relids' sight, in a PlaceHolderVar.
+pub(crate) fn join_qual_of_use_to_children(
+    run: &PlannerRun<'_>,
+    rel: RelId,
+    rid: types_pathnodes::RinfoId,
+) -> bool {
+    let (rel, relids) = (run.root.rel(rel), &run.root.rinfo(rid).clause_relids);
+    !crate::relnode::relids_overlap(relids, &rel.nulling_relids)
+        && !crate::relnode::relids_overlap(relids, &rel.lateral_referencers)
 }
 
 // set_append_rel_pathlist + add_paths_to_append_rel (allpaths.c), serial

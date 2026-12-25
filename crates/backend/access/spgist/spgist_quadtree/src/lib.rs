@@ -5,7 +5,7 @@
 use ::adt_geo::point::{point_above, point_below, point_eq, point_horiz, point_left,
     point_right, point_vert};
 use ::adt_geo::proximity::box_contain_pt;
-use ::adt_geo::{FPeq, FPgt, FPlt};
+use ::adt_geo::{FPeq, FPgt, FPlt, EPSILON};
 use ::datum::Datum;
 use ::mcx::Mcx;
 use ::types_core::geo::{Point, BOX};
@@ -125,6 +125,19 @@ pub fn getQuadrant(centroid: &Point, tst: &Point) -> PgResult<i16> {
         (_, ..=0) => 3,
         _ => 4,
     })
+}
+
+/// The quadrants around `centroid`, as bits, that can hold points inside `area`.
+fn getBoxQuadrants(centroid: &Point, area: &BOX) -> PgResult<i32> {
+    if box_contain_pt(area, centroid) {
+        return Ok((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4));
+    }
+    let (low, high) = (&area.low, &area.high);
+    let mut r = 0;
+    for (x, y) in [(low.x, low.y), (low.x, high.y), (high.x, high.y), (high.x, low.y)] {
+        r |= 1 << getQuadrant(centroid, &Point { x, y })?;
+    }
+    Ok(r)
 }
 
 /// getAxisSide: one coordinate of a point against the centroid's.
@@ -316,7 +329,13 @@ fn fc_spg_quad_inner_consistent(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) 
                 }
             }
             RTSameStrategyNumber => {
-                which &= 1 << getQuadrant(&centroid, &query())?;
+                // `~=` is not transitive: a point equal to the query can lie in another quadrant than the query does
+                let p = query();
+                let near = BOX {
+                    high: Point { x: p.x + 2.0 * EPSILON, y: p.y + 2.0 * EPSILON },
+                    low: Point { x: p.x - 2.0 * EPSILON, y: p.y - 2.0 * EPSILON },
+                };
+                which &= getBoxQuadrants(&centroid, &near)?;
             }
             RTBelowStrategyNumber | RTOldBelowStrategyNumber => {
                 if point_above(&centroid, &query()) {
@@ -331,20 +350,7 @@ fn fc_spg_quad_inner_consistent(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) 
             RTContainedByStrategyNumber => {
                 // SAFETY: query is a box for this strategy (C's DatumGetBoxP cheat).
                 let boxQuery = unsafe { box_at(key.sk_argument) };
-                if box_contain_pt(&boxQuery, &centroid) {
-                    // centroid in box: all quadrants stay
-                } else {
-                    let mut r = 0;
-                    let mut p = boxQuery.low;
-                    r |= 1 << getQuadrant(&centroid, &p)?;
-                    p.y = boxQuery.high.y;
-                    r |= 1 << getQuadrant(&centroid, &p)?;
-                    p = boxQuery.high;
-                    r |= 1 << getQuadrant(&centroid, &p)?;
-                    p.y = boxQuery.low.y;
-                    r |= 1 << getQuadrant(&centroid, &p)?;
-                    which &= r;
-                }
+                which &= getBoxQuadrants(&centroid, &boxQuery)?;
             }
             other => return Err(unrecognized_strategy(other)),
         }
@@ -475,5 +481,20 @@ mod tests {
         assert!(found > 0, "no such coordinate among those tried");
         let nan = Point { x: f64::NAN, y: 0.0 };
         assert!(getQuadrant(&Point { x: 0.0, y: 0.0 }, &nan).is_err());
+    }
+
+    // A point 0.9 EPSILON from the query, on the other side of the centroid's fuzzy line, is still `~=` to it.
+    #[test]
+    fn a_box_reaches_the_quadrants_of_equal_points() {
+        let centroid = Point { x: 0.0, y: 5.0 };
+        let (stored, query) = (Point { x: 0.0, y: 5.0 + 1.5e-6 }, Point { x: 0.0, y: 5.0 - 1.2e-6 });
+        assert_ne!(getQuadrant(&centroid, &stored).unwrap(), getQuadrant(&centroid, &query).unwrap());
+        let near = BOX {
+            high: Point { x: 2.0 * EPSILON, y: query.y + 2.0 * EPSILON },
+            low: Point { x: -2.0 * EPSILON, y: query.y - 2.0 * EPSILON },
+        };
+        assert_eq!(getBoxQuadrants(&centroid, &near).unwrap(), 0b11110);
+        let far = BOX { high: Point { x: 9.0, y: 9.0 }, low: Point { x: 8.0, y: 8.0 } };
+        assert_eq!(getBoxQuadrants(&centroid, &far).unwrap(), 1 << 1);
     }
 }

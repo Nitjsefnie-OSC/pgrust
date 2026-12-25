@@ -347,6 +347,10 @@ pub trait Merge: Sync {
         Err(crate::section::no_owner_phase())
     }
 
+    /// Partition `part` of `partials` is folded and never read again: `give` gets the memory its records alone lie in.
+    /// Nothing for a merge whose owner phase may fold a partition a second time.
+    fn folded_blocks(&self, _part: u32, _partials: &[Partial<'_>], _give: &mut dyn FnMut(*const u8, usize)) {}
+
     fn finish_owners(&self, _leader: &mut [u8], _width: u16, _owner_bytes: u32) -> Result<()> {
         Ok(())
     }

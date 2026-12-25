@@ -150,6 +150,12 @@ fn sources(layout: &RecordLayout, n: usize, domain: u64, seed: u64) -> Sources {
 
 /// The owner region after every partition under `fold`, concatenated.
 fn own(src: &Sources, layout: &RecordLayout, fold: Option<FoldFn>, region_bytes: usize, thr: i64, order: bool) -> (Vec<u8>, u64) {
+    own_with(src, layout, fold, region_bytes, thr, order, &mut |_, _| {})
+}
+
+/// `own`, each partition's blocks (`Merge::folded_blocks`) handed to `gave` once it is folded.
+#[allow(clippy::too_many_arguments)]
+fn own_with(src: &Sources, layout: &RecordLayout, fold: Option<FoldFn>, region_bytes: usize, thr: i64, order: bool, gave: &mut dyn FnMut(*const u8, usize)) -> (Vec<u8>, u64) {
     let merge = HashAggPartial::new(0, Some(fns(fold, thr, order)));
     let partials: Vec<Partial<'_>> = src.regions.iter().enumerate().map(|(o, r)| Partial { ordinal: o as u16, bytes: unsafe { core::slice::from_raw_parts(r.as_ptr() as *const u8, WORKER_BYTES) }, rows_processed: 0 }).collect();
     let files: Vec<&dyn SpillFile> = src.files.iter().map(|f| f.as_ref()).collect();
@@ -159,6 +165,7 @@ fn own(src: &Sources, layout: &RecordLayout, fold: Option<FoldFn>, region_bytes:
     let mut out = Vec::new();
     for part in 0..1u32 << PBITS {
         merge.own_partition(owner, part, PBITS, &partials, &files, core::ptr::null_mut(), core::ptr::null(), 1, &mut || Ok(())).unwrap();
+        merge.folded_blocks(part, &partials, gave);
         out.extend_from_slice(unsafe { core::slice::from_raw_parts(owner.ptr, region_bytes) });
     }
     let _ = layout;
@@ -172,6 +179,24 @@ fn check(layout: &RecordLayout, n: usize, domain: u64, region_bytes: usize, orde
     assert_eq!(g1, g2, "groups folded");
     assert!(g1 >= domain.min(n as u64 / 4), "the sources were folded");
     assert!(generic == kernel, "owner region bytes differ (records {}, domain {domain}, region {region_bytes})", src.records);
+}
+
+/// A folded partition's blocks are its own and dead: with each overwritten as soon as it is given, the partitions after it
+/// fold as before, and every buffered record was in a block given once.
+#[test]
+fn a_folded_partitions_blocks_are_never_read_again() {
+    let layout = RecordLayout::new_nn(&[KeyKind::I64; 2], &[SlotKind::Count, SlotKind::SumI64]);
+    let (kept, dead) = (sources(&layout, 4000, 20_000, 7), sources(&layout, 4000, 20_000, 7));
+    let buffered: u64 = dead.regions.iter().map(|r| unsafe { T1::view(r.as_ptr() as *const u8) }.buffered).sum();
+    let want = own(&kept, &layout, Some(fold::owner_fold), 8 << 10, 2, true);
+    let mut given = 0;
+    let got = own_with(&dead, &layout, Some(fold::owner_fold), 8 << 10, 2, true, &mut |p, n| {
+        given += n;
+        // SAFETY: a block of `dead`'s regions, which only this fold reads
+        unsafe { core::ptr::write_bytes(p as *mut u8, 0xA5, n) }
+    });
+    assert!(buffered > 0 && got == want, "the same groups folded");
+    assert_eq!(given as u64, buffered * layout.size() as u64, "every buffered record given once");
 }
 
 fn layouts() -> Vec<RecordLayout> {

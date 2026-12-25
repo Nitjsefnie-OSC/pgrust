@@ -1712,6 +1712,15 @@ impl Node {
         self.slot_owner_end(slot);
     }
 
+    /// `slot`'s phase-1 table is folded into its one owner, whose header its region now is: what a large one grew past its
+    /// share goes back, not held beside the owner until the slot's last reader is done.
+    pub(crate) fn give_folded(&mut self, slot: u8) {
+        let buf = &mut self.slots[slot as usize].buf;
+        if buf.committed() >= crate::section::FOLD_GIVES_MIN {
+            buf.give_back_committed();
+        }
+    }
+
     /// D4078 (ADMITFP (A)): the pin floor under which an owner phase may give back the region its
     /// round 1 failed in before its split pins a chunk (`section::own_all`'s `give`), on `give_slot_pins`' own conditions:
     /// no held call (`held_sites`), no rerun set's run (`rerun_keep`: its members' pins are filed at its end) and no pull open

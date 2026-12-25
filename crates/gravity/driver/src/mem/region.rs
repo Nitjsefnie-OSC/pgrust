@@ -1831,6 +1831,21 @@ pub(crate) fn dontneed(ptr: *mut u8, bytes: usize) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn dontneed(_ptr: *mut u8, _bytes: usize) {}
 
+/// The whole pages inside `[ptr, ptr + bytes)` returned to the kernel, as `dontneed` at the page's own grain: a block of a
+/// region that stays in use around it.
+#[cfg(target_os = "linux")]
+pub(crate) fn give_pages_inside(ptr: *const u8, bytes: usize) {
+    let page = page_sizes().0;
+    let (lo, hi) = ((ptr as usize).next_multiple_of(page), (ptr as usize + bytes) / page * page);
+    if hi > lo {
+        // SAFETY: whole pages of the caller's block, whose bytes are dead (`Merge::folded_blocks`)
+        unsafe { pagepool::give_back_any(lo, hi - lo, true) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn give_pages_inside(_ptr: *const u8, _bytes: usize) {}
+
 /// D2687: a region's pages handed back lazily (MADV_FREE: the kernel takes them only under memory pressure, and a write
 /// before that keeps the page without a fault), the allocation kept for the depot. A kernel without MADV_FREE refuses the
 /// advice and the pages stay resident: still within the park budget the depot holds them to.

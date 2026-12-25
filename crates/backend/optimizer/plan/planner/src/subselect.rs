@@ -366,6 +366,17 @@ fn attach_anti_join<'mcx>(
     quals: Option<Node<'mcx>>,
 ) -> PgResult<()> {
     let mcx = run.mcx;
+    // Like any outer join it has a relid: a PlaceHolderVar evaluated at a pulled-up subquery's whole jointree makes a
+    // qual from above seem to use the RHS rels, and pushed down into the RHS the qual lets the rows it fails through.
+    let eref = types_nodes::primnodes::Alias { aliasname: Some("*ANTI*"), colnames: NodeList::nil() };
+    let rte = RangeTblEntry {
+        rtekind: RTEKind::RTE_JOIN,
+        jointype: types_nodes::JoinType::JOIN_ANTI,
+        eref: Some(mcx::alloc_leak_in(mcx, eref)?),
+        ..Default::default()
+    };
+    parse.rtable.lappend(mcx, Node::mk(mcx, rte)?)?;
+    let rtindex = parse.rtable.len() as i32;
     let (new_rarg, child_rels) = pull_up_sublinks_jointree_recurse(run, parse, rarg)?;
     let j = Node::mk(
         mcx,
@@ -378,7 +389,7 @@ fn attach_anti_join<'mcx>(
             join_using_alias: None,
             quals: None,
             alias: None,
-            rtindex: 0,
+            rtindex,
         },
     )?;
     let mut rarg_link = new_rarg;

@@ -2390,7 +2390,7 @@ fn get_nullingrels_recurse<'mcx>(
         NodeTag::T_JoinExpr => {
             let j = jtnode.as_join_expr().expect("JoinExpr");
             // C adds j->rtindex unconditionally in the outer-join arms; a
-            // SEMI/ANTI join carries rtindex 0 and member 0 is legal there.
+            // SEMI join carries rtindex 0 and member 0 is legal there.
             let mut local = upper_nullingrels.clone_in(mcx)?;
             local.add_member(mcx, j.rtindex)?;
             match j.jointype {

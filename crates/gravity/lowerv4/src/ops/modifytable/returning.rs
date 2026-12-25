@@ -344,6 +344,10 @@ impl<'g> RetMech for Ret<'g> {
         let (got, sys) = if n_sys > 0 && got.len() == self.atts.len() + n_sys { got.split_at(self.atts.len()) } else { (got, &[][..]) };
         crate::ops::modifytable::merge::ret::lower(b, env, row, (&self.atts[..], self.node, self.write_node, &self.outer), (got, sys), old, new, action, next)
     }
+
+    fn source_cols(&self) -> &[i16] {
+        &self.outer.0
+    }
 }
 
 /// DELETE ... RETURNING (L0-e's hand-off): the row op as a step over the driving locator, then the continuation. The

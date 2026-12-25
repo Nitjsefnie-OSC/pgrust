@@ -82,7 +82,7 @@ use gravity_decompose::ops::shared::modifytable::{Member, WriteDesc};
 use gravity_decompose::{Am, Op, PipelineNode, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, ConvOp, IntBinOp, IntCond, Type};
-use gravity_program::{Cmd, ExprOut};
+use gravity_program::{Cmd, ExprLife, ExprOut};
 use mcx::{CollectIn, GrowIn, Mcx, PgBox, PgVec};
 use types_nodes::jointype::JoinType;
 use types_nodes::primnodes::{MergeMatchKind, INNER_VAR, OUTER_VAR};
@@ -681,6 +681,7 @@ impl Redo<'_> {
                 me.acts(b, env, &me.actions, (&at2, &arm2, None, l_j), next, Some(l_redo));
                 if let Some(l) = l_split {
                     b.switch_to(l);
+                    let at2 = sourceless(me, b, at2, env.mcx);
                     env.inner = Some(mcx::to_vec_in(&at2.cols[..], env.mcx));
                     env.memo.clear();
                     let Some(lb) = l_bs else { crate::refuse!(me.node, Reason::Bug { payload: "a BY SOURCE MERGE redo without its BY SOURCE loop" }) };
@@ -713,6 +714,7 @@ impl Redo<'_> {
                 me.acts(b, env, &me.actions, (&at2, &arm2, None, l_j), next, Some(l_redo));
                 if let Some(l) = l_split {
                     b.switch_to(l);
+                    let at2 = sourceless(me, b, at2, env.mcx);
                     env.inner = Some(mcx::to_vec_in(&at2.cols[..], env.mcx));
                     env.memo.clear();
                     let Some(lb) = l_bs else { crate::refuse!(me.node, Reason::Bug { payload: "a BY SOURCE MERGE redo without its BY SOURCE loop" }) };
@@ -799,6 +801,9 @@ impl Redo<'_> {
                 }
                 _ => crate::refuse!(me.node, Reason::Bug { payload: "a BY SOURCE MERGE redo outside PROBED and BUILT-RIGHT" }),
             };
+            // the row may have come here from a MATCHED action whose recheck no longer joins
+            let at2 = sourceless(me, b, at2, env.mcx);
+            env.inner = Some(mcx::to_vec_in(&at2.cols[..], env.mcx));
             me.acts(b, env, &me.bs, (&at2, &arm2, None, l_j), next, Some(l_bs));
             b.switch_to(l_j);
             (env.loc, env.inner) = (loc, inner);
@@ -945,6 +950,21 @@ fn rebuilt<'x, 'm: 'x>(me: &MergeEnd<'_>, at: &RowVals<'x>, newest: &RowVals, co
     let acols = me.atts.iter().enumerate().map(|(i, a)| a.as_ref().filter(|a| a.resno > 0).and_then(|_| of(i as i16 + 1))).collect_in(mcx);
     let arm = RowVals { row: Row { cells: mcx::to_vec_in(&r.row.cells[..], mcx) }, vals: mcx::to_vec_in(&r.vals[..], mcx), cols: acols, carry: r.carry.copy_in(mcx), next: r.next, at: r.at };
     (r, arm)
+}
+
+/// Row `at` for the BY SOURCE actions: the source's columns RETURNING reads are NULL, whatever row the target joined
+/// before its recheck (PostgreSQL 188ba23).
+fn sourceless<'x>(me: &MergeEnd<'_>, b: &mut FunctionBuilder<'_>, mut at: RowVals<'x>, mcx: Mcx<'x>) -> RowVals<'x> {
+    let Some(ret) = me.ret.as_deref() else { return at };
+    let (zero, null) = (b.iconst(Type::I64, 0), b.bconst(true));
+    for i in ret.source_cols().iter().filter_map(|&r| usize::try_from(r).ok()?.checked_sub(1)) {
+        let Some(c) = at.cols.get(i).copied().flatten().and_then(|k| at.row.cells.get(k as usize)).copied() else { continue };
+        let k = at.row.cells.len() as u16;
+        at.row.cells.push_in(Cell::of_expr(ExprOut { rep: c.rep, typid: c.typid, life: ExprLife::Row }, k, k, Nullable::Maybe));
+        at.vals.push_in((zero, Some(null)));
+        at.cols[i] = Some(k);
+    }
+    at
 }
 
 /// The write site's position (WRITE_EPQ_ROW stored the newest version's) as a heap locator, OWN's driving position.

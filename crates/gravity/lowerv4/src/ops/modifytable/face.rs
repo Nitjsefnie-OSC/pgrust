@@ -26,6 +26,8 @@ pub(crate) trait RetMech {
     /// D789: a MERGE action's row: `written` (an UPDATE's new row, a DELETE's deleted version), OLD `old` (the replaced
     /// version; a DELETE's is `written`), NEW `written` when `new` (UPDATE) else NULLs, and `merge_action()`'s text.
     fn lower_merge<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, written: &[(Value, Value)], old: &[(Value, Value)], new: bool, action: &'static [u8], next: Next<'_, 'e>) -> Carry<'e>;
+    /// The child's resnos of another relation's columns the list reads (D669): a MERGE's source.
+    fn source_cols(&self) -> &[i16];
 }
 
 /// The maker for write op `j` of pipeline `k` (its RETURNING projection is op `j + 1`).

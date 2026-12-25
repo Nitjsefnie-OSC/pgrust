@@ -1,0 +1,77 @@
+Parsed test spec with 2 sessions
+
+starting permutation: u1 m2 s2
+step u1: UPDATE tgt SET id = 22, val = val||' updated' WHERE id = 2;
+step m2: 
+  WITH m AS (
+    MERGE INTO tgt t USING src s ON t.id = s.id
+      WHEN MATCHED THEN UPDATE SET val = t.val||' matched '||s.val
+      WHEN NOT MATCHED BY SOURCE THEN UPDATE SET val = t.val||' not matched'
+      RETURNING merge_action(), s.*, t.*
+  )
+  SELECT * FROM m ORDER BY 4;
+
+merge_action|id|val|id|val                   
+------------+--+---+--+----------------------
+UPDATE      |  |   | 1|t1 not matched        
+UPDATE      |  |   |22|t2 updated not matched
+(2 rows)
+
+step s2: SELECT * FROM tgt ORDER BY id;
+id|val                   
+--+----------------------
+ 1|t1 not matched        
+22|t2 updated not matched
+(2 rows)
+
+
+starting permutation: b1 u1 m2 c1 s2
+step b1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step u1: UPDATE tgt SET id = 22, val = val||' updated' WHERE id = 2;
+step m2: 
+  WITH m AS (
+    MERGE INTO tgt t USING src s ON t.id = s.id
+      WHEN MATCHED THEN UPDATE SET val = t.val||' matched '||s.val
+      WHEN NOT MATCHED BY SOURCE THEN UPDATE SET val = t.val||' not matched'
+      RETURNING merge_action(), s.*, t.*
+  )
+  SELECT * FROM m ORDER BY 4;
+ <waiting ...>
+step c1: COMMIT;
+step m2: <... completed>
+merge_action|id|val|id|val                   
+------------+--+---+--+----------------------
+UPDATE      |  |   | 1|t1 not matched        
+UPDATE      |  |   |22|t2 updated not matched
+(2 rows)
+
+step s2: SELECT * FROM tgt ORDER BY id;
+id|val                   
+--+----------------------
+ 1|t1 not matched        
+22|t2 updated not matched
+(2 rows)
+
+
+starting permutation: b1 u1 d2 c1 s2
+step b1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step u1: UPDATE tgt SET id = 22, val = val||' updated' WHERE id = 2;
+step d2: 
+  MERGE INTO tgt t USING src s ON t.id = s.id
+    WHEN MATCHED THEN UPDATE SET val = t.val||' matched '||s.val
+    WHEN NOT MATCHED BY SOURCE AND t.id > 2 THEN DELETE
+    RETURNING merge_action(), s.*, t.*;
+ <waiting ...>
+step c1: COMMIT;
+step d2: <... completed>
+merge_action|id|val|id|val       
+------------+--+---+--+----------
+DELETE      |  |   |22|t2 updated
+(1 row)
+
+step s2: SELECT * FROM tgt ORDER BY id;
+id|val
+--+---
+ 1|t1 
+(1 row)
+

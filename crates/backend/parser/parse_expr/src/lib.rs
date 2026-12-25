@@ -2473,8 +2473,7 @@ fn srf_not_allowed_in(
 }
 
 // C transformWholeRowRef (parse_expr.c); rowtype resolution lives in
-// nodes_core::makefuncs::make_whole_row_var. The JOIN USING alias RowExpr
-// expansion remains loud.
+// nodes_core::makefuncs::make_whole_row_var.
 fn transformWholeRowRef<'mcx>(
     mcx: Mcx<'mcx>,
     pstate: &mut ParseState<'_, 'mcx>,
@@ -2501,8 +2500,19 @@ fn transformWholeRowRef<'mcx>(
             location,
             false,
         )?;
-        let mut args = fields;
-        args.truncate(nsitem.p_names.colnames.len());
+        let mut args = types_nodes::list::NodeList::nil();
+        for field in fields.iter().take(nsitem.p_names.colnames.len()) {
+            // expandRTE's fields are Vars, or NULL constants for dropped columns
+            let field = match field.as_var() {
+                Some(v) => {
+                    let mut var = Var { varnullingrels: v.varnullingrels.clone_in(mcx)?, ..*v };
+                    parse_relation::markNullableIfNeeded(mcx, pstate, &mut var)?;
+                    Node::mk(mcx, var)?
+                }
+                None => field,
+            };
+            args.lappend(mcx, field)?;
+        }
         return Node::mk(
             mcx,
             types_nodes::RowExpr {

@@ -817,6 +817,8 @@ fn mcv_get_match_bitmap<'mcx>(
     let mut matches: Vec<bool> = ::mcx::std_vec_from_elem("optimizer", !is_or, mcvlist.items.len())?;
 
     for &clause in clauses {
+        // as the check of its compatibility does: a domain over bool is relabeled (PostgreSQL 94a4807)
+        let clause = strip_relabel(clause);
         if let Some(op) = clause.as_op_expr().filter(|o| o.args.len() == 2) {
             let Some((clause_expr, cst, expronleft)) =
                 examine_opclause_args(op.args.nth(0), op.args.nth(1))

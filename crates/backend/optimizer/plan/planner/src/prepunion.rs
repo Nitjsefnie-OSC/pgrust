@@ -480,6 +480,9 @@ fn generate_union_paths<'mcx>(
         let d_num_groups = apath_rows;
         let can_sort = grouping_is_sortable_nodes(&group_list);
         let can_hash = grouping_is_hashable_nodes(&group_list);
+        if !can_sort && !can_hash {
+            return Err(crate::grouping::could_not_implement("UNION"));
+        }
 
         if can_hash {
             for src in [Some(apath), gpath].into_iter().flatten() {

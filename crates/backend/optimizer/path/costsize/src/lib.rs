@@ -516,6 +516,8 @@ fn cost_qual_eval_walker<'mcx>(
         }
         // PHV cost is charged once, on the reltarget that first computes it.
         NodeTag::T_PlaceHolderVar => Ok(()),
+        // An outer query's is evaluated and costed there and may still hold unplanned SubLinks (PostgreSQL cda73f9).
+        NodeTag::T_ReturningExpr if node.as_returning_expr().unwrap().retlevelsup > 0 => Ok(()),
         // No C case: falls to C's expression_tree_walker default.
         NodeTag::T_ReturningExpr => {
             cost_qual_eval_walker(run.as_deref_mut(), node.as_returning_expr().unwrap().retexpr, cost, scale)

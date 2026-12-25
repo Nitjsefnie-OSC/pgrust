@@ -1000,6 +1000,37 @@ fn build_replindex_scan_key(
     Ok(keys)
 }
 
+// repl_index_key_equal (execReplication.c): the index's own equality over its
+// key columns.
+fn index_key_equal<'mcx>(
+    mcx: Mcx<'mcx>,
+    idxrel: &Relation<'_>,
+    keys: &[ScanKeyData],
+    slot1: &mut SlotData<'mcx>,
+    slot2: &mut SlotData<'mcx>,
+) -> PgResult<bool> {
+    exectuples::slot_getallattrs(slot1);
+    exectuples::slot_getallattrs(slot2);
+    let form = idxrel.rd_index.as_ref().expect("index form");
+    for key in keys {
+        let i = (form.indkey[key.sk_attno as usize - 1] - 1) as usize;
+        let (n1, v1) = (slot1.base().tts_isnull[i], slot1.base().tts_values[i]);
+        let (n2, v2) = (slot2.base().tts_isnull[i], slot2.base().tts_values[i]);
+        if n1 != n2 {
+            return Ok(false);
+        }
+        if n1 {
+            continue;
+        }
+        let mut finfo = key.sk_func.clone();
+        let eq = fmgr::fcinfo::function_call2_coll_in(&mut finfo, key.sk_collation, mcx, v1, v2)?;
+        if !eq.as_bool() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn find_repl_tuple_by_index<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
@@ -1032,6 +1063,13 @@ fn find_repl_tuple_by_index<'mcx>(
             outslot,
         )? {
             if !skip_duplicates && !tuples_equal(mcx, outslot, searchslot, rel)? {
+                continue;
+            }
+            // A lossy index (GiST under WITHOUT OVERLAPS) also returns other keys.
+            if skip_duplicates
+                && scan.xs_recheck
+                && !index_key_equal(mcx, &idxrel, &keys, outslot, searchslot)?
+            {
                 continue;
             }
             // Own the tuple before the scan's pin goes away.

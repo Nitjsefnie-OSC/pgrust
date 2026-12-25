@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img alt="Postgres 18.6" src="https://img.shields.io/badge/Postgres-18.6-336791">
+  <img alt="Postgres 18.7" src="https://img.shields.io/badge/Postgres-18.7-336791">
   <img alt="Version: v0.4-beta" src="https://img.shields.io/badge/version-v0.4--beta-blue">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue"></a>
 </p>
@@ -111,9 +111,9 @@ directory:
 bin/psql -h /tmp -p 5432 -U postgres -c "select version()"
 ```
 
-You should see `PostgreSQL 18.6 (pgrust 0.4-beta, build <commit>) on ...`,
+You should see `PostgreSQL 18.7 (pgrust 0.4-beta, build <commit>) on ...`,
 where `<commit>` is the short commit the binary was built from.
-`bin/postgres --version` prints `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`.
+`bin/postgres --version` prints `pgrust 0.4-beta (PostgreSQL 18.7 compatible)`.
 
 ### Docker
 
@@ -315,10 +315,10 @@ cargo build --release --locked -p main_main -p initdb
 ```
 
 `select version()` names the build: a build in a git checkout prints its short
-commit (`PostgreSQL 18.6 (pgrust 0.4-beta, build 1a2b3c4) on ...`); set
+commit (`PostgreSQL 18.7 (pgrust 0.4-beta, build 1a2b3c4) on ...`); set
 `PGRUST_BUILD_ID` at build time to choose the id, or build outside git for none.
-`postgres --version` prints `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`;
-`postgres -V` prints `postgres (PostgreSQL) 18.6`, the line PostgreSQL's own
+`postgres --version` prints `pgrust 0.4-beta (PostgreSQL 18.7 compatible)`;
+`postgres -V` prints `postgres (PostgreSQL) 18.7`, the line PostgreSQL's own
 `pg_ctl`, `initdb` and `pg_upgrade` check.
 
 The server binary lands at `target/release/postgres`, pgrust's `initdb` beside
@@ -333,7 +333,7 @@ RUST_MIN_STACK=33554432 target/release/postgres -D /tmp/pgrust-data \
   -k /tmp -p 5432 -c listen_addresses= -c io_method=sync -c max_stack_depth=60000
 ```
 
-The time zone database is PostgreSQL 18.6's own compiled tzdata, read from
+The time zone database is PostgreSQL 18.7's own compiled tzdata, read from
 `share/timezone` beside the binary (never the host `zoneinfo`, like C built
 without `--with-system-tzdata`). To use the system zoneinfo instead, build with
 `PGRUST_SYSTEM_TZDATA=/usr/share/zoneinfo` (C's `--with-system-tzdata`);

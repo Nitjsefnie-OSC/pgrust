@@ -14,12 +14,14 @@ Vendored verbatim from PostgreSQL 18.6 (the pinned reference minor):
   installs it.
 - `tsearch_data/*.stop`: the snowball stop-word lists from the reference source
   tree (src/backend/snowball/stopwords), which C installs into tsearch_data.
-- `timezone/`: the reference tree's `src/timezone/data/tzdata.zi` compiled by
-  C 18.6's own `zic` exactly as `make install` does without
-  `--with-system-tzdata` (`zic -d <dir> tzdata.zi`, no extra options) —
-  byte-identical to the local `pg186-install` share/postgresql/timezone.
-  Regenerate: `src/timezone/zic -d crates/bin/initdb/share/timezone
-  src/timezone/data/tzdata.zi` from a configured reference build (remove the
-  old directory first; git stores zic's hard links as separate files).
+- `timezone/`: PostgreSQL 18.7's `src/timezone/data/tzdata.zi` (tzdata 2026f)
+  compiled by its own `zic` exactly as `make install` does without
+  `--with-system-tzdata` (`zic -d <dir> tzdata.zi`, no extra options; the same
+  way 18.6's file gives the files that stood here before, byte for byte).
+  Regenerate for a new minor release: `make -C src/port`, `-C src/common` and
+  `-C src/timezone zic` in its configured source tree, then
+  `src/timezone/zic -d crates/bin/initdb/share/timezone
+  src/timezone/data/tzdata.zi` (remove the old directory first; git stores
+  zic's hard links as separate files).
 
 Regenerate when the reference pin moves (postgres-reference.lock).

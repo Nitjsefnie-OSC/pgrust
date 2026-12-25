@@ -1403,10 +1403,8 @@ pub fn GetWalSummaries<'m>(
 }
 
 // walsummary.c FilterWalSummaries: narrow an existing list to summaries that
-// overlap [start_lsn, end_lsn] on the given timeline. NOTE: unlike the
-// GetWalSummaries directory-scan filter (strict >=/<=), this uses inclusive
-// comparisons, exactly as the C does — a summary touching the range endpoint
-// is kept here but not there. Preserved verbatim.
+// overlap [start_lsn, end_lsn) on the given timeline. One that only touches an
+// endpoint may hold WAL outside this server's history.
 pub fn FilterWalSummaries<'m>(
     mcx: Mcx<'m>,
     wslist: &[WalSummaryFile],
@@ -1419,10 +1417,10 @@ pub fn FilterWalSummaries<'m>(
         if tli != 0 && tli != ws.tli {
             continue;
         }
-        if start_lsn != InvalidXLogRecPtr && start_lsn > ws.end_lsn {
+        if start_lsn != InvalidXLogRecPtr && start_lsn >= ws.end_lsn {
             continue;
         }
-        if end_lsn != InvalidXLogRecPtr && end_lsn < ws.start_lsn {
+        if end_lsn != InvalidXLogRecPtr && end_lsn <= ws.start_lsn {
             continue;
         }
         result.push(*ws);

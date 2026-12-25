@@ -161,7 +161,7 @@ fn summaries_complete_is_timeline_blind() {
 }
 
 #[test]
-fn filter_wal_summaries_bounds_are_inclusive() {
+fn filter_wal_summaries_skips_summaries_that_only_touch_a_bound() {
     let cx = MemoryContext::new("filter-wal-summaries-test");
     let mcx = cx.mcx();
     {
@@ -177,17 +177,16 @@ fn filter_wal_summaries_bounds_are_inclusive() {
         // tli == 0 means any timeline.
         let r = FilterWalSummaries(mcx, &list, 0, InvalidXLogRecPtr, InvalidXLogRecPtr);
         assert_eq!(r.len(), 4);
-        // start_lsn bound is inclusive: a summary ENDING exactly at start_lsn
-        // is kept (contrast GetWalSummaries' strict >=).
-        let r = FilterWalSummaries(mcx, &list, 0, 0x1800, InvalidXLogRecPtr);
+        // A summary ENDING exactly at start_lsn is skipped.
+        let r = FilterWalSummaries(mcx, &list, 0, 0x17ff, InvalidXLogRecPtr);
         assert_eq!(r.len(), 4);
-        let r = FilterWalSummaries(mcx, &list, 0, 0x1801, InvalidXLogRecPtr);
+        let r = FilterWalSummaries(mcx, &list, 0, 0x1800, InvalidXLogRecPtr);
         assert_eq!(&r[0], &ws(1, 0x1800, 0x2000));
         assert_eq!(r.len(), 3);
-        // end_lsn bound is inclusive: a summary STARTING exactly at end_lsn is kept.
-        let r = FilterWalSummaries(mcx, &list, 0, InvalidXLogRecPtr, 0x2800);
+        // So is one STARTING exactly at end_lsn.
+        let r = FilterWalSummaries(mcx, &list, 0, InvalidXLogRecPtr, 0x2801);
         assert_eq!(r.len(), 4);
-        let r = FilterWalSummaries(mcx, &list, 0, InvalidXLogRecPtr, 0x27ff);
+        let r = FilterWalSummaries(mcx, &list, 0, InvalidXLogRecPtr, 0x2800);
         assert_eq!(r.len(), 3);
     }
 }

@@ -98,15 +98,32 @@ fn set_target_block(rel: &Relation<'_>, blk: BlockNumber) {
     }
 }
 
-struct InsertState<'k> {
-    itup: ITup,
-    itemsz: usize,
-    itup_key: &'k mut BtScanInsert,
-    buf: Option<BufferPin>,
+pub(crate) struct InsertState<'k> {
+    pub(crate) itup: ITup,
+    pub(crate) itemsz: usize,
+    pub(crate) itup_key: &'k mut BtScanInsert,
+    pub(crate) buf: Option<BufferPin>,
     bounds_valid: bool,
     low: OffsetNumber,
     stricthigh: OffsetNumber,
-    postingoff: i32,
+    pub(crate) postingoff: i32,
+}
+
+impl<'k> InsertState<'k> {
+    /// `itup`: a live image.
+    pub(crate) fn new(itup: ITup, itup_key: &'k mut BtScanInsert) -> Self {
+        InsertState {
+            itup,
+            // SAFETY: the caller's live image
+            itemsz: maxalign(unsafe { index_tuple_size(itup) }),
+            itup_key,
+            buf: None,
+            bounds_valid: false,
+            low: InvalidOffsetNumber,
+            stricthigh: InvalidOffsetNumber,
+            postingoff: 0,
+        }
+    }
 }
 
 /// btinsert (nbtree.c).
@@ -179,17 +196,7 @@ fn bt_doinsert<'mcx>(
         }
     }
 
-    let mut insertstate = InsertState {
-        itup,
-        // SAFETY: owned image per btinsert.
-        itemsz: maxalign(unsafe { index_tuple_size(itup) }),
-        itup_key: &mut itup_key,
-        buf: None,
-        bounds_valid: false,
-        low: InvalidOffsetNumber,
-        stricthigh: InvalidOffsetNumber,
-        postingoff: 0,
-    };
+    let mut insertstate = InsertState::new(itup, &mut itup_key);
 
     let mut stack: ::mcx::PgVec<'mcx, StackEntry> = ::mcx::PgVec::new_in(mcx);
     // C's `goto search` restart after waiting out a conflicting inserter.
@@ -287,7 +294,7 @@ fn bt_doinsert<'mcx>(
 }
 
 /// _bt_search_insert: rightmost-leaf fastpath cache, else full descent.
-fn bt_search_insert<'mcx>(
+pub(crate) fn bt_search_insert<'mcx>(
     rel: &Relation<'mcx>,
     heaprel: &::types_rel::RelationData<'mcx>,
     insertstate: &mut InsertState<'_>,
@@ -1009,7 +1016,7 @@ unsafe fn set_page_has_garbage(page: &PageRef<'_>) {
 ///
 /// # Safety
 /// `insertstate.buf` pinned + write-locked.
-unsafe fn bt_findinsertloc<'mcx>(
+pub(crate) unsafe fn bt_findinsertloc<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
     insertstate: &mut InsertState<'_>,
@@ -1248,7 +1255,7 @@ unsafe fn bt_delete_or_dedup_one_page<'mcx>(
 ///
 /// # Safety
 /// `buf` pinned + write-locked; `itup` a live owned tuple image.
-unsafe fn bt_insertonpg<'mcx>(
+pub(crate) unsafe fn bt_insertonpg<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
     heaprel: &::types_rel::RelationData<'mcx>,

@@ -49,6 +49,7 @@ pub fn DefineRange<'mcx>(
 ) -> PgResult<ObjectAddress> {
     let (typeNamespace, typeName) =
         crate::creation_namespace(mcx, &stmt.typeName, "DefineRange")?;
+    crate::refuse_restricted_temp_type(typeNamespace)?;
 
     let mut typoid = syscache_seams::lookup_pg_type_oid_by_name::call(typeName, typeNamespace)?;
     if OidIsValid(typoid) && lsyscache::get_typisdefined(typoid)? {
@@ -136,6 +137,7 @@ pub fn DefineRange<'mcx>(
                 {
                     return Err(crate::permission_denied_schema(nsp)?);
                 }
+                crate::refuse_restricted_temp_type(nsp)?;
                 multirangeNamespace = nsp;
                 multirangeTypeName = Some(name);
             }

@@ -201,6 +201,7 @@ pub fn DefineDomain<'mcx>(
     {
         return Err(permission_denied_schema(domain_namespace)?);
     }
+    refuse_restricted_temp_type(domain_namespace)?;
 
     let old_type_oid =
         syscache_seams::lookup_pg_type_oid_by_name::call(domain_name, domain_namespace)?;
@@ -616,6 +617,19 @@ fn creation_namespace<'mcx, 'a>(
         return Err(permission_denied_schema(namespace)?);
     }
     Ok((namespace, name))
+}
+
+// CVE-2026-116316: restricted code must not put a type ahead in the caller's search path.
+fn refuse_restricted_temp_type(namespace: Oid) -> PgResult<()> {
+    if miscinit::InSecurityRestrictedOperation() && catalog_namespace::isAnyTempNamespace(namespace)? {
+        return Err(Box::new(
+            types_error::PgError::error(
+                "cannot create a type in a temporary schema within security-restricted operation",
+            )
+            .with_sqlstate(types_error::ERRCODE_INSUFFICIENT_PRIVILEGE),
+        ));
+    }
+    Ok(())
 }
 
 const TYPALIGN_DOUBLE: i8 = b'd' as i8;
@@ -1233,6 +1247,7 @@ pub fn DefineType<'mcx>(
 
 pub fn DefineEnum<'mcx>(mcx: Mcx<'mcx>, stmt: &CreateEnumStmt<'mcx>) -> PgResult<ObjectAddress> {
     let (enum_namespace, enum_name) = creation_namespace(mcx, &stmt.typeName, "DefineEnum")?;
+    refuse_restricted_temp_type(enum_namespace)?;
     let user_id = miscinit::GetUserId();
 
     let old_type_oid =

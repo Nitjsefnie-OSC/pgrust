@@ -402,7 +402,10 @@ impl ReorderBuffer {
     }
 
     pub(crate) fn maybe_mark_txn_streamed(&mut self, txn: TxnId) {
-        if self.txn(txn).is_toptxn() || self.txn(txn).nentries_mem != 0 {
+        // A subtransaction is streamed only if its toplevel one is: discarding
+        // an aborted transaction unstreamed must not owe it a stream abort.
+        let t = self.txn(txn);
+        if t.is_toptxn() || (t.nentries_mem != 0 && self.txn(t.toptxn).is_streamed()) {
             self.txn_mut(txn).txn_flags |= RBTXN_IS_STREAMED;
         }
     }

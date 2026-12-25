@@ -1834,3 +1834,19 @@ fn aborted_subxact_tuplecids_are_forgotten() {
     rb.cleanup_aborted_tuple_cids(1, &[]);
     assert_eq!(rb.txn(top).ntuplecids, 1);
 }
+
+#[test]
+fn subxact_of_an_unstreamed_txn_is_not_marked_streamed() {
+    let mut rb = rb();
+    rb.assign_child(1, 2, 10);
+    let change = ReorderBufferChange::new(
+        InternalCommandId,
+        ReorderBufferChangeData::CommandId(1),
+    );
+    rb.queue_change(2, 11, change, false).unwrap();
+    let top = rb.txn_by_xid(1, false, 0, false).0.unwrap();
+    let sub = rb.txn_by_xid(2, false, 0, false).0.unwrap();
+
+    rb.truncate_txn(top, false).unwrap();
+    assert!(!rb.txn(sub).is_streamed());
+}

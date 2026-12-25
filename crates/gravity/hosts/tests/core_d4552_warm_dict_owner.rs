@@ -62,8 +62,17 @@ use gravity_hosts::ops::scan::pgrc::granule_source::{let_warm_go, GranuleRangeSo
 use pgrc_format::dirlayout::part_file_name;
 use pgrc_read::{PartExpect, PartRegistry};
 
+/// A fixture's directory, removed at its drop (a failed assertion's unwinding too).
+struct Dir(std::path::PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The fixture's parts as files under a fresh directory, as the server opens them (a path, not a copy in memory).
-fn file_parts(bf: &pgrc_qa::corpus::BuiltFixture, tag: u64) -> Arc<PartList> {
+fn file_parts(bf: &pgrc_qa::corpus::BuiltFixture, tag: u64) -> (Dir, Arc<PartList>) {
     let dir = std::env::temp_dir().join(format!("gravity-d4552-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let parts = bf
@@ -79,7 +88,7 @@ fn file_parts(bf: &pgrc_qa::corpus::BuiltFixture, tag: u64) -> Arc<PartList> {
             PartSpec { io: PartIoSpec::Path(std::ffi::CString::new(path.to_str().unwrap()).unwrap()), expect, rows: rec.rows, granules: rec.granule_count, deletes: None, part: None }
         })
         .collect();
-    Arc::new(PartList::new(parts))
+    (Dir(dir), Arc::new(PartList::new(parts)))
 }
 
 /// A free on the dropping thread of a byte its account never took: far below one dictionary's loose bytes (its tables,
@@ -150,7 +159,7 @@ fn statement(procno: u32, list: &Arc<PartList>, reg: &Arc<PartRegistry>, uses_re
 /// cells go: z's thread holds the last `Arc` of each entry and frees it. Every byte of an entry must leave z's account as
 /// it came, so z's account ends where it began.
 fn last_holder_on_another_backend(bf: pgrc_qa::corpus::BuiltFixture, ino: u64, (x, y, z): (u32, u32, u32), uses_release: bool, evicted: bool) -> i64 {
-    let list = file_parts(&bf, ino);
+    let (_dir, list) = file_parts(&bf, ino);
     let reg = Arc::new(PartRegistry::new(256 << 20));
     let nparts = list.len();
     let (l, r) = (Arc::clone(&list), Arc::clone(&reg));

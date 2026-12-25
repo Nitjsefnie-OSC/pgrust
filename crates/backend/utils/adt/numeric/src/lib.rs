@@ -13,6 +13,7 @@ pub mod math;
 pub mod ops;
 pub mod random;
 pub mod series;
+mod short;
 pub mod sortsupport;
 pub mod var;
 

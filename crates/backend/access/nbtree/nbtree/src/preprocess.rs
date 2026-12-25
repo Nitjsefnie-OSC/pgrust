@@ -351,11 +351,9 @@ fn bt_fix_scankey_strategy(skey: &mut ScanKeyData, indoption: &[i16]) -> bool {
         // live SK_ROW_END-terminated subkey array, disjoint from *skey.
         unsafe {
             let mut subkey = skey.sk_argument.as_usize() as *mut ScanKeyData;
-            if (*subkey).sk_flags & SK_ISNULL != 0 {
-                // First row member is NULL: RowCompare is unsatisfiable.
-                debug_assert!((*subkey).sk_flags & SK_ROW_MEMBER != 0);
-                return false;
-            }
+            // First row member is NULL: RowCompare is unsatisfiable. The members are
+            // commuted all the same, for their strategies must agree with the header's.
+            let satisfiable = (*subkey).sk_flags & SK_ISNULL == 0;
             loop {
                 debug_assert!((*subkey).sk_flags & SK_ROW_MEMBER != 0);
                 let addflags =
@@ -365,7 +363,7 @@ fn bt_fix_scankey_strategy(skey: &mut ScanKeyData, indoption: &[i16]) -> bool {
                 }
                 (*subkey).sk_flags |= addflags;
                 if (*subkey).sk_flags & SK_ROW_END != 0 {
-                    break;
+                    return satisfiable;
                 }
                 subkey = subkey.add(1);
             }

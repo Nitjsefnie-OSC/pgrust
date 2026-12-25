@@ -1697,8 +1697,10 @@ fn bt_readnextpage<R: BtReadRel + ?Sized>(
                 !ctx.so.currPos.moreLeft
             })
         {
-            // Most recent _bt_readpage call (for lastcurrblkno) ended the scan.
-            debug_assert!(ctx.so.currPos.currPage == lastcurrblkno && !seized);
+            // Most recent _bt_readpage call (for lastcurrblkno) ended the scan, or lastcurrblkno is a
+            // half-dead leftmost page, which _bt_readpage did not read.
+            debug_assert!(ctx.so.currPos.currPage == lastcurrblkno || blkno == P_NONE);
+            debug_assert!(!seized);
             BTScanPosInvalidate(&mut ctx.so.currPos);
             crate::parallel::bt_parallel_done(ctx.so, ctx.parallel); // iff !needPrimScan
             return Ok(false);

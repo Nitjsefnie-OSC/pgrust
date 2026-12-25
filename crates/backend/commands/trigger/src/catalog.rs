@@ -1067,7 +1067,13 @@ fn build_args<'mcx>(mcx: Mcx<'mcx>, args: &NodeList<'_>) -> PgResult<(i16, PgVec
         let s = a.as_string().expect("trigger arg String").sval;
         body.extend_from_slice(s.as_bytes());
         body.push(0);
-        nargs += 1;
+        // tgnargs is an int2.
+        nargs = nargs.checked_add(1).ok_or_else(|| {
+            Box::new(
+                types_error::PgError::error(format!("triggers cannot have more than {} arguments", i16::MAX))
+                    .with_sqlstate(types_error::ERRCODE_TOO_MANY_ARGUMENTS),
+            )
+        })?;
     }
     let image = varlena_image(mcx, &body)?;
     Ok((nargs, image))

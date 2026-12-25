@@ -632,21 +632,13 @@ fn compute_return_type<'mcx>(
         )?;
     } else {
         let typnam = commands_define::TypeNameToString(mcx, returnType)?;
-        // C: only C-coded functions can be I/O functions; anything else is a
-        // typo, not a shell request.
-        if languageOid != INTERNALlanguageId && languageOid != ClanguageId {
+        // Only a plain name in a C-coded function asks for a shell type: not %TYPE, type[] or a typmod.
+        if returnType.pct_type || !returnType.arrayBounds.is_nil() || !returnType.typmods.is_nil()
+            || (languageOid != INTERNALlanguageId && languageOid != ClanguageId)
+        {
             return Err(err(
                 format!("type \"{}\" does not exist", typnam.as_str()),
                 ERRCODE_UNDEFINED_OBJECT,
-            ));
-        }
-        if !returnType.typmods.is_nil() {
-            return Err(err(
-                format!(
-                    "type modifier cannot be specified for shell type \"{}\"",
-                    typnam.as_str()
-                ),
-                ERRCODE_SYNTAX_ERROR,
             ));
         }
         elog::ereport(types_error::NOTICE)

@@ -821,6 +821,13 @@ impl RowCmp {
         self.key(k).1 != 0
     }
 
+    /// Where key `k`'s text slot lies in a row and whether it descends, if `k` is a text ordered by its bytes alone (its
+    /// word is then its first 8 bytes).
+    pub(crate) fn bytes_key(&self, k: usize) -> Option<(usize, bool)> {
+        let (off, len, desc) = self.key(k);
+        (k < ROWCMP_KEYS && len == VAR_WIDTH as usize && self.coll[k] == 0 && (self.hosted | self.bpchar) >> k & 1 == 0).then_some((off, desc))
+    }
+
     /// `cmp` from key `k0` on (the keys before it tie: a head's key 0, a packed word's).
     pub(crate) unsafe fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
         for k in k0..self.nkey.min(ROWCMP_KEYS) {
@@ -973,7 +980,7 @@ unsafe fn var_datum(slot: *const u8) -> usize {
     slot.add(off) as usize
 }
 /// The payload of the copy a var slot `[size, off]` points at: `off` counts from the slot itself (a row and its slots move together).
-unsafe fn var_payload(slot: *const u8) -> &'static [u8] {
+pub(super) unsafe fn var_payload(slot: *const u8) -> &'static [u8] {
     let size = (slot as *const u32).read_unaligned() as usize;
     let off = (slot.add(4) as *const u32).read_unaligned() as usize;
     core::slice::from_raw_parts(slot.add(off + 4), size - 4)

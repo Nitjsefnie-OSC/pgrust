@@ -92,6 +92,15 @@ fn next_len(len: u64, need: u64, head: u64, tail: u64, exact: bool) -> Option<u6
     }
 }
 
+/// From this length on a doubling the pool has no room for gives way to a smaller step (`reopen_most`).
+const LARGE_REGION: u64 = 64 << 20;
+
+/// The reopened length of a large region the pool has no room to double: what it needs and an eighth of its length more,
+/// so its grows stay few; `None` where that is no less than `new`, or the region is not large.
+fn less_len(len: u64, need: u64, head: u64, tail: u64, new: u64) -> Option<u64> {
+    exact_len(len, need.checked_add(len / 8)?, head, tail).filter(|&less| len >= LARGE_REGION && less < new)
+}
+
 fn oom(bytes: u64) -> Error {
     let pool = &crate::mem::grant::POOL;
     Error::OutOfMemory { bytes, held: pool.held(), capacity: pool.capacity(), why: None }
@@ -120,6 +129,21 @@ pub(crate) fn debt_refused(e: Error, home: Option<NoSpill>, road: Option<NoSpill
 /// # Safety — `old` holds `old_len` readable bytes.
 pub(crate) unsafe fn reopen(old: *const u8, old_len: usize, head: usize, tail: usize, len: usize, w: &mut u64, stmt: Option<&Reservation>, worker: bool) -> Result<(RegionBuf, *mut u8)> {
     reopen_road(old, old_len, head, tail, len, w, stmt, worker, false)?.ok_or_else(|| oom(len as u64))
+}
+
+/// `reopen` at `new` bytes where the pool has them now; a large region (`less_len`) it has no room for takes the smaller
+/// step instead, waiting for it as `reopen` does. The length it reopened at beside it.
+/// # Safety — as `reopen`.
+pub(crate) unsafe fn reopen_most(old: *const u8, old_len: u64, need: u64, head: u64, tail: u64, new: u64, w: &mut u64, stmt: Option<&Reservation>, worker: bool) -> Result<(RegionBuf, *mut u8, u64)> {
+    let (n, h, t) = (old_len as usize, head as usize, tail as usize);
+    let less = less_len(old_len, need, head, tail, new);
+    if less.is_some() {
+        if let Some((buf, base)) = reopen_road(old, n, h, t, new as usize, w, stmt, worker, true)? {
+            return Ok((buf, base, new));
+        }
+    }
+    let new = less.unwrap_or(new);
+    reopen(old, n, h, t, new as usize, w, stmt, worker).map(|(buf, base)| (buf, base, new))
 }
 
 /// `reopen`; `now`: the bytes past W and G are the pool's room as it is now (`chunk_region_now`: no wait), `None` when it
@@ -765,7 +789,7 @@ unsafe fn grow_slot(r: &mut SlotRegion, need: u64, head: u64, tail: u64, w: &mut
         Some((false, new)) => return Err(oom(new - len)),
         None => {}
     }
-    let (mut buf, base) = reopen(r.ptr, len as usize, head as usize, tail as usize, new as usize, w, stmt, false)?;
+    let (mut buf, base, new) = reopen_most(r.ptr, len, need, head, tail, new, w, stmt, false)?;
     if let Some(o) = r.owner {
         buf.own_by(o); // LEDGER2 step 5: as region_grow_capped's
     }
@@ -1642,6 +1666,18 @@ mod tests {
         assert_eq!(grown_len(MAX_REGION / 2 + 4096, 16, 64, 64), Some(MAX_REGION));
         assert!(grown_len(1 << 20, 16, 1 << 19, 1 << 19).is_some_and(|n| n >= 2 << 20));
         assert_eq!(grown_len(1 << 20, MAX_REGION, 64, 0), None);
+    }
+
+    /// A large region the pool has no room to double reopens at its need and an eighth more; a small one, a counted grow and
+    /// a need past the doubling take the one length they ask for.
+    #[test]
+    fn a_large_region_has_a_smaller_step() {
+        const MIB: u64 = 1 << 20;
+        let less = |len: u64, need: u64, exact: bool| less_len(len, need, len / 2, len / 2, next_len(len, need, len / 2, len / 2, exact).unwrap());
+        assert_eq!(less(256 * MIB, 16, false), Some(crate::park::region_bytes((288 * MIB + 16) as usize) as u64));
+        assert_eq!(less(32 * MIB, 16, false), None, "small: doubled");
+        assert_eq!(less(256 * MIB, 16, true), None, "counted: exact");
+        assert_eq!(less(256 * MIB, 300 * MIB, false), None, "the need is past the doubling");
     }
 
     /// Under a ceiling a region doubles up to it, never past it: a need that fits the ceiling grows to at most the ceiling's

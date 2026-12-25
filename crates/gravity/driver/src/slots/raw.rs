@@ -99,7 +99,7 @@ pub(crate) unsafe fn grow_partial(slot: *mut WorkerSlot, n: &mut Inner, need: u6
     }
     let new = crate::mem::grow::grown_len(len, need, head, tail).ok_or_else(|| crate::mem::grow::max_region(head.saturating_add(tail).saturating_add(need)))?;
     let stmt = n.stmt.as_ref();
-    let (mut buf, base) = crate::mem::grow::reopen(old, len as usize, head as usize, tail as usize, new as usize, &mut n.w, stmt, n.w_only)?;
+    let (mut buf, base, new) = crate::mem::grow::reopen_most(old, len, need, head, tail, new, &mut n.w, stmt, n.w_only)?;
     if let Some(o) = n.op_owner {
         buf.own_by(o); // LEDGER2 step 5: the reopened partial is its slot owner's, as the one it replaces
     }

@@ -137,6 +137,10 @@ fn fc_dintdict_lexize(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> Pg
     let len = fcinfo.arg(2).as_i32().max(0) as usize;
     // SAFETY: dict_api lexize convention — arg1 points at `len` live bytes.
     let token = unsafe { core::slice::from_raw_parts(fcinfo.arg(1).as_usize() as *const u8, len) };
+    // CVE-2026-116308: a zero-length token is not recognized.
+    if token.is_empty() {
+        return Ok(Datum::from_usize(0));
+    }
     // SAFETY: the arming context outlives this call.
     let mcx = unsafe { fcinfo.result_mcx_detached() };
     let r = dintdict_lexize(mcx, d, token)?;

@@ -93,7 +93,8 @@ pub fn ts_phrase_output(
         if output_pos > 0 {
             match data.as_deref_mut() {
                 Some(d) => {
-                    d.pos.push(output_pos as WordEntryPos);
+                    // clamped: an offset position can pass the limit (PostgreSQL b1eeefa)
+                    d.pos.push(crate::layout::limitpos(output_pos as u32) as WordEntryPos);
                     wrote = true;
                 }
                 None => return Ternary::Yes,

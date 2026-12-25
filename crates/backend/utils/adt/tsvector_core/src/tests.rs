@@ -322,3 +322,17 @@ fn parser_messages_keep_non_utf8_input_bytes() {
     assert_eq!(e.message_raw.as_deref(), Some(&b"syntax error in tsvector: \"'\xff\""[..]));
     assert_eq!(parse_err("a:0"), "wrong position info in tsvector: \"a:0\"");
 }
+
+// An offset position past the limit is clamped, not wrapped into the weight bits (PostgreSQL b1eeefa).
+#[test]
+fn phrase_output_clamps_positions() {
+    use crate::execute::{ts_phrase_output, ExecPhraseData};
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let mut l = ExecPhraseData::new(mcx);
+    l.pos.push(16383);
+    let r = ExecPhraseData::new(mcx);
+    let mut out = ExecPhraseData::new(mcx);
+    ts_phrase_output(Some(&mut out), &l, &r, 0x01, 5, 0);
+    assert_eq!(out.pos.as_slice(), [16383]);
+}

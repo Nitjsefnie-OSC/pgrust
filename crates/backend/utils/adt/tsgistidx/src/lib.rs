@@ -623,6 +623,10 @@ fn fc_gtsvector_picksplit(f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRe
         seed_2 = 2;
     }
 
+    // seed_2 can be the last entry, which the loop above leaves out (PostgreSQL 19a5f3e)
+    maxoff += 1;
+    cache.fill(maxoff, key_at(maxoff));
+
     // Running union sides; ALLISTRUE arises only via an alltrue seed.
     let l_alltrue = cache.alltrue[seed_1];
     let r_alltrue = cache.alltrue[seed_2];
@@ -634,9 +638,6 @@ fn fc_gtsvector_picksplit(f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRe
     if !r_alltrue {
         sign_r.copy_from_slice(cache.sign(seed_2));
     }
-
-    maxoff += 1;
-    cache.fill(maxoff, key_at(maxoff));
 
     #[derive(Clone, Copy)]
     struct SplitCost {

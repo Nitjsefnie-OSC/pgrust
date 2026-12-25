@@ -1,0 +1,35 @@
+# Files an issue when PostgreSQL publishes a security fix this port has not looked at (scripts/postgres-cves.py): an
+# advisory comes without any commit here, so only a schedule sees it.
+name: postgres CVEs
+
+on:
+  schedule:
+    - cron: '23 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  # Two runs side by side could file the same issue twice.
+  group: postgres-cves
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/postgres-cves.py
+            postgres-reference.lock
+          sparse-checkout-cone-mode: false
+      - run: python3 -m doctest scripts/postgres-cves.py
+      - run: python3 scripts/postgres-cves.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

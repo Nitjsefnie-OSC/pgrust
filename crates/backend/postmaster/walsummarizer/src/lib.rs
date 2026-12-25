@@ -1111,21 +1111,31 @@ fn SummarizeSmgrRecord(
             brtab.set_limit_block(rlocator, forknum, 0);
         }
     } else if info == XLOG_SMGR_TRUNCATE {
-        // xl_smgr_truncate: BlockNumber (4), RelFileLocator (12), int flags (4).
-        require_record_len(data, 20, "XLOG_SMGR_TRUNCATE", "SummarizeSmgrRecord")?;
-        let blkno = u32::from_ne_bytes(data[0..4].try_into().unwrap());
-        let rlocator = rlocator_at(data, 4);
-        let flags = u32::from_ne_bytes(data[16..20].try_into().unwrap());
-        if flags & SMGR_TRUNCATE_HEAP != 0 {
-            brtab.set_limit_block(rlocator, MAIN_FORKNUM, blkno);
-        }
-        if flags & SMGR_TRUNCATE_VM != 0 {
-            // upstream 9540c0e5dd40 (18.4): Prevent restore of incremental backup from bloating VM fork.
-            brtab.set_limit_block(
-                rlocator,
-                VISIBILITYMAP_FORKNUM,
-                visibilitymap::visibilitymap_truncation_length(blkno),
-            );
+        summarize_smgr_truncate(data, brtab)?;
+    }
+    Ok(())
+}
+
+fn summarize_smgr_truncate(
+    data: &[u8],
+    brtab: &mut blkreftable::BlockRefTable<'_>,
+) -> PgResult<()> {
+    // xl_smgr_truncate: BlockNumber (4), RelFileLocator (12), int flags (4).
+    require_record_len(data, 20, "XLOG_SMGR_TRUNCATE", "SummarizeSmgrRecord")?;
+    let blkno = u32::from_ne_bytes(data[0..4].try_into().unwrap());
+    let rlocator = rlocator_at(data, 4);
+    let flags = u32::from_ne_bytes(data[16..20].try_into().unwrap());
+    if flags & SMGR_TRUNCATE_HEAP != 0 {
+        brtab.set_limit_block(rlocator, MAIN_FORKNUM, blkno);
+    }
+    if flags & SMGR_TRUNCATE_VM != 0 {
+        // upstream 9540c0e5dd40 (18.4): Prevent restore of incremental backup from bloating VM fork.
+        let vmlimit = visibilitymap::visibilitymap_truncation_length(blkno);
+        brtab.set_limit_block(rlocator, VISIBILITYMAP_FORKNUM, vmlimit);
+        // The truncation clears bits in the last remaining map page without
+        // logging it, so an incremental backup must take that page.
+        if vmlimit > 0 {
+            brtab.mark_block_modified(rlocator, VISIBILITYMAP_FORKNUM, vmlimit - 1)?;
         }
     }
     Ok(())

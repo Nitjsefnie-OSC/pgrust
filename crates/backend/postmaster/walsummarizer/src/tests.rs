@@ -402,6 +402,22 @@ fn smgr_create_unknown_fork_is_an_error_not_a_panic() {
     }
 }
 
+#[test]
+fn vm_truncation_marks_the_last_remaining_map_page() {
+    let cx = MemoryContext::new("vm-truncation");
+    let mut brtab = blkreftable::BlockRefTable::new(cx.mcx());
+    // nblocks = 1, locator (1, 2, 3), SMGR_TRUNCATE_HEAP | SMGR_TRUNCATE_VM.
+    let mut data = [0u8; 20];
+    for (i, v) in [1u32, 1, 2, 3, 3].into_iter().enumerate() {
+        data[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+    }
+    summarize_smgr_truncate(&data, &mut brtab).unwrap();
+    let vm = brtab.get_entry(rlocator_at(&data, 4), VISIBILITYMAP_FORKNUM).unwrap();
+    let mut blocks = [0; 2];
+    assert_eq!(vm.get_blocks(0, 100, &mut blocks), 1);
+    assert_eq!(blocks[0], 0);
+}
+
 /// walsummarizer.c:1036: when XLogReaderAllocate returns NULL, SummarizeWAL
 /// raises ERRCODE_OUT_OF_MEMORY "out of memory" with the DETAIL "Failed while
 /// allocating a WAL reading processor." — not mcx's generic request-size

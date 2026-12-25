@@ -236,7 +236,7 @@ gravity_abi::host! {
     }
 }
 
-pub use raw::{num_dyn_image, num_dyn_step, num_mantissa_within};
+pub use raw::{num_dyn_image, num_dyn_step, num_dyn_step_times, num_mantissa_within};
 use raw::datum_mantissa;
 
 gravity_abi::host! {

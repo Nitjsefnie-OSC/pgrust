@@ -65,8 +65,9 @@ impl<'g, 'p> GroupRec<'g, 'p> {
                 continue; // V4R-38: a num.window tree in place of the datum argument
             }
             let sort_cols = crate::ops::shared::agg::sort_cols(&a.d); // D458: the host sorts by the ORDER BY's resjunk columns too
-            for te in r.args.iter().filter(|&t| sort_cols || crate::ops::agg::trans::args::read_arg(t)) {
-                let e = te.as_target_entry().map_or(te, |t| t.expr);
+            let factors = crate::ops::agg::numeric::num_dyn::factors(&a.d);
+            let whole = r.args.iter().filter(|&t| factors.is_none() && (sort_cols || crate::ops::agg::trans::args::read_arg(t))).map(|te| te.as_target_entry().map_or(te, |t| t.expr));
+            for e in whole.chain(factors.into_iter().flatten()) {
                 a.args.push(match bare(e).as_var() {
                     Some(v) if v.varno == OUTER_VAR => Arg::Col(v.varattno),
                     _ => {

@@ -41,6 +41,8 @@ pub(super) unsafe fn datum_mantissa(datum: *const u8, scale: i64, within: bool) 
 
 /// A step's sum stays under 2^110, so 2^16 partial states of one group merge inside `NumDyn`'s range.
 const DYN_STEP_LIMIT: u128 = 1 << 110;
+/// A term's bound: 10^12 at `NUM_DYN_SCALE`.
+const DYN_TERM_LIMIT: u128 = 10u128.pow(12 + NUM_DYN_SCALE as u32);
 /// The base-10000 digits below the point at `NUM_DYN_SCALE`.
 const DYN_FRACTION: i32 = NUM_DYN_SCALE as i32 / 4;
 const POW10000: [u128; 9] = {
@@ -149,8 +151,30 @@ unsafe fn side_add(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u
 /// The caller holds `s`, its side values live and no other state's: a step after a merge writes to a source's.
 #[inline]
 pub unsafe fn num_dyn_step(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u8) -> PgResult<bool> {
+    let term = dyn_term(x);
+    add_term(s, term, x, alloc)
+}
+
+/// Numeric payload `x` times `m` added to `s`: `num_dyn_step` over numeric_mul's product, whose image is made only where
+/// `s` cannot take the value as an integer. # Safety: as `num_dyn_step`.
+#[inline]
+pub unsafe fn num_dyn_step_times(s: &mut NumDyn, x: &[u8], m: i64, alloc: impl FnOnce(usize) -> *mut u8) -> PgResult<bool> {
+    if let DynTerm::Fin(v, d) = dyn_term(x) {
+        if let Some(v) = v.checked_mul(m as i128).filter(|v| v.unsigned_abs() < DYN_TERM_LIMIT) {
+            return add_term(s, DynTerm::Fin(v, d), x, alloc);
+        }
+    }
+    // the payload of a 1-byte header is odd-aligned, a `Num`'s digits are words
+    let x: Vec<u16> = x.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect(); // alloc: Cold
+    let x = Num::from_payload(core::slice::from_raw_parts(x.as_ptr().cast::<u8>(), 2 * x.len()));
+    num_dyn_step(s, adt_numeric::numeric_mul_common(x, adt_numeric::int64_to_numeric(m).num())?.payload(), alloc)
+}
+
+/// `term`, read from payload `x`, added to `s`. # Safety: as `num_dyn_step`.
+#[inline(always)]
+unsafe fn add_term(s: &mut NumDyn, term: DynTerm, x: &[u8], alloc: impl FnOnce(usize) -> *mut u8) -> PgResult<bool> {
     s.n = s.n.wrapping_add(1);
-    match dyn_term(x) {
+    match term {
         DynTerm::Special(h) => {
             s.add_special(match h & 0xF000 { 0xD000 => super::SP_PINF, 0xF000 => super::SP_NINF, _ => super::SP_NAN } as u64);
             Ok(true)

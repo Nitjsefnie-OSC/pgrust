@@ -153,6 +153,8 @@ mod t_scan_sortmerge_t2;
 mod t_sort_d370_span_groups;
 #[path = "../../lowerv4/tests/sort_d643_topk_finish.rs"]
 mod t_sort_d643_topk_finish;
+#[path = "../../lowerv4/tests/agg_sum_product.rs"]
+mod t_agg_sum_product;
 #[path = "../../lowerv4/tests/sort_held_text.rs"]
 mod t_sort_held_text;
 #[path = "../../lowerv4/tests/sort_m3_arms_sort.rs"]

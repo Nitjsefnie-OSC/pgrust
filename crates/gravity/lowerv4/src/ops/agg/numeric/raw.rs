@@ -81,27 +81,39 @@ pub(crate) mod dynsum {
         r.unwrap_or_else(|e| (gravity_fn::stash_error(e), 0).1)
     }
 
-    gravity_kernels::contract::host! {
-        /// Numeric datum `p` added to the state at `slot`: a record's slot, three words or, with `counted`, four. Side
-        /// values come from the end's image cursor `images` (null: a pinned region each). 1, or 0 with the error stashed.
-        /// # Safety: `p` a live numeric varlena, `slot` a state its caller alone holds, `images` null or an end's cursor.
-        pub(crate) unsafe fn num_dyn_row(ctx: u64, slot: u64, images: u64, p: u64, counted: u64) -> u64 {
-            let (ctx, slot, images) = (ctx as *mut Ctx, slot as *mut u64, images as *mut u64);
-            let mut s = NumDyn { lo: slot.read(), hi: slot.add(1).read(), tail: slot.add(2).read(), n: if counted != 0 { slot.add(3).read() } else { 0 } };
-            let done = gravity_fn::with_payload(p as usize as *const u8, |x| gravity_fn::agg_final::num_dyn_step(&mut s, x, |need| {
-                let d = crate::ops::agg::trans::code_copy::image_alloc(ctx, images, need);
-                if d.is_null() {
-                    gravity_kernels::host_abi::pin_refused(need);
-                }
-                d
-            }));
-            slot.write(s.lo);
-            slot.add(1).write(s.hi);
-            slot.add(2).write(s.tail);
-            if counted != 0 {
-                slot.add(3).write(s.n);
+    /// `step` over the payload of numeric datum `p` and the state at `slot`: a record's slot, three words or, with
+    /// `counted`, four. Side values come from the end's image cursor `images` (null: a pinned region each). 1, or 0 with
+    /// the error stashed.
+    /// # Safety: `p` a live numeric varlena, `slot` a state its caller alone holds, `images` null or an end's cursor.
+    #[inline(always)]
+    unsafe fn stepped(ctx: u64, slot: u64, images: u64, p: u64, counted: u64, step: impl FnOnce(&mut NumDyn, &[u8], &mut dyn FnMut(usize) -> *mut u8) -> types_error::PgResult<bool>) -> u64 {
+        let (ctx, slot, images) = (ctx as *mut Ctx, slot as *mut u64, images as *mut u64);
+        let mut s = NumDyn { lo: slot.read(), hi: slot.add(1).read(), tail: slot.add(2).read(), n: if counted != 0 { slot.add(3).read() } else { 0 } };
+        let done = gravity_fn::with_payload(p as usize as *const u8, |x| step(&mut s, x, &mut |need| {
+            let d = crate::ops::agg::trans::code_copy::image_alloc(ctx, images, need);
+            if d.is_null() {
+                gravity_kernels::host_abi::pin_refused(need);
             }
-            or_stash(done.and_then(|r| r).map(|kept| kept as u64))
+            d
+        }));
+        slot.write(s.lo);
+        slot.add(1).write(s.hi);
+        slot.add(2).write(s.tail);
+        if counted != 0 {
+            slot.add(3).write(s.n);
+        }
+        or_stash(done.and_then(|r| r).map(|kept| kept as u64))
+    }
+
+    gravity_kernels::contract::host! {
+        /// Numeric datum `p` added to a state. # Safety: as `stepped`.
+        pub(crate) unsafe fn num_dyn_row(ctx: u64, slot: u64, images: u64, p: u64, counted: u64) -> u64 {
+            stepped(ctx, slot, images, p, counted, |s, x, alloc| gravity_fn::agg_final::num_dyn_step(s, x, alloc))
+        }
+
+        /// Numeric datum `p` times `m` added to a state. # Safety: as `stepped`.
+        pub(crate) unsafe fn num_dyn_times(ctx: u64, slot: u64, images: u64, p: u64, counted: u64, m: i64) -> u64 {
+            stepped(ctx, slot, images, p, counted, |s, x, alloc| gravity_fn::agg_final::num_dyn_step_times(s, x, m, alloc))
         }
 
         /// The state at `from` added to the one at `into` (four words each).

@@ -157,11 +157,11 @@ fn d4567_padded_finals_are_pg_numerics() {
 }
 
 /// A `NumDyn` state is PostgreSQL's sum and average: random values of 0 to 25 decimals up to 10^18, sums past the range,
-/// NaN and the infinities, folded in one to four states merged in any order.
+/// NaN and the infinities, some times an integer, folded in one to four states merged in any order.
 #[test]
 fn num_dyn_is_pg_s_sum_and_average() {
     use gravity_abi::breaker::NumDyn;
-    use gravity_fn::agg_final::{num_dyn_image, num_dyn_step};
+    use gravity_fn::agg_final::{num_dyn_image, num_dyn_step, num_dyn_step_times};
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut next = |n: u64| {
         seed ^= seed << 13;
@@ -193,8 +193,17 @@ fn num_dyn_is_pg_s_sum_and_average() {
             let mut odd = vec![0u8; 1];
             odd.extend_from_slice(&v[4..]);
             let s = &mut states[next(parts as u64) as usize];
-            assert!(unsafe { num_dyn_step(s, &odd[1..], alloc) }.unwrap());
-            sum = adt_numeric::numeric_add_common(num(&sum), num(&v)).unwrap().as_bytes().to_vec();
+            // every other row a product with an integer, small ones and the largest
+            let term = if next(2) == 0 {
+                assert!(unsafe { num_dyn_step(s, &odd[1..], alloc) }.unwrap());
+                v
+            } else {
+                let m = next(1 << 63) as i64 >> next(63);
+                let m = [m, -m, i64::MIN][next(100) as usize % 2 + (next(200) == 0) as usize];
+                assert!(unsafe { num_dyn_step_times(s, &odd[1..], m, alloc) }.unwrap());
+                adt_numeric::numeric_mul_common(num(&v), adt_numeric::int64_to_numeric(m).num()).unwrap().as_bytes().to_vec()
+            };
+            sum = adt_numeric::numeric_add_common(num(&sum), num(&term)).unwrap().as_bytes().to_vec();
         }
         while states.len() > 1 {
             let from = states.swap_remove(next(states.len() as u64) as usize);

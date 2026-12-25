@@ -50,7 +50,7 @@ use crate::lx::CellRef;
 use crate::admit::refusal::Reason;
 use crate::ops::Table;
 
-use crate::ops::window::lower::{admit, desc_of, handle, host, lazy_cells, lazy_params, load_handle, pulled, raise_below_zero, shape, step_arg, window_after_args};
+use crate::ops::window::lower::{admit, desc_of, handle, host, known, lazy_cells, lazy_params, load_handle, pulled, raise_below_zero, shape, step_arg, window_after_args};
 
 pub(crate) const ROWS: Table = Table { kinds: &[(KindId::WindowAgg, &EndMaker(make_end)), (KindId::WindowAgg, &SourceMaker(make_source))], ..crate::ops::NONE };
 
@@ -486,13 +486,24 @@ impl<'g> SourceMech for WinRows<'g> {
     /// Stored row `j`: its child columns, each a datum word and a NULL byte (by reference: the object's copy).
     fn row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
         let h = self.handle.get().unwrap_or_else(|| crate::refuse!(self.node, Reason::Bug { payload: "a window row before its window" }));
+        let (l_near, l_ask, l_bad, l_row) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[Type::I64]));
+        let (hp, k, known) = known(b, h, abi::WIN_ROWS, j);
+        b.cond_br(known, (l_near, &[]), (l_ask, &[]));
+        b.switch_to(l_near);
+        let at = b.load(Type::I64, hp, abi::WIN_ROWS as i32);
+        let bytes = b.iconst(Type::I64, abi::record_bytes(self.ncols) as i64);
+        let off = b.int_bin(IntBinOp::Mul, k, bytes);
+        let near = b.int_bin(IntBinOp::Add, at, off);
+        b.br(l_row, &[near]);
+        b.switch_to(l_ask);
         let f = host(b, "m10_win_rec", &[Type::Ptr, Type::I64, Type::I64], gravity_abi::host_words!(abi::m10_win_rec(ctx, h, j)));
         let r = b.call_host(f, &[env.ctx, h, j], Some(Type::I64)).expect("m10_win_rec returns the row");
-        let (bad, l_bad, l_row) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]), b.create_block(&[]));
-        b.cond_br(bad, (l_bad, &[]), (l_row, &[]));
+        let bad = b.icmp(IntCond::Slt, r, env.zero);
+        b.cond_br(bad, (l_bad, &[]), (l_row, &[r]));
         b.switch_to(l_bad);
         env.stop(b, &carry, j, r);
         b.switch_to(l_row);
+        let r = b.block_params(l_row)[0];
         let p = b.conv(ConvOp::IntToPtr, Type::Ptr, r);
         let n = self.cols.len();
         let mut row = RowVals { row: Row { cells: mcx::reserved_in(n, env.mcx) }, vals: mcx::reserved_in(n, env.mcx), cols: (0..n as u16).map(Some).collect_in(env.mcx), carry, next, at: j };

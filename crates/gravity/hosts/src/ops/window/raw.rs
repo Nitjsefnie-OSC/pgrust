@@ -136,6 +136,10 @@ pub(super) fn zeroed_words(n: usize, pool: bool) -> PgResult<Words> { // alloc: 
 pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64 {
     // SAFETY: `h` is the first field of a live `WinObj` (`call` checked its magic), laid for this execution.
     let obj = &*h.cast::<WinObj>();
+    if code == abi::OP_OPEN {
+        obj.cell.rows.set(0, 0, 0);
+        obj.cell.emits.set(0, 0, 0);
+    }
     // the fill's operations take the store alone: a pulled fill runs them inside the object's own call
     let fill = match code {
         // CONVERT wave 2 (site 12): the store's heap segments go to the breaker the fill's pipeline runs for under its
@@ -157,7 +161,12 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
             0
         })),
         abi::OP_ROWS => Some(obj.store.try_borrow().map_err(|_| bad("m10_win_rows: the stored rows in use")).map(|s| s.nrows as i64)),
-        abi::OP_REC => Some(obj.store.try_borrow().map_err(|_| bad("m10_win_rec: the stored rows in use")).and_then(|s| s.rec(a).map(|p| p as i64))),
+        abi::OP_REC => Some(obj.store.try_borrow().map_err(|_| bad("m10_win_rec: the stored rows in use")).and_then(|s| {
+            let p = s.rec(a)?;
+            let k = a % CHUNK_ROWS as u64;
+            obj.cell.rows.set(p.wrapping_sub(k as usize * s.rw) as u64, a - k, (s.nrows - (a - k)).min(CHUNK_ROWS as u64));
+            Ok(p as i64)
+        })),
         _ => None,
     };
     if let Some(r) = fill {
@@ -171,7 +180,7 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
         return ERROR;
     };
     let r = match code {
-        abi::OP_ROW => rt.row(a),
+        abi::OP_ROW => rt.row(a).inspect(|_| obj.cell.emits.set(0, rt.granted.start, rt.granted.end - rt.granted.start)),
         abi::OP_RUNFAIL => rt.runfail(),
         abi::OP_OFFSETS => {
             let r = &mut *rt;

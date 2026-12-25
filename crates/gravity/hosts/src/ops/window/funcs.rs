@@ -83,7 +83,7 @@ impl Rt {
     /// mode, the frame offsets taken anew by the next `m10_win_offsets`; `fill` (the fill's open: its input runs again)
     /// drops the stored rows too. A rerun set's re-open opens both, so no run reads the last run's rows or positions.
     pub(crate) fn open(&mut self, fill: bool) {
-        (self.status, self.last) = (Status::Run, None);
+        (self.status, self.last, self.granted) = (Status::Run, None, 0..0);
         self.f.rewind();
         self.row_cx.reset();
         if fill {
@@ -100,6 +100,9 @@ impl Rt {
     /// The step evaluates a `step_arg` cell only where its function reads it, as PG evaluates the argument at
     /// WinGetFuncArgCurrent.
     pub(crate) fn reads(&mut self, j: u64, f: u64) -> PgResult<i64> {
+        if self.granted.start < j && self.granted.contains(&j) {
+            return Ok(abi::READS_RUN);
+        }
         match self.last {
             Some((l, ..)) if l == j => return Ok(0),
             Some((l, ..)) if j != l + 1 => return Err(bad("m10_win_reads: rows out of order")),
@@ -118,7 +121,11 @@ impl Rt {
     }
 
     /// PG `ExecWindowAgg` for stored row `j` (the rows come in order; the row just answered is answered again).
+    /// Where the results stand for the rest of the partition, those rows are answered with it (`granted`).
     pub(crate) fn row(&mut self, j: u64) -> PgResult<i64> {
+        if self.granted.contains(&j) {
+            return Ok(abi::ROW_EMIT);
+        }
         match self.last {
             Some((l, st, _)) if l == j => return Ok(st),
             Some((l, ..)) if j != l + 1 => return Err(bad("m10_win_row: rows out of order")),
@@ -126,7 +133,7 @@ impl Rt {
             _ => {}
         }
         // the results stand for the partition's every row, and the row before had them in the object's cells
-        if self.stands && self.status == Status::Run && self.f.spooled && !self.f.next_partition && j > self.f.pstart && j < self.f.pstart + self.f.n as u64 && self.aggs.read() == self.f.n {
+        if j > self.f.pstart && j < self.f.pstart + self.f.n as u64 && self.rest_stands() {
             self.f.cur += 1;
             self.last = Some((j, abi::ROW_EMIT, None));
             return Ok(abi::ROW_EMIT);
@@ -137,7 +144,19 @@ impl Rt {
         self.store.borrow().held(j)?;
         let st = self.row_at(j)?;
         self.last = Some((j, st, None));
+        // a run condition is asked of every row
+        let end = self.f.pstart + self.f.n as u64;
+        if st == abi::ROW_EMIT && j + 1 < end && self.rest_stands() && self.spec.plan.runCondition.is_nil() {
+            self.f.cur = self.f.n - 1;
+            self.last = Some((end - 1, st, None));
+            self.granted = j..end;
+        }
         Ok(st)
+    }
+
+    /// The current row's results are those of every row of its partition, which is stored whole.
+    fn rest_stands(&self) -> bool {
+        self.stands && self.status == Status::Run && self.f.spooled && !self.f.next_partition && self.aggs.read() == self.f.n
     }
 
     fn row_at(&mut self, j: u64) -> PgResult<i64> {

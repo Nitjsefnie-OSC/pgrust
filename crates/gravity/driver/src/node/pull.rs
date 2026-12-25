@@ -483,6 +483,22 @@ impl Node {
         Ok(outer)
     }
 
+    /// The nested hosted lanes in use on this node (`nested_lane`).
+    pub(crate) fn lane_depth(&self) -> u16 {
+        self.lane_depth
+    }
+
+    /// This node runs an EvalPlanQual recheck of a node `stopped` lanes deep: its hosted calls take the nested lane below
+    /// those, for the stopped row's by-reference values (the record a COPY mark names, an outer row's columns) lie in the
+    /// lane that node stopped in, which the program's two nodes share. The hosted lane alone moves (`host_lane0`): the
+    /// stores kept by worker ordinal are the leader's. `reset` puts it back.
+    pub(crate) fn recheck_lane(&mut self, stopped: u16) -> Result<()> {
+        self.lane_depth = stopped;
+        let own = self.nested_lane()?;
+        raw::host_own_lane(self.inner.ctx, own);
+        Ok(())
+    }
+
     /// M8 (D1036): the out-of-order run over: the outer ordinal back, the depth down.
     pub(crate) fn outer_lane(&mut self, outer: u16) {
         self.lane_depth -= 1;

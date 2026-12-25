@@ -590,14 +590,14 @@ pub(super) fn copy_frame_words(program: &gravity_program::Program, from: *mut gr
 /// share, as before. Inside a nested run (D1036: the leader's ordinal, `leader` the Node's ctx, is a nested lane) lane 0
 /// holds the outer row's pending hosted results (a ltrim's text it emits after the run), so worker 0 takes lane `width`
 /// instead: a pool lane no worker of this section takes (they are 0..width), and no suspended row holds one (a nested run
-/// starts only from a row on the leader, and a section runs whole before its caller goes on). A pool lane, not the run's
+/// starts only from a row on the leader, and a section runs whole before its caller goes on; so for a recheck's section). A pool lane, not the run's
 /// nested lane: worker 0 runs on a pool thread, where only a pool lane's twins may be armed (D2983).
 pub(super) fn bind_ctx(inner: &crate::node::Inner, b: &WorkerBinding<'static>, i: u16, width: u16, arm: u32, budget: u64, leader: *mut gravity_abi::Ctx) {
     // SAFETY: the slot's own identity cell and bound ctx, written on the leader thread before any claim; the Node's own
     // ctx (`leader`), alive while the node is, read on that thread.
     unsafe {
         *inner.identity = b.parts.abi_identity();
-        let nested = !leader.is_null() && (*leader).worker_ordinal != 0;
+        let nested = !leader.is_null() && ((*leader).worker_ordinal != 0 || (*leader).host_lane0 != 0);
         let h = &mut *inner.ctx;
         h.host_lane0 = if nested { width } else { 0 };
         h.params = gravity_abi::word(b.params.as_ptr());

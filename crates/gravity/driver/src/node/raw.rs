@@ -592,10 +592,10 @@ impl Inner {
         }
     }
 
-    /// The leader's ordinal back in the ctx (an unwound nested run left its lane there, D1036).
+    /// The leader's ordinal and hosted lane back in the ctx (an unwound nested run left its lane there, D1036; a recheck's).
     pub(super) fn lead_ordinal(&self) {
         // SAFETY: the node's own context, alive while the node is.
-        unsafe { (*self.ctx).worker_ordinal = 0 };
+        unsafe { ((*self.ctx).worker_ordinal, (*self.ctx).host_lane0) = (0, 0) };
     }
 
     /// The ctx's arena window, width and claim back to a fresh statement's (`Node::reset`).
@@ -837,6 +837,12 @@ pub(super) fn worker_ordinal(ctx: *mut Ctx) -> u16 {
 pub(super) fn set_worker_ordinal(ctx: *mut Ctx, ordinal: u16) {
     // SAFETY: as `ctx_flags`.
     unsafe { (*ctx).worker_ordinal = ordinal };
+}
+
+/// The nested lane the ctx's ordinal names kept as its hosted lane alone (`Node::recheck_lane`), the ordinal back to `own`.
+pub(super) fn host_own_lane(ctx: *mut Ctx, own: u16) {
+    // SAFETY: as `set_worker_ordinal`.
+    unsafe { ((*ctx).host_lane0, (*ctx).worker_ordinal) = ((*ctx).worker_ordinal, own) };
 }
 
 #[cfg(test)]

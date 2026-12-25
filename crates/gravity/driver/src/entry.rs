@@ -457,6 +457,9 @@ pub struct Entry {
     /// plain program): `recheck` takes it and adds its recheck node's counts the statement keeps (node `fold_recheck`);
     /// `end` drops it with its node.
     recheck_instr: *mut u64,
+    /// The nested hosted lanes in use on the node whose run last stopped on a recheck (`Node::lane_depth`): the recheck's
+    /// node takes the one below (`Node::recheck_lane`).
+    recheck_lane: u16,
     /// D2033 step 3: the running recheck's `seen` (`rerun`): a recheck of the statement set the stopped pipeline's epq
     /// probe record, so PG's join builds first in this one (`rerun_seen`).
     rerun_seen: bool,
@@ -520,13 +523,13 @@ impl Widths<'_> {
 
 impl Entry {
     pub fn new(park_capacity: usize) -> Entry {
-        Entry { park: Park::new(park_capacity), stats: EntryStats::default(), recheck_pipeline: 0, released_seen: crate::slots::park_released_current(), current: core::ptr::null(), epq_outer: None, recheck_instr: core::ptr::null_mut(), rerun_seen: false, record: None }
+        Entry { park: Park::new(park_capacity), stats: EntryStats::default(), recheck_pipeline: 0, released_seen: crate::slots::park_released_current(), current: core::ptr::null(), epq_outer: None, recheck_instr: core::ptr::null_mut(), recheck_lane: 0, rerun_seen: false, record: None }
     }
 
     /// D3881: this entry as `new` makes it, its park's slots kept (a freed statement level's state, emptied for the next
     /// level built): its parked Nodes drop first.
     pub fn empty(&mut self) {
-        let Entry { park, stats, recheck_pipeline, released_seen, current, epq_outer, recheck_instr, rerun_seen, record } = self;
+        let Entry { park, stats, recheck_pipeline, released_seen, current, epq_outer, recheck_instr, recheck_lane, rerun_seen, record } = self;
         park.clear();
         *stats = EntryStats::default();
         *recheck_pipeline = 0;
@@ -534,6 +537,7 @@ impl Entry {
         *current = core::ptr::null();
         *epq_outer = None;
         *recheck_instr = core::ptr::null_mut();
+        *recheck_lane = 0;
         *rerun_seen = false;
         *record = None;
     }
@@ -774,6 +778,7 @@ impl Entry {
                 Ret::Recheck { site } => {
                     self.recheck_pipeline = p;
                     self.recheck_instr = exec.node.instr_ptr();
+                    self.recheck_lane = exec.node.lane_depth();
                     Ok(Step::Recheck { site })
                 }
             }
@@ -851,6 +856,7 @@ impl Entry {
                 Ret::Recheck { site } => {
                     self.recheck_pipeline = p;
                     self.recheck_instr = exec.node.instr_ptr();
+                    self.recheck_lane = exec.node.lane_depth();
                     Err(Error::Recheck(site))
                 }
             }
@@ -1698,7 +1704,8 @@ impl Entry {
         let out_cap = if pending.is_some() { 2 } else { 1 };
         let mut cap = Capture { out, got: false, pending };
         let mut b = Binding::new(binding.parts, &mut cap);
-        if let Err(e) = node.apply(&mut b) {
+        let lane = core::mem::take(&mut self.recheck_lane);
+        if let Err(e) = node.apply(&mut b).and_then(|()| node.recheck_lane(lane)) {
             self.release(key, node);
             return Err(e);
         }

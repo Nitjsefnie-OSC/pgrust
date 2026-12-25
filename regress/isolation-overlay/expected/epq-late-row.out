@@ -1,0 +1,335 @@
+Parsed test spec with 3 sessions
+
+starting permutation: xwin xgrp c1
+step xwin: EXPLAIN (COSTS OFF) UPDATE lt SET v = lt.v + w.ord, note = left(w.txt, 1) || length(w.txt) || coalesce(w.amount::text, 'null') FROM (SELECT k, ord, amount, txt, row_number() OVER (PARTITION BY k ORDER BY ord DESC) rn FROM ls) w WHERE w.k = lt.k AND w.rn = 1 AND lt.v < 1000 * w.rn + w.ord;
+QUERY PLAN                                                                                    
+----------------------------------------------------------------------------------------------
+Update on lt                                                                                  
+  ->  Hash Join                                                                               
+        Hash Cond: (w.k = lt.k)                                                               
+        Join Filter: (lt.v < ((1000 * w.rn) + w.ord))                                         
+        ->  Subquery Scan on w                                                                
+              Filter: (w.rn = 1)                                                              
+              ->  WindowAgg                                                                   
+                    Window: w1 AS (PARTITION BY ls.k ORDER BY ls.ord ROWS UNBOUNDED PRECEDING)
+                    Run Condition: (row_number() OVER w1 <= 1)                                
+                    ->  Sort                                                                  
+                          Sort Key: ls.k, ls.ord DESC                                         
+                          ->  Seq Scan on ls                                                  
+        ->  Hash                                                                              
+              ->  Seq Scan on lt                                                              
+(14 rows)
+
+step xgrp: EXPLAIN (COSTS OFF) UPDATE lt SET v = lt.v + w.n, note = w.total || right(w.t, 4) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000;
+QUERY PLAN                                         
+---------------------------------------------------
+Update on lt                                       
+  ->  Hash Join                                    
+        Hash Cond: (w.k = lt.k)                    
+        Join Filter: (lt.v < ((1000 * w.n) - 5000))
+        ->  Subquery Scan on w                     
+              ->  HashAggregate                    
+                    Group Key: ls.k                
+                    ->  Seq Scan on ls             
+        ->  Hash                                   
+              ->  Seq Scan on lt                   
+(10 rows)
+
+step c1: COMMIT;
+
+starting permutation: val win c1 sel
+step val: UPDATE lt SET v = v + 1;
+step win: UPDATE lt SET v = lt.v + w.ord, note = left(w.txt, 1) || length(w.txt) || coalesce(w.amount::text, 'null') FROM (SELECT k, ord, amount, txt, row_number() OVER (PARTITION BY k ORDER BY ord DESC) rn FROM ls) w WHERE w.k = lt.k AND w.rn = 1 AND lt.v < 1000 * w.rn + w.ord; <waiting ...>
+step c1: COMMIT;
+step win: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k|  v|note       
+-+---+-----------
+1|362|x9003351.25
+2|373|t4null     
+3|384|           
+4|395|t4354.25   
+(4 rows)
+
+
+starting permutation: key win c1 sel
+step key: UPDATE lt SET k = k + 100 WHERE k IN (1, 3);
+step win: UPDATE lt SET v = lt.v + w.ord, note = left(w.txt, 1) || length(w.txt) || coalesce(w.amount::text, 'null') FROM (SELECT k, ord, amount, txt, row_number() OVER (PARTITION BY k ORDER BY ord DESC) rn FROM ls) w WHERE w.k = lt.k AND w.rn = 1 AND lt.v < 1000 * w.rn + w.ord; <waiting ...>
+step c1: COMMIT;
+step win: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+  k|  v|note    
+---+---+--------
+  2|372|t4null  
+  4|394|t4354.25
+101| 10|old     
+103| 30|old     
+(4 rows)
+
+
+starting permutation: swap win c1 sel
+step swap: UPDATE lt SET k = 60 - k WHERE k = 2;
+step win: UPDATE lt SET v = lt.v + w.ord, note = left(w.txt, 1) || length(w.txt) || coalesce(w.amount::text, 'null') FROM (SELECT k, ord, amount, txt, row_number() OVER (PARTITION BY k ORDER BY ord DESC) rn FROM ls) w WHERE w.k = lt.k AND w.rn = 1 AND lt.v < 1000 * w.rn + w.ord; <waiting ...>
+step c1: COMMIT;
+step win: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+ k|  v|note       
+--+---+-----------
+ 1|361|x9003351.25
+ 3|383|           
+ 4|394|t4354.25   
+58| 20|old        
+(4 rows)
+
+
+starting permutation: big win c1 sel
+step big: UPDATE lt SET v = 5000 WHERE k IN (1, 2);
+step win: UPDATE lt SET v = lt.v + w.ord, note = left(w.txt, 1) || length(w.txt) || coalesce(w.amount::text, 'null') FROM (SELECT k, ord, amount, txt, row_number() OVER (PARTITION BY k ORDER BY ord DESC) rn FROM ls) w WHERE w.k = lt.k AND w.rn = 1 AND lt.v < 1000 * w.rn + w.ord; <waiting ...>
+step c1: COMMIT;
+step win: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k|   v|note    
+-+----+--------
+1|5000|old     
+2|5000|old     
+3| 383|        
+4| 394|t4354.25
+(4 rows)
+
+
+starting permutation: val grp c1 sel
+step val: UPDATE lt SET v = v + 1;
+step grp: UPDATE lt SET v = lt.v + w.n, note = w.total || right(w.t, 4) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000; <waiting ...>
+step c1: COMMIT;
+step grp: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k| v|note       
+-+--+-----------
+1|19|1410.00xx51
+2|29|           
+3|39|           
+4|49|1434.00t54 
+(4 rows)
+
+
+starting permutation: key grp c1 sel
+step key: UPDATE lt SET k = k + 100 WHERE k IN (1, 3);
+step grp: UPDATE lt SET v = lt.v + w.n, note = w.total || right(w.t, 4) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000; <waiting ...>
+step c1: COMMIT;
+step grp: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+  k| v|note      
+---+--+----------
+  2|28|          
+  4|48|1434.00t54
+101|10|old       
+103|30|old       
+(4 rows)
+
+
+starting permutation: swap grp c1 sel
+step swap: UPDATE lt SET k = 60 - k WHERE k = 2;
+step grp: UPDATE lt SET v = lt.v + w.n, note = w.total || right(w.t, 4) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000; <waiting ...>
+step c1: COMMIT;
+step grp: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+ k| v|note       
+--+--+-----------
+ 1|18|1410.00xx51
+ 3|38|           
+ 4|48|1434.00t54 
+58|20|old        
+(4 rows)
+
+
+starting permutation: big grp c1 sel
+step big: UPDATE lt SET v = 5000 WHERE k IN (1, 2);
+step grp: UPDATE lt SET v = lt.v + w.n, note = w.total || right(w.t, 4) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000; <waiting ...>
+step c1: COMMIT;
+step grp: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k|   v|note      
+-+----+----------
+1|5000|old       
+2|5000|old       
+3|  38|          
+4|  48|1434.00t54
+(4 rows)
+
+
+starting permutation: val lft c1 sel
+step val: UPDATE lt SET v = v + 1;
+step lft: UPDATE lt SET v = lt.v + w.n, note = coalesce(lz.z, 'none') || length(w.t) FROM (SELECT k, count(*) n, max(txt) t FROM ls GROUP BY k) w LEFT JOIN lz ON lz.k = w.k WHERE w.k = lt.k; <waiting ...>
+step c1: COMMIT;
+step lft: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k| v|note   
+-+--+-------
+1|19|one9002
+2|29|none3  
+3|39|       
+4|49|none3  
+(4 rows)
+
+
+starting permutation: key lft c1 sel
+step key: UPDATE lt SET k = k + 100 WHERE k IN (1, 3);
+step lft: UPDATE lt SET v = lt.v + w.n, note = coalesce(lz.z, 'none') || length(w.t) FROM (SELECT k, count(*) n, max(txt) t FROM ls GROUP BY k) w LEFT JOIN lz ON lz.k = w.k WHERE w.k = lt.k; <waiting ...>
+step c1: COMMIT;
+step lft: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+  k| v|note 
+---+--+-----
+  2|28|none3
+  4|48|none3
+101|10|old  
+103|30|old  
+(4 rows)
+
+
+starting permutation: val sem c1 sel
+step val: UPDATE lt SET v = v + 1;
+step sem: UPDATE lt SET v = lt.v + w.n, note = 'sem' || length(w.t) FROM (SELECT k, count(*) n, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND EXISTS (SELECT FROM lz WHERE lz.k = w.k); <waiting ...>
+step c1: COMMIT;
+step sem: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k| v|note   
+-+--+-------
+1|19|sem9002
+2|21|old    
+3|39|       
+4|41|old    
+(4 rows)
+
+
+starting permutation: key sem c1 sel
+step key: UPDATE lt SET k = k + 100 WHERE k IN (1, 3);
+step sem: UPDATE lt SET v = lt.v + w.n, note = 'sem' || length(w.t) FROM (SELECT k, count(*) n, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND EXISTS (SELECT FROM lz WHERE lz.k = w.k); <waiting ...>
+step c1: COMMIT;
+step sem: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+  k| v|note
+---+--+----
+  2|20|old 
+  4|40|old 
+101|10|old 
+103|30|old 
+(4 rows)
+
+
+starting permutation: val ant c1 sel
+step val: UPDATE lt SET v = v + 1;
+step ant: UPDATE lt SET v = lt.v + w.n, note = 'ant' || length(w.t) FROM (SELECT k, count(*) n, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND NOT EXISTS (SELECT FROM lz WHERE lz.k = w.k); <waiting ...>
+step c1: COMMIT;
+step ant: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k| v|note
+-+--+----
+1|11|old 
+2|29|ant3
+3|31|old 
+4|49|ant3
+(4 rows)
+
+
+starting permutation: swap ant c1 sel
+step swap: UPDATE lt SET k = 60 - k WHERE k = 2;
+step ant: UPDATE lt SET v = lt.v + w.n, note = 'ant' || length(w.t) FROM (SELECT k, count(*) n, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND NOT EXISTS (SELECT FROM lz WHERE lz.k = w.k); <waiting ...>
+step c1: COMMIT;
+step ant: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+ k| v|note
+--+--+----
+ 1|10|old 
+ 3|30|old 
+ 4|48|ant3
+58|20|old 
+(4 rows)
+
+
+starting permutation: val whole c1 sel
+step val: UPDATE lt SET v = v + 1;
+step whole: UPDATE lt SET note = md5(w::text) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k; <waiting ...>
+step c1: COMMIT;
+step whole: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k| v|note                            
+-+--+--------------------------------
+1|11|c6a91cd6d1dfc26849fbb77871f5f483
+2|21|1a8392f3d8c72294e5268a9ed8566bea
+3|31|c35176006dec194ea207b70b727a206c
+4|41|56342d842e0041909990e09ca99238ad
+(4 rows)
+
+
+starting permutation: key whole c1 sel
+step key: UPDATE lt SET k = k + 100 WHERE k IN (1, 3);
+step whole: UPDATE lt SET note = md5(w::text) FROM (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k; <waiting ...>
+step c1: COMMIT;
+step whole: <... completed>
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+  k| v|note                            
+---+--+--------------------------------
+  2|20|1a8392f3d8c72294e5268a9ed8566bea
+  4|40|56342d842e0041909990e09ca99238ad
+101|10|old                             
+103|30|old                             
+(4 rows)
+
+
+starting permutation: val del c1 sel
+step val: UPDATE lt SET v = v + 1;
+step del: WITH d AS (DELETE FROM lt USING (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000 RETURNING lt.k, lt.v, w.n, w.total, length(w.t)) SELECT * FROM d ORDER BY k; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+k| v|n|  total|length
+-+--+-+-------+------
+1|11|8|1410.00|  9002
+2|21|8|       |     3
+3|31|8|1426.00|      
+4|41|8|1434.00|     3
+(4 rows)
+
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k|v|note
+-+-+----
+(0 rows)
+
+
+starting permutation: key del c1 sel
+step key: UPDATE lt SET k = k + 100 WHERE k IN (1, 3);
+step del: WITH d AS (DELETE FROM lt USING (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000 RETURNING lt.k, lt.v, w.n, w.total, length(w.t)) SELECT * FROM d ORDER BY k; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+k| v|n|  total|length
+-+--+-+-------+------
+2|20|8|       |     3
+4|40|8|1434.00|     3
+(2 rows)
+
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+  k| v|note
+---+--+----
+101|10|old 
+103|30|old 
+(2 rows)
+
+
+starting permutation: big del c1 sel
+step big: UPDATE lt SET v = 5000 WHERE k IN (1, 2);
+step del: WITH d AS (DELETE FROM lt USING (SELECT k, count(*) n, sum(amount) total, max(txt) t FROM ls GROUP BY k) w WHERE w.k = lt.k AND lt.v < 1000 * w.n - 5000 RETURNING lt.k, lt.v, w.n, w.total, length(w.t)) SELECT * FROM d ORDER BY k; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+k| v|n|  total|length
+-+--+-+-------+------
+3|30|8|1426.00|      
+4|40|8|1434.00|     3
+(2 rows)
+
+step sel: SELECT k, v, note FROM lt ORDER BY k;
+k|   v|note
+-+----+----
+1|5000|old 
+2|5000|old 
+(2 rows)
+

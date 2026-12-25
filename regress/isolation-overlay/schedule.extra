@@ -476,3 +476,4 @@ test: mergejoin-empty-outer
 test: memoize-unique-key
 test: hashjoin-insert-spill
 test: window-byte-partition
+test: epq-late-row

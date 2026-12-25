@@ -83,3 +83,35 @@ fn a_recheck_from_a_middle_pipeline_reruns_that_pipeline() {
     assert_eq!((r.0, n), (Recheck::Pass, [0]), "the recheck node ran the locking pipeline on the substituted row");
     entry.end(exec, false);
 }
+
+/// The hosted lane (`host_lane0`) and the ordinal the last call of `k_lane` ran under.
+static LANE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+unsafe extern "C-unwind" fn k_lane(ctx: *mut gravity_abi::Ctx) -> i64 {
+    LANE.store(u32::from((*ctx).worker_ordinal) << 16 | u32::from((*ctx).host_lane0), std::sync::atomic::Ordering::Relaxed);
+    k_lookup3(ctx)
+}
+
+/// A recheck's hosted calls take a nested lane: the stopped row's by-reference values (a joined subquery's copied row) lie
+/// in the leader's, which both nodes of the program share, and a parked recheck node serves the next statement on lane 0.
+#[test]
+fn a_recheck_takes_a_hosted_lane_of_its_own() {
+    use gravity_program::{Arena, Code, Layout, OutCol, Program, SiteDesc, WritePlan};
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::index_source(st.handle(), 1001, 1101, &[1, 2, 3], &[0, 1, 2], &[4, 5, 6])];
+    let cols: Vec<OutCol> = ["a", "b", "c"].iter().map(|n| OutCol::new(n, 20, -1, 8, true)).collect();
+    let program = Arc::new(Program::new(Layout { nsites: 1, out_natts: 3, out_rows: 64, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, Code::hand(k_lane)));
+    let mut entry = Entry::new(1);
+    let mut derive = FakeDerive::new([customer, no_rows, no_rows, no_rows]);
+    let flag = AtomicU8::new(0);
+    let sink = FakeSink::new();
+    let mut sink_ref = &sink;
+    let mut b = binding(&[1, 2, 3], &NULLS, &mut sink_ref, &flag);
+    let (mut v, mut n) = ([0u64; 3], [0u8; 3]);
+    entry.recheck(Some(KEY), &program, &mut derive, &b, &mut |_, _| {}, RowBuf { values: &mut v, isnull: &mut n, region: &mut Vec::new(), byref: &[] }, None, None, &[]).unwrap();
+    assert_eq!(LANE.load(std::sync::atomic::Ordering::Relaxed), u32::from(gravity_driver::NESTED_LANE_TOP), "the first nested lane, the leader's ordinal");
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(gravity_driver::Grant::of(8 << 20))).unwrap();
+    assert_eq!(entry.run(&mut exec, &mut b, Call::batch(64)).unwrap(), Step::Done);
+    assert_eq!((entry.stats().reused, LANE.load(std::sync::atomic::Ordering::Relaxed)), (1, 0), "the parked node leads again");
+    entry.end(exec, true);
+}

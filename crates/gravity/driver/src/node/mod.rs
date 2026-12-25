@@ -1976,7 +1976,7 @@ impl Node {
         self.held_sites.clear();
         self.late_rows.clear();
         self.nested = 0;
-        // M8 (D1036): an out-of-order run a panic unwound left its nested lane in the leader's ordinal (0)
+        // M8 (D1036): an out-of-order run a panic unwound left its nested lane in the leader's ordinal (0), a recheck its own
         if core::mem::take(&mut self.lane_depth) != 0 && !self.inner.ctx.is_null() {
             self.inner.lead_ordinal();
         }

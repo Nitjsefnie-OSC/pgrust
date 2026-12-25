@@ -1406,16 +1406,20 @@ impl WriteHost {
         Ok(r)
     }
 
-    /// H-b: WCO_RLS_CONFLICT_CHECK over the existing row DO UPDATE locked (`existing`, filled by `insert_on_conflict`).
-    /// ExecOnConflictUpdate runs it after the DO UPDATE's WHERE passed and before the SET projection and ExecUpdate, so the
-    /// IR's arm calls it there (`WRITE_CONFLICT_CHECK`, `Writer::conflict_check`): a filtered row is never checked, and the
-    /// SET never runs (nor errs) ahead of PG's 42501.
+    /// H-b: WCO_RLS_CONFLICT_CHECK and WCO_VIEW_CONFLICT_CHECK over the existing row DO UPDATE locked (`existing`, filled by
+    /// `insert_on_conflict`). ExecOnConflictUpdate runs them ahead of the DO UPDATE's WHERE, its SET projection and
+    /// ExecUpdate, so the IR's arm calls it there (`WRITE_CONFLICT_CHECK`, `Writer::conflict_check`): no expression of the
+    /// user's reads a row that a policy or a view hides.
     fn conflict_check_pg(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>) -> PgResult<()> {
         let (Some(w), Some(ex)) = (self.wco.as_mut(), self.existing.as_mut()) else { return Ok(()) };
         exectuples::slot_getallattrs(ex);
         let n = heap.rd_att.natts as usize;
         let b = ex.base();
-        w.check(self.scratch.mcx(), mcx, heap, &b.tts_values[..n], &b.tts_isnull[..n], WCOKind::WCO_RLS_CONFLICT_CHECK, self.modified, self.root.as_ref())
+        // the table's policies, then the views' quals, the innermost view's first
+        for kind in [WCOKind::WCO_RLS_CONFLICT_CHECK, WCOKind::WCO_VIEW_CONFLICT_CHECK] {
+            w.check(self.scratch.mcx(), mcx, heap, &b.tts_values[..n], &b.tts_isnull[..n], kind, self.modified, self.root.as_ref())?;
+        }
+        Ok(())
     }
 }
 

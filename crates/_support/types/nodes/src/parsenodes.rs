@@ -1223,6 +1223,8 @@ pub enum WCOKind {
     WCO_RLS_CONFLICT_CHECK = 3,
     WCO_RLS_MERGE_UPDATE_CHECK = 4,
     WCO_RLS_MERGE_DELETE_CHECK = 5,
+    /// An auto-updatable view's WHERE quals over the existing row of an ON CONFLICT DO UPDATE (18.7).
+    WCO_VIEW_CONFLICT_CHECK = 6,
 }
 
 mcx::forget_safe_nodrop!(WCOKind);

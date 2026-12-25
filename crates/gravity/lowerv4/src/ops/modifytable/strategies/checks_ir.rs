@@ -113,7 +113,7 @@ fn unmaintainable(i: &gravity_decompose::ops::shared::modifytable::IndexDesc) ->
 /// A check option the host does not serve: members CheckRls / CheckView are served for an RLS INSERT / UPDATE or view qual
 /// of the one target, free of SubPlans and Params; under MERGE also the target row's MERGE UPDATE / DELETE USING checks
 /// (H-f: the host's merge_check before the action); under ON CONFLICT DO UPDATE the existing row's USING checks too
-/// (WCO_RLS_CONFLICT_CHECK, D661-c: the arm calls the host's check after its WHERE, onconflict.rs). D636: over a view target the host checks
+/// and the view's quals over it (WCO_RLS_CONFLICT_CHECK, WCO_VIEW_CONFLICT_CHECK, D661-c: the arm calls the host's check ahead of its WHERE, onconflict.rs). D636: over a view target the host checks
 /// the row the INSTEAD OF trigger returned (hosts write.rs, ExecInsert / ExecUpdate's view check after
 /// ExecIRInsertTriggers / ExecIRUpdateTriggers).
 fn unservable(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, c: &CheckOpt<'_>) -> Option<&'static str> {
@@ -143,7 +143,7 @@ fn unservable(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, c: &CheckOpt<'_>) -> Option<&'
     if c.target != 0 && !several {
         Some("a check option of a routed target")
     } else if !matches!(c.kind, WCOKind::WCO_VIEW_CHECK | WCOKind::WCO_RLS_INSERT_CHECK | WCOKind::WCO_RLS_UPDATE_CHECK)
-        && !(conflict_update && matches!(c.kind, WCOKind::WCO_RLS_CONFLICT_CHECK))
+        && !(conflict_update && matches!(c.kind, WCOKind::WCO_RLS_CONFLICT_CHECK | WCOKind::WCO_VIEW_CONFLICT_CHECK))
         // H-f (V4R-239): ExecMergeMatched's USING checks of the target's current version, in the host's merge_check
         && !(w.merge.is_some() && matches!(c.kind, WCOKind::WCO_RLS_MERGE_UPDATE_CHECK | WCOKind::WCO_RLS_MERGE_DELETE_CHECK))
     {

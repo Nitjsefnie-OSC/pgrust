@@ -20,7 +20,7 @@ use datum::Datum;
 use execexpr::{EvalSlots, ExprState, ParamBind, QualOutcome, SubplanCompileEnv, SuspendKind, Suspension};
 use gravity_abi::program::{SUB_ARGS, SUB_PLAN_ID, SUB_RESULT, SUB_RESULT_NULL};
 use mcx::{Mcx, PgBox};
-use types_error::{PgError, PgResult, ERRCODE_INSUFFICIENT_PRIVILEGE};
+use types_error::{PgError, PgResult, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 use types_portal::params::ParamExecData;
 use types_nodes::parsenodes::WCOKind;
 use types_nodes::Node;
@@ -447,6 +447,10 @@ fn qual(st: &mut ExprState<'static>, slot: &mut SlotData<'static>, params: &mut 
 #[cold]
 #[inline(never)]
 fn violation(mcx: Mcx<'static>, s: &CheckSpec, rel: &Relation<'static>, slot: &mut SlotData<'static>, modified: Option<ModifiedCols>, union: &mut Option<types_nodes::Bitmapset<'static>>, root: Option<&Relation<'static>>) -> Box<PgError> {
+    if s.kind == WCOKind::WCO_VIEW_CONFLICT_CHECK {
+        let msg = format!("conflicting row is not visible through view \"{}\"", s.relname); // alloc: Cold
+        return Box::new(PgError::error(msg).with_sqlstate(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)); // alloc: Cold
+    }
     if s.kind != WCOKind::WCO_VIEW_CHECK {
         // ExecWithCheckOptions' texts per kind (execMain.c:2329-2366): H-b adds the ON CONFLICT and MERGE USING checks
         let (who, using) = match s.kind {

@@ -1787,6 +1787,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
                 3 => types_nodes::parsenodes::WCOKind::WCO_RLS_CONFLICT_CHECK,
                 4 => types_nodes::parsenodes::WCOKind::WCO_RLS_MERGE_UPDATE_CHECK,
                 5 => types_nodes::parsenodes::WCOKind::WCO_RLS_MERGE_DELETE_CHECK,
+                6 => types_nodes::parsenodes::WCOKind::WCO_VIEW_CONFLICT_CHECK,
                 other => panic!("readfuncs.c: bad WCOKind {other}"),
             },
             relname: self.read_str("relname")?,

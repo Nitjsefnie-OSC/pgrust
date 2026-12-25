@@ -19,8 +19,8 @@
 //! new row is the existing one with each SET entry (`onConflictSet`) at its `onConflictCols` attno
 //! (ExecBuildUpdateProjection); it goes into the conflict site and ONE host call updates it in place (`write_row`,
 //! WRITE_UPDATE at the conflict position), which runs ExecUpdate's constraints, stored generated columns and index
-//! maintenance. A target with UPDATE USING policies has the host check the existing row against them after the WHERE
-//! passed and before the SET (`WRITE_CONFLICT_CHECK`, WCO_RLS_CONFLICT_CHECK, H-b), ExecOnConflictUpdate's order. Done continues (counted by the host, the
+//! maintenance. A target with USING policies, or reached through a view with quals, has the host check the existing row against
+//! them ahead of the WHERE (`WRITE_CONFLICT_CHECK`, WCO_RLS_CONFLICT_CHECK then WCO_VIEW_CONFLICT_CHECK, H-b), ExecOnConflictUpdate's order. Done continues (counted by the host, the
 //! command tag's), Skipped leaves the row, an error stops at it. The expressions compile through expr.core's face (V4R-240).
 //! write.insert calls `plan` and `arm` directly; the arm takes the row op write.insert passes it.
 //!
@@ -106,9 +106,9 @@ struct Arm<'g> {
     ex: &'static ExprFace,
     /// EXCLUDED is read back from the write site (the host's row), else the IR's proposed cells are it.
     host_row: bool,
-    /// The target has UPDATE USING policies over the existing row (WCO_RLS_CONFLICT_CHECK): the host checks it after the
-    /// WHERE passed, before the SET (`WRITE_CONFLICT_CHECK`).
-    rls: bool,
+    /// The existing row is under USING policies or a view's quals (WCO_RLS_CONFLICT_CHECK, WCO_VIEW_CONFLICT_CHECK): the
+    /// host checks it ahead of the WHERE (`WRITE_CONFLICT_CHECK`).
+    checked: bool,
 }
 
 pub(crate) fn arm<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn ConflictArm + 'g> {
@@ -197,8 +197,8 @@ pub(crate) fn arm<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn 
     if set.len() != cols.len() {
         bug(node, "an ON CONFLICT SET list shorter than its columns");
     }
-    let rls = w.checks.iter().any(|c| matches!(c.kind, WCOKind::WCO_RLS_CONFLICT_CHECK));
-    mcx::pg_box_dyn!(mcx, Arm { mcx, atts, filter, set, multi, node, ex, host_row, rls } => dyn ConflictArm + 'g)
+    let checked = w.checks.iter().any(|c| matches!(c.kind, WCOKind::WCO_RLS_CONFLICT_CHECK | WCOKind::WCO_VIEW_CONFLICT_CHECK));
+    mcx::pg_box_dyn!(mcx, Arm { mcx, atts, filter, set, multi, node, ex, host_row, checked } => dyn ConflictArm + 'g)
 }
 
 /// What a WHERE / SET node reads that the arm's row does not carry: the target's attributes (`rti`) and EXCLUDED's
@@ -253,6 +253,18 @@ impl<'g> ConflictArm for Arm<'g> {
         let outer_inner = env.inner.replace(inner);
         let types: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(self.mcx);
         let l_join = b.create_block(&types[..]);
+        if self.checked {
+            // ExecOnConflictUpdate: the USING policies and the view's quals over the existing row, ahead of the WHERE: a function in it
+            // must not see a row they hide (CVE-2026-120154, CVE-2026-16237)
+            let st = host_op(b, env, op.site() + 1, WRITE_CONFLICT_CHECK);
+            let (l_ok, l_err) = (b.create_block(&[]), b.create_block(&[]));
+            b.mark_cold(l_err);
+            let neg = b.icmp(IntCond::Slt, st, env.zero);
+            b.cond_br(neg, (l_err, &[]), (l_ok, &[]));
+            b.switch_to(l_err);
+            b.br(env.x.l_stop_in, &[row.carry.out, row.at, st]);
+            b.switch_to(l_ok);
+        }
         for &f in self.filter.iter() {
             let (pass, l_upd) = (self.ex.0.pred(b, env, self.node, &r, f), b.create_block(&[]));
             if crate::frame::instr::on() && op.write_node() >= 0 {
@@ -266,17 +278,6 @@ impl<'g> ConflictArm for Arm<'g> {
                 b.cond_br(pass, (l_upd, &[]), (l_join, &row.carry.params()));
             }
             b.switch_to(l_upd);
-        }
-        if self.rls {
-            // ExecOnConflictUpdate: the UPDATE USING policies over the existing row, after the WHERE and before the SET
-            let st = host_op(b, env, op.site() + 1, WRITE_CONFLICT_CHECK);
-            let (l_ok, l_err) = (b.create_block(&[]), b.create_block(&[]));
-            b.mark_cold(l_err);
-            let neg = b.icmp(IntCond::Slt, st, env.zero);
-            b.cond_br(neg, (l_err, &[]), (l_ok, &[]));
-            b.switch_to(l_err);
-            b.br(env.x.l_stop_in, &[row.carry.out, row.at, st]);
-            b.switch_to(l_ok);
         }
         // D1531 x D1112: each MULTIEXPR SubPlan, its setParams written for the entries after it (the value is PG's dummy NULL)
         for &m in self.multi.iter() {

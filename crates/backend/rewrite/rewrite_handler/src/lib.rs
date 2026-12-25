@@ -2493,8 +2493,12 @@ fn rewriteTargetView<'mcx>(
         }
     }
 
-    // WITH CHECK OPTION: prepend a WCO_VIEW_CHECK (inner views check first).
+    // WITH CHECK OPTION: prepend a WCO_VIEW_CHECK (inner views check first). INSERT ... ON CONFLICT DO UPDATE through a view
+    // with quals: a WCO_VIEW_CONFLICT_CHECK over the existing row too, whether or not the view has a check option
+    // (CVE-2026-16237), prepended ahead of the check option, which stays at the head for the cascade below.
     if insert_or_update {
+        let conflict_check = view_quals.is_some()
+            && pnode.as_query().expect("Query").onConflict.and_then(|n| n.as_on_conflict_expr()).is_some_and(|oc| oc.action == OnConflictAction::ONCONFLICT_UPDATE);
         let view_opts = view.rd_options.as_ref().and_then(|o| o.view());
         let mut has_wco = view_opts
             .is_some_and(|v| v.check_option != VIEW_OPTION_CHECK_OPTION_NOT_SET);
@@ -2520,7 +2524,7 @@ fn rewriteTargetView<'mcx>(
 
         // A CASCADED check is added even without quals (child views may have
         // them); a LOCAL check without quals is omitted.
-        if has_wco && (cascaded || view_quals.is_some()) {
+        if (has_wco || conflict_check) && (cascaded || view_quals.is_some()) {
             let mut qual = None;
             let mut added_sublink = false;
             if let Some(quals) = view_quals {
@@ -2532,18 +2536,16 @@ fn rewriteTargetView<'mcx>(
                 }
                 qual = Some(quals);
             }
-            let wco_node = Node::mk(
-                mcx,
-                WithCheckOption {
-                    kind: WCOKind::WCO_VIEW_CHECK,
-                    relname: Some(mcx_str(mcx, view.name())?),
-                    polname: None,
-                    qual,
-                    cascaded,
-                },
-            )?;
+            let relname = Some(mcx_str(mcx, view.name())?);
             let mut new_wcos = NodeList::nil();
-            new_wcos.lappend(mcx, wco_node)?;
+            if has_wco {
+                new_wcos.lappend(mcx, Node::mk(mcx, WithCheckOption { kind: WCOKind::WCO_VIEW_CHECK, relname, polname: None, qual, cascaded })?)?;
+            }
+            if conflict_check {
+                // the check option above owns the quals themselves
+                let qual = Some(copyfuncs::copy_object(mcx, qual.expect("a conflict check has quals"))?);
+                new_wcos.lappend(mcx, Node::mk(mcx, WithCheckOption { kind: WCOKind::WCO_VIEW_CONFLICT_CHECK, relname, polname: None, qual, cascaded: false })?)?;
+            }
             // SAFETY: rewriter-owned tree.
             unsafe {
                 pnode.with_mut::<Query, _>(|q| -> PgResult<()> {

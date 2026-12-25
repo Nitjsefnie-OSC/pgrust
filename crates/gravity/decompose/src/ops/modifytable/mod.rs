@@ -325,7 +325,7 @@ fn checks_of<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>, targets: &[Target
         for w in l.iter() {
             let w = w.as_with_check_option().ok_or(Refusal::shape(k, id, "a check option that is not a WithCheckOption"))?;
             let qual = w.qual.ok_or(Refusal::shape(k, id, "a check option without a qual"))?;
-            c.add(if w.kind == WCOKind::WCO_VIEW_CHECK { Member::CheckView } else { Member::CheckRls });
+            c.add(if matches!(w.kind, WCOKind::WCO_VIEW_CHECK | WCOKind::WCO_VIEW_CONFLICT_CHECK) { Member::CheckView } else { Member::CheckRls });
             checks.push(CheckOpt { target: t as u16, kind: w.kind, relname: w.relname, polname: w.polname, qual, cascaded: w.cascaded });
         }
     }
@@ -984,6 +984,7 @@ impl WriteDesc<'_> {
                 WCOKind::WCO_RLS_CONFLICT_CHECK => "rls conflict",
                 WCOKind::WCO_RLS_MERGE_UPDATE_CHECK => "rls merge update",
                 WCOKind::WCO_RLS_MERGE_DELETE_CHECK => "rls merge delete",
+                WCOKind::WCO_VIEW_CONFLICT_CHECK => "view conflict",
             };
             write!(out, "\n    check {kind}")?;
             if self.targets.len() > 1 {

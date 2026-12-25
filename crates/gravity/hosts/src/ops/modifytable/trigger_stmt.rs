@@ -13,6 +13,7 @@ use types_trigger::{TriggerDesc, TRIGGER_EVENT_BEFORE, TRIGGER_EVENT_DELETE, TRI
 use types_trigger_call::TriggerData;
 
 use crate::scratch::NodeScratch;
+use crate::ops::modifytable::index_later::Later;
 use crate::ops::modifytable::write_constraints::ModifiedCols;
 
 /// The statement half of a served write's triggers (`fireBSTriggers` / `fireASTriggers`, one statement's
@@ -52,6 +53,8 @@ leader_tls::leader_tls! {
         static EARLY: RefCell<Vec<(i32, Vec<Oid>)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D2830 (`target`): per query level, the served writes' root-less targets with the descriptor each bind took.
         static TARGETS: RefCell<Vec<(i32, TrigTargetDesc)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
+        /// The index entries held back (index_later.rs) with their query depth, put in at `put_later`.
+        static LATER: RefCell<Vec<(i32, Rc<RefCell<Later>>)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D3293 (`am_written`): per query level, the routed leaves written through their table AM (write.rs `insert_via_am`).
         static AM_WRITTEN: RefCell<Vec<(i32, Oid)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D3361: the running statement's crosscheck snapshot (write.rs `Crosscheck`), `None` outside one that carries it.
@@ -154,6 +157,8 @@ impl StmtTriggers {
         if !has || trigger::before_stmt_triggers_fired(rel.rd_id, event_op)? {
             return Ok(());
         }
+        // another writer of the statement may have rows in already (a lazily bound CTE's writer)
+        put_later()?;
         let tg_event = event_op | TRIGGER_EVENT_BEFORE;
         let desc = Rc::clone(&self.desc);
         let cols = if event_op == TRIGGER_EVENT_UPDATE { self.modified.map(|m| m.1) } else { None };
@@ -214,6 +219,7 @@ pub fn begin() {
     EARLY.with(|x| x.borrow_mut().retain(|e| e.0 < d));
     drop_targets_from(d);
     AM_WRITTEN.with(|w| w.borrow_mut().retain(|e| e.0 < d));
+    LATER.with(|l| l.borrow_mut().retain(|e| e.0 < d));
 }
 
 /// D3293: a routed leaf of another table AM (given it after the write's admission: write.rs `insert_via_am`) took a row
@@ -230,11 +236,30 @@ pub fn am_written(relid: Oid) {
     });
 }
 
+/// `l` filed for the end of the statement being run; `false`: none is (its entries could never go in).
+pub(crate) fn later(l: &Rc<RefCell<Later>>) -> bool {
+    let d = trigger::query_depth();
+    if d >= 0 {
+        LATER.with(|x| x.borrow_mut().push((d, Rc::clone(l)))); // alloc: Exec
+    }
+    d >= 0
+}
+
+/// The index entries the statement has held back so far, into their indexes: before anything reads the rows it wrote. The
+/// holders stay filed, more rows may come.
+fn put_later() -> PgResult<()> {
+    let d = trigger::query_depth();
+    let mine: Vec<Rc<RefCell<Later>>> = LATER.with(|x| x.borrow().iter().filter(|e| e.0 == d).map(|e| Rc::clone(&e.1)).collect()); // alloc: Exec
+    mine.iter().try_for_each(|l| l.borrow_mut().finish())
+}
+
 /// D3293 (`after_query::finish`, before the level's AFTER STATEMENT events): `table_finish_bulk_insert` over every leaf
 /// this query level wrote through its table AM, then its placed rows' index entries (`drain_placed`), so its rows stand as
 /// PostgreSQL's for the statement's triggers, the transaction's next statements and its commit. A statement that errored
 /// left its entries (dropped by the level's next `begin` or the transaction's end): its rows go with the abort.
 pub fn finish_am() -> PgResult<()> {
+    put_later()?;
+    LATER.with(|l| l.borrow_mut().retain(|e| e.0 != trigger::query_depth()));
     let d = trigger::query_depth();
     let mine: Vec<Oid> = AM_WRITTEN.with(|w| {
         let mut w = w.borrow_mut();
@@ -355,6 +380,7 @@ pub fn tag_since(mark: usize, tag: u32) {
 /// statement's own writers') queue their AS events now, in bind order, and leave the level's pending set. A writer that
 /// ended already, or never bound, queues nothing.
 pub fn fire_as_tagged(tag: u32) -> PgResult<()> {
+    put_later()?;
     let d = trigger::query_depth();
     let mine: Vec<Pending> = PENDING.with(|p| {
         let mut p = p.borrow_mut();
@@ -389,11 +415,13 @@ pub fn at_eoxact() {
     let targets = TARGETS.with(|t| std::mem::take(&mut *t.borrow_mut()));
     drop(targets);
     AM_WRITTEN.with(|w| w.borrow_mut().clear());
+    LATER.with(|l| l.borrow_mut().clear());
 }
 
 /// The statement's end, before `AfterTriggerEndQuery`: the level's AS events queued after its rows' events, the
 /// `early` relations' first (stable otherwise: bind order).
 pub fn fire_as() -> PgResult<()> {
+    put_later()?;
     let d = trigger::query_depth();
     let mut mine: Vec<Pending> = PENDING.with(|p| {
         let mut p = p.borrow_mut();

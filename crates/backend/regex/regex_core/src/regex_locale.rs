@@ -158,7 +158,11 @@ pub fn default_ctype(collation: Oid) -> Option<(u8, bool, bool, usize)> {
     if collation == DEFAULT_COLLATION_OID { ::pg_locale::default_locale().map(PgLocale::ctype_identity) } else { None }
 }
 
-pub fn pg_set_regex_collation<'mcx>(mcx: Mcx<'mcx>, collation: Oid) -> PgResult<()> {
+pub fn pg_set_regex_collation(_mcx: Mcx<'_>, collation: Oid) -> PgResult<()> {
+    set_regex_collation(collation)
+}
+
+pub(crate) fn set_regex_collation(collation: Oid) -> PgResult<()> {
     let strategy;
     let mut is_default = false;
     let mut builtin_posix = false;
@@ -177,7 +181,6 @@ pub fn pg_set_regex_collation<'mcx>(mcx: Mcx<'mcx>, collation: Oid) -> PgResult<
         strategy = PgLocaleStrategy::C;
         active_collation = 0; // locale = 0 (C: pg_regex_locale = NULL)
     } else {
-        let _ = mcx;
         let locale = ::pg_locale::pg_newlocale_from_collation(collation)?;
 
         if !locale.deterministic {

@@ -2775,6 +2775,7 @@ pub fn pg_regcomp<'mcx>(
         },
         lacons,
         nlacons: v.nlacons,
+        kept: core::cell::RefCell::new(None),
     };
 
     re.re_guts = Some(Box::new(g));

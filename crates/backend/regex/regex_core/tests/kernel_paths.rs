@@ -43,3 +43,37 @@ fn kernel_paths() {
         }
     }
 }
+
+/// The automaton a compiled pattern keeps between match-or-not calls answers as a new one per call does (nmatch 1), over
+/// texts long enough to fill its state sets, from every search start, and for the shapes that keep none.
+#[test]
+fn kept_automaton_answers_as_a_new_one() {
+    let cx = MemoryContext::new("kept");
+    pg_set_regex_collation(cx.mcx(), C_COLLATION_OID).unwrap();
+    let mut x = 7u32;
+    let texts: Vec<Vec<u32>> = (0..400)
+        .map(|i| {
+            (0..i % 23)
+                .map(|_| {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    ['a', 'b', 'c', '.', 'p', 'n', 'g', 'é', '\n', '1'][(x >> 16) as usize % 10] as u32
+                })
+                .collect()
+        })
+        .chain([w(""), w(".png"), w("a.png"), w("png"), w("abcabc")])
+        .collect();
+    for pat in ["\\.(jpe?g|png|gif|webp|pdf|bmp|ico)$", "^a", "[ab]{2,4}c", "", "a|b$", "(a)\\1", "p(?=n)", "x*", "^$", "[ab][^c]{6}[bc]", "(?n)^p"] {
+        let re = pg_regcomp(cx.mcx(), &w(pat), REG_ADVANCED, C_COLLATION_OID).unwrap();
+        let guts = re.re_guts.as_ref().unwrap();
+        let mut hits = 0;
+        for t in &texts {
+            for start in [0, t.len() as i32 / 2, t.len() as i32] {
+                let kept = pg_regexec(guts, t, start, &mut [], 0).unwrap();
+                let new = pg_regexec(guts, t, start, &mut [RegMatch::UNSET], 0).unwrap();
+                assert_eq!(kept, new, "{pat:?} over {t:?} from {start}");
+                hits += kept as usize;
+            }
+        }
+        assert!(hits > 0, "{pat:?} matches nothing");
+    }
+}

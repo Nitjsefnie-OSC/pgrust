@@ -63,8 +63,7 @@ pub fn seam_pg_regexec(
     // pg_regexec (regexec.c: pg_set_regex_collation(re->re_collation)). Without
     // this, a cache-hit execution would run under whatever locale a later
     // compile last left in the thread-local state.
-    let cx = MemoryContext::new("RegexpExecuteContext");
-    crate::regex_locale::pg_set_regex_collation(cx.mcx(), re.re_collation)?;
+    crate::regex_locale::set_regex_collation(re.re_collation)?;
     let guts = re
         .re_guts
         .as_ref()

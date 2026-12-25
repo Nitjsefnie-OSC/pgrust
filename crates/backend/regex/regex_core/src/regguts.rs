@@ -309,6 +309,8 @@ pub struct Guts {
     pub compare: Option<GutsCompare>,
     pub lacons: Vec<Subre>,
     pub nlacons: i32,
+    /// The search RE's automaton, kept from one match-or-not call to the next (regex_exec.rs `matches`).
+    pub(crate) kept: core::cell::RefCell<Option<crate::regex_exec::SubDfa>>,
 }
 
 

@@ -1341,6 +1341,34 @@ fn off(v: &ExecVars, p: usize) -> isize {
     (p - v.start) as isize
 }
 
+/// The largest automaton a compiled pattern keeps between calls.
+const KEPT_BYTES: usize = 256 << 10;
+
+/// Whether the search RE matches anywhere, by an automaton the compiled pattern keeps: its state sets and transitions
+/// depend on the colors read alone, and `initialize` starts it over as it does between two scans of one call. C builds it
+/// anew per call, which costs far more than reading a short text. `None`: a pattern with lookaround constraints (their
+/// arcs depend on the text), a large automaton, or one in use.
+fn matches(v: &mut ExecVars, g: &Guts, cm: &ColorMap) -> Option<RegResult<bool>> {
+    let c = &g.search;
+    let row = c.ncolors as usize * 12 + (c.nstates as usize).div_ceil(UBITS) * 4 + core::mem::size_of::<Sset>();
+    if (c.flags & HASLACONS) != 0 || v.eflags != 0 || (c.nstates as usize).saturating_mul(2 * row) > KEPT_BYTES {
+        return None;
+    }
+    let mut kept = g.kept.try_borrow_mut().ok()?;
+    if kept.is_none() {
+        match SubDfa::new(v.eflags, c) {
+            Ok(d) => *kept = Some(d),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    let (start, stop) = (v.search_start, v.stop);
+    let r = kept.as_mut().expect("made above").with(|d| shortest(v, g, d, c, cm, start, start, stop, None, None));
+    if r.is_err() {
+        *kept = None;
+    }
+    Some(r.map(|end| end.is_some()))
+}
+
 fn find(
     v: &mut ExecVars,
     g: &Guts,
@@ -1351,6 +1379,11 @@ fn find(
     let troot = g.tree.expect("find: tree root present");
     let shorter = (g.tree_nodes[troot.0 as usize].flags & SHORTER) != 0;
 
+    if v.nmatch == 0 {
+        if let Some(r) = matches(v, g, cm) {
+            return Ok(if r? { REG_OKAY } else { REG_NOMATCH });
+        }
+    }
     let search_start = v.search_start;
     let stop = v.stop;
     let mut cold: Option<usize> = None;

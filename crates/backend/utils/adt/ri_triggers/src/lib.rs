@@ -272,6 +272,7 @@ pub fn init_seams() {
     ri_triggers_seams::ri_fkey_fk_upd_check_required::set(RI_FKey_fk_upd_check_required);
     ri_triggers_seams::ri_fkey_pk_upd_check_required::set(RI_FKey_pk_upd_check_required);
     ri_triggers_seams::ri_fkey_stmt_check_required::set(RI_FKey_stmt_check_required);
+    ri_triggers_seams::ri_fkey_check_column::set(ri_fkey_check_column);
     ri_triggers_seams::ri_partition_remove_check::set(RI_PartitionRemove_Check);
 }
 
@@ -1437,6 +1438,15 @@ fn RI_FKey_fk_upd_check_required<'mcx>(
         return Ok(false);
     }
     Ok(true)
+}
+
+fn ri_fkey_check_column<'mcx>(trigger: &Trigger<'mcx>, fk_rel: &Relation<'mcx>) -> PgResult<Option<i16>> {
+    let info = ri_FetchConstraintInfo(trigger, fk_rel, false)?;
+    let plain = info.nkeys == 1
+        && !info.hasperiod
+        && info.pf_eq_oprs[0] < types_core::FirstNormalObjectId
+        && lsyscache::get_rel_relkind(info.pk_relid)? != RELKIND_PARTITIONED_TABLE as i8;
+    Ok(plain.then_some(info.fk_attnums[0]))
 }
 
 fn RI_FKey_stmt_check_required<'mcx>(

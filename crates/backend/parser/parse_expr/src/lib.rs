@@ -2505,7 +2505,7 @@ fn transformWholeRowRef<'mcx>(
             // expandRTE's fields are Vars, or NULL constants for dropped columns
             let field = match field.as_var() {
                 Some(v) => {
-                    let mut var = Var { varnullingrels: v.varnullingrels.clone_in(mcx)?, ..*v };
+                    let mut var = types_nodes::primnodes::Var { varnullingrels: v.varnullingrels.clone_in(mcx)?, ..*v };
                     parse_relation::markNullableIfNeeded(mcx, pstate, &mut var)?;
                     Node::mk(mcx, var)?
                 }

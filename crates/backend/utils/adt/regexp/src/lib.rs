@@ -591,10 +591,12 @@ pub fn similar_escape_internal<'mcx>(
                     r.push(b'\\');
                     vec_append_bytes(&mut r, &p_bytes[p..p + mblen])?;
                     afterescape = false;
+                    charclass_pos = 3;
                 } else if e.is_some_and(|e| elen == mblen && e == &p_bytes[p..p + mblen]) {
                     afterescape = true;
                 } else {
                     vec_append_bytes(&mut r, &p_bytes[p..p + mblen])?;
+                    charclass_pos = 3;
                 }
                 p += mblen;
                 plen_left -= mblen;

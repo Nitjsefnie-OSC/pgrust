@@ -323,6 +323,11 @@ fn similar_escape_family() {
     assert_eq!(r.as_slice(), b"^(?:a(?:b)c)$");
     let r = similar_to_escape_1(m, b"[a^b]c").unwrap();
     assert_eq!(r.as_slice(), b"^(?:[a^b]c)$");
+    // a multi-byte escape reads the pattern by characters: one of them alone fills a class (PostgreSQL af5a46d)
+    let r = similar_to_escape_2(m, "[ü]%".as_bytes(), "é".as_bytes()).unwrap();
+    assert_eq!(r.as_slice(), "^(?:[ü].*)$".as_bytes());
+    let r = similar_to_escape_2(m, "[éü]_".as_bytes(), "é".as_bytes()).unwrap();
+    assert_eq!(r.as_slice(), "^(?:[\\ü].)$".as_bytes());
 
     let err = similar_to_escape_2(m, b"x", b"ab").unwrap_err();
     let msg = sqlstate(&err);

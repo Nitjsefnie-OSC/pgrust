@@ -375,7 +375,7 @@ fn a_deferrable_unique_index_takes_a_duplicate_and_names_it_for_the_recheck() {
         let mut t = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &[datum::Datum::from_i32(v)], &[false]).unwrap();
         heapam::heap_insert(&heap, t.as_tuple_mut(), 0, 0, None).unwrap();
         let tid = t.as_tuple().t_self;
-        m.insert(mcx, &heap, &tid, &[v as u64], &[0], false, false).unwrap();
+        m.insert(mcx, &heap, Some(&tid), &[v as u64], &[0], false, false).unwrap();
         assert_eq!(m.rechecks(), want, "the recheckIndexes of the row with key {v}");
     }
     m.unbind().unwrap();

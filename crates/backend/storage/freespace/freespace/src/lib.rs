@@ -125,7 +125,7 @@ pub fn XLogRecordPageWithFreeSpace(
     let page =
         unsafe { FsmPage::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
     if fsm_set_avail(page, slot as i32, new_cat) {
-        bufmgr_seams::mark_buffer_dirty::call(pin.buffer())?;
+        bufmgr_seams::mark_buffer_dirty_hint::call(pin.buffer(), false)?;
     }
     guard.unlock();
     pin.release();

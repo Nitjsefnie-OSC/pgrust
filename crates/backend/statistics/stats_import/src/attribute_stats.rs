@@ -309,6 +309,9 @@ fn attribute_statistics_update(mcx: Mcx<'_>, args: &[Arg]) -> PgResult<bool> {
         result = false;
     }
 
+    // CVE-2026-116329: held open so that code run while parsing the arrays cannot ALTER the table.
+    let targetrel = relation_seams::relation_open::call(mcx, reloid, types_rel::NoLock)?;
+
     let starel = table::table_open(mcx, STATISTIC_RELATION_ID, RowExclusiveLock as LOCKMODE)?;
 
     let statup = find_stats_tuple(mcx, &starel, reloid, attnum, inherited)?;
@@ -548,10 +551,24 @@ fn attribute_statistics_update(mcx: Mcx<'_>, args: &[Arg]) -> PgResult<bool> {
         }
     }
 
+    // The same code can drop the column itself, by a dependency; the error rolls the drop back.
+    match cache_syscache::SearchSysCacheAttName(reloid, &attname)? {
+        Some(t) => cache_syscache::ReleaseSysCache(t),
+        None => {
+            return Err(Box::new(
+                PgError::error(format!(
+                    "could not restore statistics for column \"{attname}\": it was dropped during the import"
+                ))
+                .with_sqlstate(ERRCODE_UNDEFINED_COLUMN),
+            ))
+        }
+    }
+
     upsert_pg_statistic(mcx, &starel, &statup, &values, &nulls, &replaces)?;
     drop(images);
 
     table::table_close(starel, RowExclusiveLock as LOCKMODE)?;
+    targetrel.close(types_rel::NoLock)?;
 
     Ok(result)
 }

@@ -162,7 +162,9 @@ pub(crate) fn RemoveTempRelationsCallback(_code: i32, _arg: datum::Datum) -> PgR
     if OidIsValid(my_temp_namespace()) {
         xact::AbortOutOfAnyTransaction()?;
         xact::StartTransactionCommand()?;
-        let snapshot = snapmgr::GetTransactionSnapshot()?;
+        // Toast fetches need an active snapshot. Not GetTransactionSnapshot: under SERIALIZABLE READ ONLY DEFERRABLE it
+        // may wait for a safe snapshot, which nothing can cancel while the backend exits.
+        let snapshot = snapmgr::GetCatalogSnapshot(types_core::RELATION_RELATION_ID)?;
         snapmgr::PushActiveSnapshot(&snapshot)?;
 
         let scratch = MemoryContext::new("RemoveTempRelations");

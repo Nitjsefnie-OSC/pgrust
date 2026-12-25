@@ -11,7 +11,7 @@ use ::types_snapshot::SnapshotType;
 use ::types_storage::bufpage::{
     ItemIdData, SizeOfPageHeaderData, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, PD_ALL_VISIBLE,
 };
-use ::types_tuple::{CompactAttribute, FormData_pg_attribute, NameData, TupleDescData};
+use ::types_tuple::{CompactAttribute, FormData_pg_attribute, NameData, TupleDescData, HEAP_XMIN_COMMITTED};
 use datum::Datum;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1525,6 +1525,43 @@ fn dml_delete_stamps_xmax_and_logs() {
         u32::from_ne_bytes(recs[0].1[0..4].try_into().unwrap()),
         FAKE_XID
     );
+    quiesced();
+}
+
+/// A page's delete takes the committed tuples the snapshot sees and nobody has touched, in one record, and leaves the rest.
+#[test]
+fn dml_delete_page_takes_the_untouched() {
+    install_dml_seams();
+    let _serial = serial();
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let oid = fresh_oid();
+    let tuple = |xmin: u32, xmax: u32, mask: u16| {
+        let mut img = tuple_image(xmin, xmax, 1);
+        set_infomask(&mut img, mask, 0);
+        Item::Tuple(img)
+    };
+    let free = HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID;
+    let items = [tuple(10, 0, free), tuple(10, 77, HEAP_XMIN_COMMITTED), tuple(10, 0, free), tuple(INVISIBLE_XMIN, 0, free), tuple(10, 0, HEAP_XMAX_INVALID), tuple(10, 0, free | types_tuple::HEAP_HASEXTERNAL), tuple(10, 0, free)];
+    register_table(oid, vec![build_page(&items, false), build_page(&[tuple(10, 0, HEAP_XMAX_INVALID)], false)]);
+    let rel = test_relation(mcx, oid);
+    let _ = take_xlog();
+    let snap = mvcc_snapshot(mcx).unwrap();
+    let mut deleted = vec![9];
+    dml::heap_delete_page(&rel, 0, 7, &snap, &mut deleted).unwrap();
+    assert_eq!(deleted, [1, 3, 7]);
+    for off in 1..=7u16 {
+        let t = page_tuple_at(oid, 0, off);
+        let xmax = if deleted.contains(&off) { FAKE_XID } else if off == 2 { 77 } else { 0 };
+        assert_eq!((t.t_data().xmax_raw(), (t.t_data().t_infomask2 & HEAP_KEYS_UPDATED) != 0), (xmax, xmax == FAKE_XID), "{off}");
+        assert!(xmax != FAKE_XID || (t.t_data().t_infomask & HEAP_XMAX_INVALID == 0 && t.t_data().t_ctid == ItemPointerData::new(0, off)), "{off}");
+    }
+    let recs = take_xlog();
+    assert_eq!((recs.len(), recs[0].0, recs[0].1[7]), (1, dml::XLOG_HEAP_DELETE, dml::XLH_DELETE_MORE));
+    let offs: Vec<u16> = core::iter::once(4).chain((8..recs[0].1.len()).step_by(2)).map(|i| u16::from_ne_bytes([recs[0].1[i], recs[0].1[i + 1]])).collect();
+    assert_eq!(offs, deleted);
+    dml::heap_delete_page(&rel, 1, 7, &snap, &mut deleted).unwrap();
+    assert!(deleted.is_empty() && take_xlog().is_empty(), "a page with nothing to take is left alone");
     quiesced();
 }
 

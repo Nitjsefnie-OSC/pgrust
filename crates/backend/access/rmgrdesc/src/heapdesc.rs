@@ -4,7 +4,7 @@ use heapam_xlog::{
     XLOG_HEAP2_PRUNE_ON_ACCESS, XLOG_HEAP2_PRUNE_VACUUM_CLEANUP, XLOG_HEAP2_PRUNE_VACUUM_SCAN,
     XLOG_HEAP2_REWRITE, XLOG_HEAP2_VISIBLE, XLOG_HEAP_CONFIRM, XLOG_HEAP_DELETE,
     XLOG_HEAP_HOT_UPDATE, XLOG_HEAP_INIT_PAGE, XLOG_HEAP_INPLACE, XLOG_HEAP_INSERT,
-    XLOG_HEAP_LOCK, XLOG_HEAP_OPMASK, XLOG_HEAP_TRUNCATE, XLOG_HEAP_UPDATE, XLHL_KEYS_UPDATED,
+    XLOG_HEAP_LOCK, XLOG_HEAP_OPMASK, XLOG_HEAP_TRUNCATE, XLOG_HEAP_UPDATE, XLHL_KEYS_UPDATED, XLH_DELETE_MORE,
     XLHL_XMAX_EXCL_LOCK, XLHL_XMAX_IS_MULTI, XLHL_XMAX_KEYSHR_LOCK, XLHL_XMAX_LOCK_ONLY,
 };
 use stringinfo::StringInfo;
@@ -143,7 +143,11 @@ pub fn heap_desc(buf: &mut StringInfo<'_>, record: &XLogReaderState) -> PgResult
         // xl_heap_delete: xmax 0, offnum 4, infobits_set 6, flags 7.
         appendf!(buf, "xmax: {}, off: {}, ", rec.u32(0, "xl_heap_delete")?, rec.u16(4, "xl_heap_delete")?)?;
         infobits_desc(buf, rec.u8(6, "xl_heap_delete")?, "infobits")?;
-        appendf!(buf, ", flags: 0x{:02X}", rec.u8(7, "xl_heap_delete")?)?;
+        let flags = rec.u8(7, "xl_heap_delete")?;
+        appendf!(buf, ", flags: 0x{flags:02X}")?;
+        if flags & XLH_DELETE_MORE != 0 {
+            appendf!(buf, ", more: {}", (rec.0.len() - 8) / 2)?;
+        }
     } else if info == XLOG_HEAP_UPDATE || info == XLOG_HEAP_HOT_UPDATE {
         // old_xmax 0, old_offnum 4, old_infobits_set 6, flags 7, new_xmax 8, new_offnum 12.
         appendf!(buf, "old_xmax: {}, old_off: {}, ", rec.u32(0, "xl_heap_update")?, rec.u16(4, "xl_heap_update")?)?;

@@ -235,7 +235,7 @@ impl Mover {
         if hosts[idx].is_none() {
             let leaf = r.router.leaf_rel(idx);
             let recipes = revalidate(mcx, leaf)?;
-            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false, whole: false }; // alloc: Node
             // V4R-329: the first result relation's check options in the destination's layout (the statement's context, reset
             // at unbind where the destination hosts drop)
             let wco = match first_rel.as_ref() {

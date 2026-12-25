@@ -759,6 +759,19 @@ fn heap_redo_rebuilds_pages_byte_exact() {
     heapam::heap_abort_speculative(&rel, &spec2.t_self).unwrap();
     assert_eq!(tuple_hdr(1, 3).xmin_raw(), 0);
 
+    // A page's delete, one record for (1,1) and (1,2); its hint bits are no part of the WAL.
+    for off in 1..=2 {
+        tuple_hdr(1, off).t_infomask |= types_tuple::HEAP_XMIN_COMMITTED;
+    }
+    let snap = types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SnapshotType::SNAPSHOT_ANY);
+    let mut gone = Vec::new();
+    heapam::dml::heap_delete_page(&rel, 1, 0, &snap, &mut gone).unwrap();
+    assert_eq!(gone, [1, 2]);
+    for off in 1..=2 {
+        assert_eq!(tuple_hdr(1, off).xmax_raw(), XID);
+        tuple_hdr(1, off).t_infomask &= !types_tuple::HEAP_XMIN_COMMITTED;
+    }
+
     // Page 2 carries the C-writer record shapes, applied to the write-side
     // page exactly as C's write paths would and hand-encoded per heapam_xlog.h.
     with_fake(|f| {
@@ -939,7 +952,7 @@ fn heap_redo_rebuilds_pages_byte_exact() {
     assert_eq!(heap_seen[(XLOG_HEAP_HOT_UPDATE >> 4) as usize], 1, "HOT_UPDATE");
     assert_eq!(heap_seen[(XLOG_HEAP_LOCK >> 4) as usize], 2, "LOCK x2");
     assert_eq!(heap_seen[(XLOG_HEAP_UPDATE >> 4) as usize], 2, "UPDATE x2");
-    assert_eq!(heap_seen[(XLOG_HEAP_DELETE >> 4) as usize], 2, "DELETE x2 (one super)");
+    assert_eq!(heap_seen[(XLOG_HEAP_DELETE >> 4) as usize], 3, "DELETE x3 (one super, one of a page)");
     assert_eq!(heap_seen[(XLOG_HEAP_CONFIRM >> 4) as usize], 2, "CONFIRM x2");
     assert_eq!(heap2_seen[(XLOG_HEAP2_MULTI_INSERT >> 4) as usize], 2, "MULTI_INSERT x2");
     assert_eq!(heap2_seen[(XLOG_HEAP2_LOCK_UPDATED >> 4) as usize], 1, "LOCK_UPDATED");

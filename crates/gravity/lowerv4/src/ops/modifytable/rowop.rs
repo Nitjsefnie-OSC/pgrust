@@ -522,12 +522,12 @@ fn shares(s: &WritePlan, p: &WritePlan, several: bool) -> bool {
     if !several {
         return s == p;
     }
-    let WritePlan { target_rel, indexes, cmd, lock, wait, conflict, arbiters, route, old, sys, sys_header, cte, sys_old, epq_ir, checks_of, defer } = s;
+    let WritePlan { target_rel, indexes, cmd, lock, wait, conflict, arbiters, route, old, sys, sys_header, cte, sys_old, epq_ir, checks_of, defer, whole } = s;
     let route = match (route, &p.route) {
         (Some(a), Some(b)) => a.root == b.root && a.moves == b.moves && b.leaves.is_empty(),
         _ => false,
     };
-    route && (*target_rel, cmd, lock, wait, conflict, *old, *sys, *sys_header, *cte, *sys_old, *epq_ir, *checks_of) == (p.target_rel, &p.cmd, &p.lock, &p.wait, &p.conflict, p.old, p.sys, p.sys_header, p.cte, p.sys_old, p.epq_ir, p.checks_of) && *defer == p.defer && *indexes == p.indexes && *arbiters == p.arbiters
+    route && (*target_rel, cmd, lock, wait, conflict, *old, *sys, *sys_header, *cte, *sys_old, *epq_ir, *checks_of) == (p.target_rel, &p.cmd, &p.lock, &p.wait, &p.conflict, p.old, p.sys, p.sys_header, p.cte, p.sys_old, p.epq_ir, p.checks_of) && *whole == p.whole && *defer == p.defer && *indexes == p.indexes && *arbiters == p.arbiters
 }
 
 /// The write site the first arm of a write over several result relations claimed, by its ModifyTable node, its old site

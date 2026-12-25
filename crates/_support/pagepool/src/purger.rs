@@ -1202,7 +1202,7 @@ fn run() {
     let cfg = zones().cfg;
     let wait = if cfg.release_mode < 2 && cfg.decay_ms > 0 { (cfg.decay_ms / 4).clamp(10, 1_000) } else { 3_600_000 };
     let window = cfg.idle_drain_ms.saturating_mul(4).max(1);
-    // pagepool P3 (c): the purger also sweeps the pool's present bytes every PRESENT_MS (present.rs); the age pass keeps
+    // pagepool P3 (c): the purger also sweeps the pool's present bytes every present.rs `SWEEP_MS`; the age pass keeps
     // its own cadence (`wait`), run on an ask's wake as before, so the shorter park changes no release (the claimer's
     // decay is rate-limited by its own window)
     let mut age_at = tick();

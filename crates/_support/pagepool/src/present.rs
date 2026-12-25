@@ -9,7 +9,7 @@
 //! [anon:pgrust:pool-meta]; the metadata part is also published alone (`meta_present`, a named row's reading).
 //! Milliseconds over a multi-GiB pool, so no reader ever sweeps (the
 //! governor's resample reads allocator_resident after every settle, on query threads and pg:memwatchdog).
-//! The purger sweeps on its own cadence (`PRESENT_MS`) and PUBLISHES the bytes with the released-bytes count at the
+//! The purger sweeps on its own cadence (`SWEEP_MS`) and PUBLISHES the bytes with the released-bytes count at the
 //! sweep's start; `present()` is that value less every byte released since (`stats::RELEASED_BYTES`, exact at each
 //! release), two atomic loads under a sequence count: a release shows at once, a fault since the sweep at the next one.
 //! No lock, no heap, no syscall on a read. `None` with the pool off, off Linux, before the first sweep, or when mincore
@@ -23,9 +23,12 @@
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
-/// The purger's sweep cadence, ms: a fault since the last sweep shows within it. Stretched to `DUTY` times the last
-/// sweep's own cost when that is longer, so a large pool's sweep stays at most 2 % of the purger's time.
+/// The period of the purger's passes (purger.rs), ms.
 pub(crate) const PRESENT_MS: u32 = 100;
+/// The purger's sweep cadence, ms: a fault since the last sweep shows within it. A sweep walks the page tables of the whole
+/// pool and its published result is read by statistics only (a reader that needs it now asks `present_fresh`), so it runs
+/// less often than the passes. Stretched to `DUTY` times the last sweep's own cost when that is longer.
+const SWEEP_MS: u32 = 1_000;
 const DUTY: u64 = 50;
 
 /// No sweep published yet (or the last one was refused).
@@ -56,7 +59,7 @@ static SWEEP_NS: AtomicU64 = AtomicU64::new(0);
 static SWEPT_ACT: AtomicU64 = AtomicU64::new(0);
 static SWEEPS: AtomicU64 = AtomicU64::new(0);
 /// pagepool P3 (c): the purger's longest skip while no count moves (ms): a quiet pool is swept this often, not every
-/// `PRESENT_MS` (measured: the steady sweep was ~3.6 % of a core on an idle server). It bounds how long a first write
+/// `SWEEP_MS` (measured: the steady sweep was ~3.6 % of a core on an idle server). It bounds how long a first write
 /// to a page of a block taken earlier, which moves no count, can go unread.
 pub(crate) const QUIET_MS: u32 = 10_000;
 /// pagepool P3 (c): `present_fresh` shares a sweep this young (ms) rather than sweeping again: measured on the lane
@@ -223,10 +226,10 @@ pub fn present_age_ms() -> Option<u64> {
     Some(u64::from(crate::purger::tick().wrapping_sub(SWEPT_AT.load(Relaxed))))
 }
 
-/// The purger's cadence: a sweep when `PRESENT_MS` (or `DUTY` times the last sweep's cost) passed since the last one and
+/// The purger's cadence: a sweep when `SWEEP_MS` (or `DUTY` times the last sweep's cost) passed since the last one and
 /// some count moved since (`stats::activity`), else once `QUIET_MS` passed. Whether it swept.
 pub(crate) fn refresh_if_due(now: u32) -> bool {
-    let every = PRESENT_MS.max(u32::try_from(SWEEP_NS.load(Relaxed).saturating_mul(DUTY) / 1_000_000).unwrap_or(u32::MAX));
+    let every = SWEEP_MS.max(u32::try_from(SWEEP_NS.load(Relaxed).saturating_mul(DUTY) / 1_000_000).unwrap_or(u32::MAX));
     let since = now.wrapping_sub(SWEPT_AT.load(Relaxed));
     if SWEPT.load(Relaxed) != NONE && (since < every || (since < QUIET_MS && crate::stats::activity() == SWEPT_ACT.load(Relaxed))) {
         return false;

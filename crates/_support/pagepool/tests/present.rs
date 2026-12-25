@@ -30,8 +30,8 @@ fn one(body: impl FnOnce() + Send) {
 const QUIET_MS: u64 = 10_000;
 /// `present::FRESH_MS`: a fresh read shares a sweep this young.
 const FRESH_MS: u64 = 250;
-/// `present::PRESENT_MS`: the cadence's shortest period.
-const PRESENT_MS: u64 = 100;
+/// `present::SWEEP_MS`: the cadence's shortest period.
+const SWEEP_MS: u64 = 1_000;
 
 /// D4858: the windows over pages this test wrote ("half written", "4 MiB written") read short when the host reclaims
 /// them to swap (a memory-pressed precheck box; a memcg cap). Such a window, short while pswpin / pswpout moved, is
@@ -215,8 +215,8 @@ fn an_idle_pool_is_not_swept_and_a_fresh_read_sweeps_now() {
         let skipped = 'checks: {
             let p0 = refresh_present().expect("a sweep");
             let (n0, c0) = (present_sweeps(), counts());
-            // past PRESENT_MS (the cadence's period) and FRESH_MS (a fresh read's sharing window), under QUIET_MS
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            // past SWEEP_MS (the cadence's period) and FRESH_MS (a fresh read's sharing window), under QUIET_MS
+            std::thread::sleep(std::time::Duration::from_millis(SWEEP_MS + 200));
             let (due, ub) = aged(present_due_now);
             if due && ub >= QUIET_MS {
                 break 'checks Some(format!("the idle window read up to {ub} ms after its sweep, past QUIET_MS"));
@@ -252,11 +252,11 @@ fn an_idle_pool_is_not_swept_and_a_fresh_read_sweeps_now() {
             // a take moves a count: the cadence sweeps once its period has passed since the fresh read
             t = Some(span(4 * MIB, h).expect("another pool span"));
             let (due, ub) = aged(present_due_now);
-            if due && ub >= PRESENT_MS {
-                break 'checks Some(format!("'within the period' read up to {ub} ms after the fresh read, past PRESENT_MS"));
+            if due && ub >= SWEEP_MS {
+                break 'checks Some(format!("'within the period' read up to {ub} ms after the fresh read, past SWEEP_MS"));
             }
             assert!(!due, "within the period of the fresh read");
-            // the period is PRESENT_MS, or DUTY times the last sweep's cost (`present_sweep_ns`; a sweep a loaded host
+            // the period is SWEEP_MS, or DUTY times the last sweep's cost (`present_sweep_ns`; a sweep a loaded host
             // stalled stretches it): wait for the sweep, bounded well under QUIET_MS
             let w0 = std::time::Instant::now();
             while !present_due_now() {

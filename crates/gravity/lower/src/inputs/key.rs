@@ -1216,6 +1216,17 @@ fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>) {
                     }
                 }
             }
+            Op::Running(r) => {
+                15u8.hash(h);
+                dumped(h, &|w| r.win.dump(w));
+                nodes(h, v, r.win.tlist);
+                for f in r.win.functions.iter() {
+                    node(h, v, f.node);
+                }
+                for k in r.part.keys.iter() {
+                    (k.resno, k.opno, k.kind as u8).hash(h);
+                }
+            }
             Op::SetOp(d) => {
                 7u8.hash(h);
                 dumped(h, &|w| d.dump(w));

@@ -153,6 +153,7 @@ pub use crate::rerun::spool::seal::SPOOL_SEAL;
 pub use crate::ops::agg::cascade::GSETS_CASCADE;
 pub use crate::ops::ctescan::wholefill::CTE_WHOLEFILL;
 pub use crate::face::partfill::WIN_PARTFILL;
+pub use crate::ops::window::running::WIN_RUNNING;
 pub use crate::ops::hashjoin::strategies::dedup::JOIN_DEDUP;
 pub use crate::rep::varlena::substr_ascii::TEXT_SUBSTR_ASCII;
 pub use crate::ops::hashjoin::strategies::payload_fp::{JOIN_DRAIN_FP, JOIN_PAYLOAD_FP};
@@ -200,6 +201,7 @@ pub const STRATEGIES: &[Strategy] = &[
     WIN_PARTFILL,
     MASK_ROWS,
     TWOPASS_COUNT,
+    WIN_RUNNING,
 ];
 
 /// Declares strategies beside their mechanism: `NAME = bit, "dotted.name", Premise;`, each with its doc; the bit is the

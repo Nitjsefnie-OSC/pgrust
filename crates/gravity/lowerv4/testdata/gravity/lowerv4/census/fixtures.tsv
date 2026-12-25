@@ -704,7 +704,7 @@ regress-032	end.sink,expr.core,rep.varlena.datum,rep.word.datum,src.index,step.p
 regress-033	end.sink,expr.core,rep.word.datum,src.index,step.limit,step.project	heap
 regress-034	end.sink,expr.core,rep.word.datum,rep.word.order,runs.incremental,runs.topk_rows,src.index,step.limit,step.project	heap
 regress-035	class.word,end.sink,expr.core,keyed.emit_group,keyed.hashagg,rep.varlena.datum,rep.varlena.hash,rep.varlena.order,rep.word.datum,rep.word.hash,rep.word.order,runs.group,runs.incremental,runs.mergeappend,runs.sort,runs.topk_rows,src.heap,src.index_only,step.limit,step.project	count,fp_sortkey,heap,seq
-regress-036	end.sink,expr.core,rep.word.datum,rep.word.order,runs.sort,src.heap,step.project,window.agg	heap,lane_key,seq
+regress-036	end.sink,expr.core,rep.word.datum,rep.word.hash,rep.word.order,runs.sort,src.heap,step.project,window.agg	heap,lane_key,seq
 regress-037	end.sink,expr.core,rep.word.datum,rep.word.order,src.index,step.limit,step.project,window.agg	heap
 regress-038	end.sink,expr.core,nest.loop,nest.param,rep.varlena.datum,rep.word.datum,src.index,step.project	heap
 regress-039	end.sink,expr.core,nest.loop,nest.param,rep.varlena.datum,rep.word.datum,src.index,step.project	heap

@@ -1,6 +1,7 @@
 //! The effects home's merge file: the raise-free and quiet readings MergeAppend's admission asks
 //! (ops/append/merge_admit.rs: D449, D1417, V4R-465; D2884: the window readings `tie_shown` asks) and merge.join's inner and outer walks ask (ops/mergejoin
 //! markable.rs, lazy_outer.rs, fed_first.rs, nest_inner.rs: D1236 / D3634; `may_act`, `user_sort` and `raise_only` live here).
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::catalog::typefacts::FIRST_NORMAL_OID;
 use gravity_decompose::ops::shared::append::AppendDesc;
@@ -138,7 +139,7 @@ fn pipe_given(gx: &Gx<'_, '_>, p: &PipelineNode<'_>, upto: usize, feeds: &mut Pg
         // on no input (row_number, rank, dense_rank: types_core quiet `window_quiet`) with no FILTER, its partition and
         // order equalities raising on none (`eq_raise_free`), no run condition and no frame offset, nothing VOLATILE: PG's
         // WindowAgg compares each row's keys with its predecessor's and counts
-        Op::Window(w) => {
+        Op::Window(w) | Op::Running(RunningDesc { win: w, .. }) => {
             let rank = |f: &gravity_decompose::ops::window::WinFn<'_>| types_core::quiet::window_quiet(f.func.winfnoid, f.func.args.len()) && f.func.aggfilter.is_none();
             let offsets = w.plan.startOffset.is_none() && w.plan.endOffset.is_none();
             !w.volatile_args && !w.volatile_proj && w.run_condition.is_nil() && offsets && w.functions.iter().all(rank) && w.partition.iter().chain(w.order.iter()).all(|key| crate::effects::eq_raise_free(gx, key.opno))

@@ -13,6 +13,7 @@
 //! Fp128 (face/keyimg.rs). A parallel or union pipeline refuses by Shape (serial only). Owner M3-GROUPED. Budget 160 lines.
 use gravity_abi::status::{unsupported, UNSUPPORTED_SHAPE};
 use gravity_decompose::catalog::typefacts::{self, KeyColl, TypeFacts};
+use gravity_decompose::ops::TieDesc;
 use gravity_decompose::Op;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
@@ -60,13 +61,20 @@ struct OtherEq {
     copy: Option<(i32, u16)>,
 }
 
-struct FirstOfRun<'g> {
+/// The keys of an ordered input's runs beside the last row's (`same`): the first-of-run step's, a window's partition
+/// (ops/window/running.rs).
+pub(crate) struct RunKeys<'g> {
     keys: PgVec<'g, Key>,
-    /// Set once a row has passed.
+    /// Set once a row has been stored.
     seen: i32,
     node: i32,
     mcx: Mcx<'g>,
 }
+
+/// A row's images and NULL flags, one per key.
+pub(crate) type Images<'g> = PgVec<'g, ([Option<Value>; 2], Value)>;
+
+struct FirstOfRun<'g>(RunKeys<'g>);
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
     let mcx = px.mcx();
@@ -76,6 +84,13 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     if p.desc.is_eligible() || px.union_of(k, j).is_some() {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy("run.pergroup: DISTINCT ON in a parallel or union pipeline (serial only)") });
     }
+    let run = run_keys(px, k, j, node, t);
+    mcx::pg_box_dyn!(mcx, FirstOfRun(run) => dyn StepMech + 'g)
+}
+
+/// The run keys `t` of op `j` of pipeline `k`, their frame words among the step's (`i` 0 up).
+pub(crate) fn run_keys<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, node: i32, t: &TieDesc) -> RunKeys<'g> {
+    let mcx = px.mcx();
     let mut keys = mcx::reserved_in(t.keys.len(), mcx);
     for (n, key) in t.keys.iter().enumerate() {
         // the key's hash arm by its type, as props/ops.rs names it (D1517: any built arm; a word image only as the type's `=`)
@@ -119,7 +134,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         keys.push_in(Key { resno: key.resno, tf, coll, img: [word(i), word(i + 1)], null: word(i + 2), eq });
     }
     let seen = px.frame_word(WordKey::Open { face: Face::Step, k, j: crate::frame::px::key_j(j), i: 0 }) as i32 * 8;
-    mcx::pg_box_dyn!(mcx, FirstOfRun { keys, seen, node, mcx } => dyn StepMech + 'g)
+    RunKeys { keys, seen, node, mcx }
 }
 
 /// `OtherEq::copy`'s frame words: keyed apart from the keys' own words (`j`'s bit 55, the key's index from bit 40).
@@ -147,7 +162,7 @@ fn other_eq(px: &Px<'_, '_>, node: i32, op: u32, tf: &TypeFacts, coll: u32) -> u
     id as u64 | (coll as u64) << 32
 }
 
-impl<'g> FirstOfRun<'g> {
+impl<'g> RunKeys<'g> {
     /// `same` (a row has passed and every image key matches) and, last key first as ExecBuildGroupingEqual, each `other_eq`
     /// key through its `=`: called only while the row may still be in the run and neither key is NULL (two NULLs are equal,
     /// a NULL and a value differ); a NULL result is not equal, a raise leaves through `l_raise`.
@@ -182,15 +197,15 @@ impl<'g> FirstOfRun<'g> {
         same
     }
 
-    fn words(&self, env: &Env) -> Value {
+    pub(crate) fn words(&self, env: &Env) -> Value {
         match env.words {
             Some(w) => w,
-            None => crate::refuse!(self.node, Reason::Bug { payload: "DISTINCT ON without the frame words" }),
+            None => crate::refuse!(self.node, Reason::Bug { payload: "a run of equal keys without the frame words" }),
         }
     }
 
     /// The row's key images and NULL flags: `(words, null)` per key; a key whose image is not exact refuses.
-    fn keys(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals) -> PgVec<'g, ([Option<Value>; 2], Value)> {
+    pub(crate) fn images(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals) -> Images<'g> {
         let mut cx = env.lx(b, self.node);
         let mut out = mcx::reserved_in(self.keys.len(), self.mcx);
         for t in self.keys.iter() {
@@ -215,10 +230,8 @@ impl<'g> FirstOfRun<'g> {
         env.memo = cx.memo;
         out
     }
-}
 
-impl<'g> StepMech for FirstOfRun<'g> {
-    fn open_words(&self, w: &mut OpenWords) {
+    pub(crate) fn declare(&self, w: &mut OpenWords) {
         let mut all = mcx::pg_vec![in self.mcx; ("first-of-run seen", self.seen)];
         for t in self.keys.iter() {
             all.extend_in([("first-of-run image", t.img[0]), ("first-of-run image", t.img[1]), ("first-of-run null", t.null)]);
@@ -231,9 +244,9 @@ impl<'g> StepMech for FirstOfRun<'g> {
         }
     }
 
-    fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
+    /// A row has been stored and every key of the row equals its.
+    pub(crate) fn same(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, keys: &Images<'g>) -> Value {
         let st = self.words(env);
-        let keys = self.keys(b, env, row);
         let seen = b.load(Type::I64, st, self.seen);
         let mut same = b.icmp(IntCond::Ne, seen, env.zero);
         for (t, (w, null)) in self.keys.iter().zip(keys.iter()).filter(|(t, _)| t.eq.is_none()) {
@@ -256,32 +269,48 @@ impl<'g> StepMech for FirstOfRun<'g> {
             let k_eq = b.int_bin(IntBinOp::Or, both_null, valeq);
             same = b.int_bin(IntBinOp::And, same, k_eq);
         }
-        same = self.other_same(b, env, &keys[..], same);
-        let types: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(self.mcx);
+        self.other_same(b, env, &keys[..], same)
+    }
+
+    /// The row whose images are `keys` as the last one.
+    pub(crate) fn store(&self, b: &mut FunctionBuilder<'_>, st: Value, one: Value, keys: &Images<'g>) {
+        for (t, (w, null)) in self.keys.iter().zip(keys.iter()) {
+            match t.eq.and_then(|e| e.copy) {
+                Some((off, n)) => copy_key(b, st, off, n, w[0], *null),
+                None => {
+                    for (i, v) in w.iter().enumerate() {
+                        if let Some(v) = v {
+                            b.store(st, t.img[i], *v);
+                        }
+                    }
+                }
+            }
+            let nw = b.conv(gravity_ir::ConvOp::Zext, Type::I64, *null);
+            b.store(st, t.null, nw);
+        }
+        b.store(st, self.seen, one);
+    }
+}
+
+impl<'g> StepMech for FirstOfRun<'g> {
+    fn open_words(&self, w: &mut OpenWords) {
+        self.0.declare(w);
+    }
+
+    fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
+        let run = &self.0;
+        let st = run.words(env);
+        let keys = run.images(b, env, row);
+        let same = run.same(b, env, &keys);
+        let types: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(run.mcx);
         let (l_cont, l_drop, l_pass) = (b.create_block(&types[..]), b.create_block(&[]), b.create_block(&[]));
         b.cond_br(same, (l_drop, &[]), (l_pass, &[]));
         b.switch_to(l_drop);
         b.br(l_cont, &row.carry.params());
         b.switch_to(l_pass);
         let one = env.one;
-        let store = |b: &mut FunctionBuilder<'_>| {
-            for (t, (w, null)) in self.keys.iter().zip(keys.iter()) {
-                match t.eq.and_then(|e| e.copy) {
-                    Some((off, n)) => copy_key(b, st, off, n, w[0], *null),
-                    None => {
-                        for (i, v) in w.iter().enumerate() {
-                            if let Some(v) = v {
-                                b.store(st, t.img[i], *v);
-                            }
-                        }
-                    }
-                }
-                let nw = b.conv(gravity_ir::ConvOp::Zext, Type::I64, *null);
-                b.store(st, t.null, nw);
-            }
-            b.store(st, self.seen, one);
-        };
-        let c2 = through(b, env, row, next, &store, self.mcx);
+        let store = |b: &mut FunctionBuilder<'_>| run.store(b, st, one, &keys);
+        let c2 = through(b, env, row, next, &store, run.mcx);
         store(b);
         b.br(l_cont, &c2.params());
         b.switch_to(l_cont);
@@ -308,7 +337,7 @@ fn copy_key(b: &mut FunctionBuilder<'_>, st: Value, off: i32, n: u16, datum: Opt
 /// frame.carry's `through` (D357), for a step outside M1: `next` for a passed row, `store` once the row is through. A
 /// stop inside `next` past the row stores; one at the row stores nothing (the resume re-enters it); any other cursor
 /// leaves with UNSUPPORTED_SHAPE, never a lost or doubled row.
-fn through<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>, store: &dyn Fn(&mut FunctionBuilder<'_>), mcx: Mcx<'_>) -> Carry<'e> {
+pub(crate) fn through<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>, store: &dyn Fn(&mut FunctionBuilder<'_>), mcx: Mcx<'_>) -> Carry<'e> {
     let l_seen = b.create_block(&[Type::I64, Type::I64, Type::I64]);
     b.mark_cold(l_seen);
     let stop_in = core::mem::replace(&mut env.x.l_stop_in, l_seen);

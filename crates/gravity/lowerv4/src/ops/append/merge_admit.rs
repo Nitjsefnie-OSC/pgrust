@@ -487,7 +487,7 @@ fn tie_reads_pg(gx: &Gx<'_, '_>, m: &Merge<'_>) -> bool {
 /// condition (a LIMIT, a run condition, a join whose other side may end first, a one-time gate, ...).
 fn halts(ops: &[Op<'_>]) -> bool {
     !ops.iter().all(|op| match op {
-        Op::Filter(_) | Op::Project(_) | Op::FirstOfRun(_) | Op::GroupRun(_) | Op::Srf(_) | Op::SubPlan(_) | Op::Sort(_) => true,
+        Op::Filter(_) | Op::Project(_) | Op::FirstOfRun(_) | Op::GroupRun(_) | Op::Srf(_) | Op::SubPlan(_) | Op::Sort(_) | Op::Running(_) => true,
         Op::Window(d) => d.run_condition.is_nil(),
         _ => false,
     })

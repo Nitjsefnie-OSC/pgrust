@@ -1,6 +1,6 @@
 -- regress-full-window-024
 -- SELECT sum(salary), row_number() OVER (ORDER BY depname), sum(sum(salary)) OVER (ORDER BY depname DESC) FROM empsalary GROUP BY depname;
-graph pipelines=6 breakers=5 init_plans=0 root=p5
+graph pipelines=5 breakers=4 init_plans=0 root=p4
 p0 node=5 eligible rows=1070 end=breaker(slot=0 HashAgg)
   desc owner=none/0 words=dense_lo@1,dense_hi@2,bits@3,order@4/5
   nodes n5@0 n4@1^
@@ -30,25 +30,20 @@ p3 node=2 serial site=-1 reason=NoDrivingSite end=breaker(slot=1 Sort)
   project (1=outer.1, 2=outer.2, 3=outer.3)
   sort keys=1+:Fp128@100 form=runs
   outs 1=vl:life/breaker 2=w8:val 3=vl:life/breaker
-p4 node=1 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 Materialize)
+p4 node=1 serial site=0 reason=SortedSource end=sink
   desc consumes=slot1@p3
-  nodes n1@0 n0@1^
+  nodes n1@0 n0@1
   source breaker slot=1
   project (1=outer.1, 2=outer.2, 3=outer.3)
-  outs 1=vl:life/breaker 2=w8:val 3=vl:life/breaker
-p5 node=0 serial site=-1 reason=NoDrivingSite end=sink
-  desc consumes=slot0@p4
-  nodes n0@0
-  source breaker slot=0
   window ref=1 top partition= order=1=98:Fp128 frame=Rows unbounded-preceding..current-row
-    fn resno=2 RowNumber cursor=row,partition, win3100()
+    fn resno=2 RowNumber cursor=row,partition, win3100() running over=sort
   project (1=outer.2, 2=outer.4, 3=outer.3, 4j=outer.1)
+  outs 1=vl:life/breaker 2=w8:val 3=vl:life/breaker
   outs 1=w8:val 2=w8:val 3=vl:life/breaker 4=vl:life/breaker
 breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=p0 layout=[Fp128,Fp128]->[SumI64@16,MinCode@24,Count@32]+valid 48B
 breaker slot=1 kind=Sort budget=Share spill=Runs producer=p1 layout=[Fp128,Fp128]->[Count@16] 24B order=1-n
 breaker slot=0 kind=Materialize budget=Share spill=Runs producer=p2 layout=[]->[Count@0] 8B order=1-n
 breaker slot=1 kind=Sort budget=Share spill=Runs producer=p3 layout=[Fp128,Fp128]->[Count@16] 24B order=1+
-breaker slot=0 kind=Materialize budget=Share spill=Runs producer=p4 layout=[]->[Count@0] 8B order=1+
 group slot=0 producer=p0 node=4 form=Hashed hints=[] layout=[Fp128,Fp128]->[SumI64@16,MinCode@24,Count@32]+valid 48B
   key 0 word=0 resno=1 kind=Fp128 attno=1 type=1043 rep=1 expr=v1.1
   agg aggno=0 fn=2108 reg=SumInt slot=0 count_slot=- final=Identity class=SumI64 trans=Abi(SumI64) mods=[] expr=agg2108(1=outer.3)

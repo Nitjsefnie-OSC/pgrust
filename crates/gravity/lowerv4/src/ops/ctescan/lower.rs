@@ -57,6 +57,7 @@
 use core::cell::Cell as Once;
 
 use gravity_abi::breaker::BreakerKind;
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::ops::shared::append::AppendDesc;
 use gravity_decompose::effects::Licence;
 use gravity_decompose::graph::InitPlan;
@@ -951,7 +952,7 @@ fn batches(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<Licence> {
         && p.ops.iter().all(|op| match op {
             Op::Filter(n) | Op::Gate(n) => still(*n),
             Op::Project(l) => l.iter().all(still),
-            Op::Window(w) => crate::effects::window_still(w, &still),
+            Op::Window(w) | Op::Running(RunningDesc { win: w, .. }) => crate::effects::window_still(w, &still),
             _ => false,
         });
     let finals = || fed(gx, k).into_iter().filter(|&q| q != k).all(|q| gx.group_at(q).is_none_or(|g| g.aggs.iter().all(|a| crate::effects::builtin_plain_agg(a.node))));

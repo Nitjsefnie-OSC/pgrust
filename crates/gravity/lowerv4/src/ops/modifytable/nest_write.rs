@@ -27,6 +27,7 @@
 //! end's state across the probe's resume (D2194 / D2147 / D2201, fixed; the guard stayed while D2325 was open).
 //! D3508: or an UPDATE / DELETE, or a MERGE of WHEN MATCHED actions only, whose nest's outer is a settled UNION ALL and
 //! whose inner is the target's index scan (`union_outer`): the recheck runs the union's members again.
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::expr::{through_relabel, walk};
 use gravity_decompose::catalog::expr_type::{collation_of, type_of};
 use gravity_decompose::effects::{licence, Departure, Effects};
@@ -811,7 +812,7 @@ pub(crate) fn loose(gx: &Gx<'_, '_>, k: usize, ik: usize, w: &WriteDesc<'_>, m: 
         // their own collations only (an indeterminate one refuses by D1292 at the decode, decompose ops/window.rs) and
         // evaluates its functions' arguments and FILTER and its run condition; its qual and projection follow as a Filter
         // and a Project, read above
-        Op::Window(d) => d.functions.iter().any(|f| one(f.node)) || list(d.run_condition),
+        Op::Window(d) | Op::Running(RunningDesc { win: d, .. }) => d.functions.iter().any(|f| one(f.node)) || list(d.run_condition),
         // D1933 ACTION-SUB: a SubPlan step only a MERGE action reads (merge/admit.rs `action_sub`) evaluates its
         // test and arguments (its plan's pipelines and nested inner are walked as any other)
         Op::SubPlan(d) if crate::ops::modifytable::merge::admit::action_sub(o, w) => d.test.is_some_and(one) || list(d.args),

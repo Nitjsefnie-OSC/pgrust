@@ -165,6 +165,42 @@ pub(crate) fn whole_read(b: &Builder<'_, '_>, id: i32) -> bool {
     b.stmt.planTree.and_then(|r| go(r, id)).unwrap_or(false)
 }
 
+/// How far PostgreSQL reads plan node `read_out` names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReadOut {
+    /// To its end before the statement's reader sees a row of it: a node above reads all of its input before its first row.
+    First,
+    /// To its end when the statement is.
+    Whole,
+    /// Perhaps not to its end.
+    Part,
+}
+
+/// `whole_read` with the nodes a window sits under: a window with no run condition, a hash join's outer side and its
+/// build, in a CTE's or SubPlan's plan too where a node of that plan reads it whole first.
+pub(crate) fn read_out(b: &Builder<'_, '_>, id: i32) -> ReadOut {
+    use crate::ops::shared::agg::{AGG_HASHED, AGG_PLAIN};
+    fn go(n: Node<'_>, id: i32) -> Option<ReadOut> {
+        crate::walk::stack_check(); // D3748
+        if n.as_plan()?.plan_node_id == id {
+            return Some(ReadOut::Whole);
+        }
+        let (found, outer) = below(n, |c| go(c, id))?;
+        let first = n.as_sort().is_some() || n.as_hash().is_some() || n.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN || a.aggstrategy == AGG_HASHED);
+        let all = reads_whole(n) || n.as_window_agg().is_some_and(|w| w.runCondition.is_nil()) || n.as_hash_join().is_some() && outer;
+        Some(match found {
+            ReadOut::Whole if first => ReadOut::First,
+            ReadOut::Whole if !all => ReadOut::Part,
+            f => f,
+        })
+    }
+    if let Some(r) = b.stmt.planTree.and_then(|r| go(r, id)) {
+        return r;
+    }
+    let sub = b.stmt.subplans.iter().flatten().find_map(|r| go(r, id));
+    sub.filter(|&r| r == ReadOut::First).unwrap_or(ReadOut::Part)
+}
+
 /// `whole_read`'s nodes: each reads its whole input before its own end.
 pub(crate) fn reads_whole(n: Node<'_>) -> bool {
     n.as_result().is_some_and(|r| r.resconstantqual.is_none())

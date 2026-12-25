@@ -98,6 +98,8 @@ crate::hook_variants! {
         PartFill = Strategy(WIN_PARTFILL),
         /// (d) a bounded run per group (DISTINCT ON, LIMIT per group, LATERAL top-N).
         PerGroup = Strategy(RUN_PERGROUP),
+        /// (d) a window over the last row alone, no partition kept.
+        Running = Strategy(WIN_RUNNING),
         /// (d) the per-partition top-N from a window's run condition (rank / row_number <= N).
         TopN = Strategy(WIN_TOPN),
         /// (e) a producer-fed key plus row-index lane, a one-word null image and a short-key tie.

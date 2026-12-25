@@ -1171,7 +1171,7 @@ fn distinct(gx: &Gx<'_, '_>, k: usize, mut pos: usize, mut a: i16, depth: u8) ->
     let drops = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Lock(_)) || crate::frame::iface::holds_limit(core::slice::from_ref(o));
     let mut scan = false;
     loop {
-        let Some(i) = p.ops[..pos].iter().rposition(|o| !drops(o) && !matches!(o, Op::Window(_) | Op::Sort(_))) else { break };
+        let Some(i) = p.ops[..pos].iter().rposition(|o| !drops(o) && !matches!(o, Op::Window(_) | Op::Running(_) | Op::Sort(_))) else { break };
         let Op::Project(l) = &p.ops[i] else { return false };
         let Some(v) = l.iter().filter_map(|n| n.as_target_entry()).find(|te| te.resno == a).and_then(|te| bare_var(te.expr)).filter(|v| v.varlevelsup == 0) else { return false };
         match v.varno {

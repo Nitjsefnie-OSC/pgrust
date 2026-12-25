@@ -30,8 +30,6 @@ pub struct StmtTriggers {
     modified: Option<ModifiedCols>,
     capture: Option<TransitionCaptureState>,
     oc_capture: Option<TransitionCaptureState>,
-    /// MOVE: the statement is a MERGE (its moved rows are no UPDATE's in the transition tables: `merge`)
-    merge: bool,
     fmgr: TriggerFmgrCache,
     when: TriggerWhenCache<'static>,
     scratch: NodeScratch,
@@ -118,7 +116,7 @@ impl StmtTriggers {
         if !wants(desc, ops) && capture.is_none() && oc_capture.is_none() {
             return Ok(None);
         }
-        let mut s = StmtTriggers { relid: heap.rd_id, desc: Rc::clone(desc), ops, modified, capture, oc_capture, merge: cmd == Cmd::Merge, fmgr: TriggerFmgrCache::default(), when: TriggerWhenCache::default(), scratch: NodeScratch::new("GravityTriggerStmt") };
+        let mut s = StmtTriggers { relid: heap.rd_id, desc: Rc::clone(desc), ops, modified, capture, oc_capture, fmgr: TriggerFmgrCache::default(), when: TriggerWhenCache::default(), scratch: NodeScratch::new("GravityTriggerStmt") };
         if ops.0 {
             s.before(heap, TRIGGER_TYPE_INSERT, TRIGGER_EVENT_INSERT)?;
         }
@@ -136,13 +134,6 @@ impl StmtTriggers {
     /// The capture the row's AR twin takes: the conflict arm's UPDATE has its own (`mt_oc_transition_capture`).
     pub fn capture(&self, conflict_update: bool) -> Option<&TransitionCaptureState> {
         if conflict_update { self.oc_capture.as_ref() } else { self.capture.as_ref() }
-    }
-
-    /// MOVE: a MERGE's row moved across partitions is captured as a DELETE's old row and an INSERT's new row,
-    /// never as an UPDATE's: PostgreSQL 18.6's ExecDelete / ExecInsert take the UPDATE capture only when
-    /// `mtstate->operation == CMD_UPDATE`.
-    pub fn merge(&self) -> bool {
-        self.merge
     }
 
     pub fn captures(&self) -> bool {

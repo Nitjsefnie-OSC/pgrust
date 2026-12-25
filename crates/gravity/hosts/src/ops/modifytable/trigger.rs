@@ -226,7 +226,7 @@ impl TriggerHost {
 
     /// ExecDeleteEpilogue for a moved row (changingPart): the old row into the UPDATE's OLD transition table (old-only
     /// ExecARUpdateTriggers), then the AFTER ROW DELETE triggers as the source half of a move (cloned PK RI triggers
-    /// skipped: the root's event is the foreign-key leg's), without the capture when it filed the row.
+    /// skipped: the root's event is the foreign-key leg's), without the capture.
     pub fn after_delete_moved(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>, root: Option<&Relation<'static>>, old: ItemPointerData) -> PgResult<()> {
         if !self.after {
             return Ok(());
@@ -234,14 +234,14 @@ impl TriggerHost {
         let desc = self.desc.clone();
         let stmt = self.stmt.as_ref().map(|s| s.borrow());
         let capture = stmt.as_deref().and_then(|s| s.capture(false));
-        // MOVE: under a MERGE the old row is the DELETE's (ExecDelete's UPDATE capture is CMD_UPDATE's alone)
-        let moved = capture.filter(|c| c.tcs_update_old_table && !stmt.as_deref().is_some_and(StmtTriggers::merge));
+        // a moved row is never the DELETE's, a MERGE's neither (PostgreSQL 84b3606)
+        let moved = capture.filter(|c| c.tcs_update_old_table);
         let conv = Self::conv(&self.to_root, heap, root);
         let mut when = TriggerWhenEval { mcx: self.scratch.mcx(), cache: &mut self.when, modified_cols: None };
         if moved.is_some() {
             trigger::ExecARUpdateTriggers(mcx, heap, desc.as_ref(), None, None, Some(old), None, &[], moved, Some(&mut when), false, conv.as_ref(), None, None)?;
         }
-        trigger::ExecARDeleteTriggers(mcx, heap, desc.as_ref(), old, if moved.is_some() { None } else { capture }, Some(&mut when), true, conv.as_ref())
+        trigger::ExecARDeleteTriggers(mcx, heap, desc.as_ref(), old, None, Some(&mut when), true, conv.as_ref())
     }
 
     /// ExecInsert's AFTER ROW half for a moved row (the INSERT half of a cross-partition UPDATE): the new row into the
@@ -253,14 +253,14 @@ impl TriggerHost {
         let desc = self.desc.clone();
         let stmt = self.stmt.as_ref().map(|s| s.borrow());
         let capture = stmt.as_deref().and_then(|s| s.capture(false));
-        // MOVE: under a MERGE the new row is the INSERT's (ExecInsert's UPDATE capture is CMD_UPDATE's alone)
-        let moved = capture.filter(|c| c.tcs_update_new_table && !stmt.as_deref().is_some_and(StmtTriggers::merge));
+        // a moved row is never the INSERT's, a MERGE's neither (PostgreSQL 84b3606)
+        let moved = capture.filter(|c| c.tcs_update_new_table);
         let conv = Self::conv(&self.to_root, heap, root);
         let mut when = TriggerWhenEval { mcx: self.scratch.mcx(), cache: &mut self.when, modified_cols: None };
         if moved.is_some() {
             trigger::ExecARUpdateTriggers(mcx, heap, desc.as_ref(), None, None, None, Some(tid), &[], moved, Some(&mut when), false, None, conv.as_ref(), None)?;
         }
-        trigger::ExecARInsertTriggers(mcx, heap, desc.as_ref(), tid, recheck, if moved.is_some() { None } else { capture }, Some(&mut when), conv.as_ref())
+        trigger::ExecARInsertTriggers(mcx, heap, desc.as_ref(), tid, recheck, None, Some(&mut when), conv.as_ref())
     }
 
     fn when_on_insert(&self) -> bool {

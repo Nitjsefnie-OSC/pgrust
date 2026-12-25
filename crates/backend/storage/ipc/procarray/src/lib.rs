@@ -313,8 +313,9 @@ pub fn ProcArrayInstallImportedXmin(
     let my_procno = MyProc().expect("ProcArrayInstallImportedXmin without MyProc");
     let me = GetPGProcByNumber(my_procno);
 
-    // Get lock so source xact can't end while we're doing this
-    LWLockAcquire(ProcArrayLock(), LW_SHARED, my_procno)?;
+    // Exclusive: beside a shared holder ComputeXidHorizons could miss the xmin
+    // in both the source proc and our own.
+    LWLockAcquire(ProcArrayLock(), LW_EXCLUSIVE, my_procno)?;
 
     // Find the PGPROC entry of the source transaction. (This could use
     // GetPGProcByNumber(), unless it's a prepared xact.  But this isn't

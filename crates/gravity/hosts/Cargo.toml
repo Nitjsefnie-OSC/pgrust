@@ -54,6 +54,7 @@ heapam = { path = "../../backend/access/heap/heapam" }
 tidbitmap = { path = "../../backend/nodes/tidbitmap" }
 tablesample = { path = "../../backend/access/tablesample/tablesample" }
 adt_float = { path = "../../backend/utils/adt/float" }
+orderedsetaggs = { path = "../../backend/utils/adt/orderedsetaggs" }
 pg_prng = { path = "../../common/pg_prng" }
 execmain_seams = { path = "../../backend/executor/execmain_seams" }
 matview_seams = { path = "../../backend/commands/matview_seams" }

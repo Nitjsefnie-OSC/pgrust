@@ -382,6 +382,20 @@ pub fn fc_ordered_set_transition(
     Ok(Datum::from_usize(st as *mut OsaGroupState as usize))
 }
 
+/// `fc_ordered_set_transition` over a state it opened, without the call: one more row's input.
+/// # Safety
+/// `state` is what `fc_ordered_set_transition` returned for the group, its aggcontext not reset since.
+#[inline]
+pub unsafe fn ordered_set_put(state: Datum, v: Datum, isnull: bool) -> PgResult<()> {
+    // SAFETY: caller contract; the state's one access while a transition runs.
+    let st = unsafe { &mut *(state.as_usize() as *mut OsaGroupState) };
+    if !isnull {
+        st.sort.as_mut().expect("live sortstate").putdatum(v, false)?;
+        st.number_of_rows += 1;
+    }
+    Ok(())
+}
+
 pub fn fc_ordered_set_transition_multi(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,

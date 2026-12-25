@@ -8371,6 +8371,7 @@ dependencies = [
  "nodenamedtuplestorescan",
  "nodetablefuncscan",
  "objectaccess",
+ "orderedsetaggs",
  "pagegive",
  "pagepool",
  "pairingheap",

@@ -1,9 +1,10 @@
 //! A bulk INSERT's entries of its plain indexes, held back and put in many at a time in each index's order
 //! (`nbtree::btinsert_batch`): a leaf is found once for every entry that falls on it, where an entry a row finds its own.
-//! Only an index whose entries nothing can miss or fail on before the statement's end: a btree that is not unique, over
-//! by-value columns, in a statement whose rows call nothing that could read the table (`WritePlan::defer`, no BEFORE ROW
-//! trigger, no CHECK). The entries go in when `ROOM` is full and at the statement's end, before any AFTER trigger
-//! (`trigger_stmt::put_later`).
+//! Only an index whose entries nothing can miss before the statement's end: a btree over by-value columns, in a statement
+//! whose rows call nothing that could read the table (`WritePlan::defer`, no BEFORE ROW trigger, no CHECK). The entries go
+//! in when `ROOM` is full and at the statement's end, before any AFTER trigger (`trigger_stmt::put_later`). One unique
+//! index of a relation is held back too: its conflicts are found as its entries go in, the first row's is reported, and a
+//! later row's error waits for it (`trigger_stmt::earlier_conflict`).
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -13,71 +14,110 @@ use types_rel::Relation;
 use types_relscan::IndexAmKind;
 use types_storage::lock::{NoLock, RowExclusiveLock};
 use types_tuple::itemptr::{ItemPointerData, ItemPointerGetBlockNumber, ItemPointerGetOffsetNumber};
+use types_tuple::HeapTupleData;
 
+use crate::ops::modifytable::trigger_stmt::{later, Held};
 use crate::scratch::NodeScratch;
 
 /// Words an index holds back at most: 4 MiB.
 const ROOM: usize = 1 << 19;
+/// The entries held at most: as many rows as the last word counts for a unique index, less those rows_later.rs brings after.
+const ROWS: usize = (1 << 17) - 1024;
+/// The most columns of an index held back whose NULLs the last word has bits for; more take part only as NOT NULL columns.
+const NULLS: usize = 4;
 /// The most columns of an index held back.
-const COLUMNS: usize = 4;
+const COLUMNS: usize = 12;
 const SIGN: u64 = 1 << 63;
 const INDOPTION_DESC: i16 = 1;
 const INDOPTION_NULLS_FIRST: i16 = 2;
 
 /// One index's entries: a word a column, its unsigned order the index's (any order inserts right, this one fast), then
-/// the heap TID above a bit a NULL column.
+/// (from the top) a unique index's row by its place among those held, the heap TID in 32 and 11 bits, a bit a NULL column.
 pub(crate) struct Later {
     heap: types_core::Oid,
     index: types_core::Oid,
     /// What a column's datum is XORed with, and a NULL's word.
     columns: Vec<(u64, u64)>,
     words: Vec<u64>,
+    unique: bool,
+    /// The last entries, whose rows are not in the heap yet (rows_later.rs).
+    waiting: usize,
 }
 
 impl Later {
-    /// The holder of `index`'s entries, filed for the statement's end; `None`: this index takes each entry as it comes.
-    pub(crate) fn hold(heap: &Relation<'_>, index: &Relation<'_>) -> Option<Rc<RefCell<Later>>> {
+    /// The holder of `index`'s entries, filed for the statement's end; `None`: this index takes each entry as it comes, as a
+    /// unique one does unless `unique`.
+    pub(crate) fn hold(heap: &Relation<'_>, index: &Relation<'_>, unique: bool) -> Option<Rc<RefCell<Later>>> {
         let form = index.rd_index.as_ref()?;
         let n = form.indnatts as usize;
-        let plain = IndexAmKind::from_relam(index.rd_rel.relam) == IndexAmKind::Btree && !form.indisunique && !form.indisexclusion && !form.has_indpred && form.indexprs_src.is_none();
-        if !plain || n > COLUMNS || n != form.indnkeyatts as usize || !(0..n).all(|c| index.rd_att.compact_attr(c).attbyval) {
+        let plain = IndexAmKind::from_relam(index.rd_rel.relam) == IndexAmKind::Btree && (!form.indisunique || unique && form.indimmediate && !form.indnullsnotdistinct) && !form.indisexclusion && !form.has_indpred && form.indexprs_src.is_none();
+        let whole = || form.indkey.iter().take(n).all(|&a| heap.rd_att.attr(a as usize - 1).attnotnull);
+        if !plain || n > COLUMNS || n != form.indnkeyatts as usize || !(0..n).all(|c| index.rd_att.compact_attr(c).attbyval) || n > NULLS && !whole() {
             return None;
         }
         let columns = index.rd_indoption.iter().take(n).map(|&o| (if o & INDOPTION_DESC != 0 { !SIGN } else { SIGN }, if o & INDOPTION_NULLS_FIRST != 0 { 0 } else { u64::MAX })).collect(); // alloc: Exec
-        let l = Rc::new(RefCell::new(Later { heap: heap.rd_id, index: index.rd_id, columns, words: Vec::new() })); // alloc: Exec
-        crate::ops::modifytable::trigger_stmt::later(&l).then_some(l)
+        let l = Rc::new(RefCell::new(Later { heap: heap.rd_id, index: index.rd_id, columns, words: Vec::new(), unique: form.indisunique, waiting: 0 })); // alloc: Exec
+        later(Held::Entries(Rc::clone(&l))).then_some(l)
     }
 
-    /// One entry; `true`: the holder is full.
-    pub(crate) fn push(&mut self, keys: &[Datum], nulls: &[bool], tid: &ItemPointerData) -> bool {
-        let mut mask = 0;
+    pub(crate) fn is_unique(&self) -> bool {
+        self.unique
+    }
+
+    fn len(&self) -> usize {
+        self.words.len() / (self.columns.len() + 1)
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.words.len() + self.columns.len() >= ROOM || self.len() >= ROWS
+    }
+
+    /// One entry, without a TID for a row still to be placed; `true`: the holder is full and every row is in the heap.
+    pub(crate) fn push(&mut self, keys: &[Datum], nulls: &[bool], tid: Option<&ItemPointerData>) -> bool {
+        let row = if self.unique { self.len() as u64 } else { 0 };
+        let mut last = row << 47 | tid.map_or(0, place);
         for (c, &(flip, null)) in self.columns.iter().enumerate() {
-            mask |= (nulls[c] as u64) << c;
+            last |= (nulls[c] as u64) << c;
             self.words.push(if nulls[c] { null } else { keys[c].as_u64() ^ flip }); // alloc: Exec
         }
-        self.words.push((ItemPointerGetBlockNumber(tid) as u64) << 32 | (ItemPointerGetOffsetNumber(tid) as u64) << 16 | mask); // alloc: Exec
-        self.words.len() + self.columns.len() >= ROOM
+        self.words.push(last); // alloc: Exec
+        self.waiting += tid.is_none() as usize;
+        tid.is_some() && self.is_full()
+    }
+
+    /// The places of the rows waiting, in their order; none: they are not to be had, and their entries go.
+    pub(crate) fn place(&mut self, rows: &[HeapTupleData<'_>]) {
+        let (n, waiting) = (self.columns.len() + 1, core::mem::take(&mut self.waiting));
+        let first = self.len() - waiting;
+        if rows.is_empty() {
+            return self.words.truncate(first * n);
+        }
+        debug_assert_eq!(rows.len(), waiting);
+        self.words[first * n..].iter_mut().skip(n - 1).step_by(n).zip(rows).for_each(|(w, t)| *w |= place(&t.t_self));
     }
 
     /// Every entry held into its index.
     pub(crate) fn put(&mut self, heap: &Relation<'static>, index: &Relation<'static>) -> PgResult<()> {
         let n = self.columns.len();
-        match n {
-            1 => sort::<2>(&mut self.words),
-            2 => sort::<3>(&mut self.words),
-            3 => sort::<4>(&mut self.words),
-            _ => sort::<5>(&mut self.words),
+        debug_assert_eq!(self.waiting, 0);
+        macro_rules! sorted {
+            ($($w:literal)*) => { match n + 1 { $($w => sort::<$w>(&mut self.words),)* _ => unreachable!("COLUMNS") } };
         }
+        sorted!(2 3 4 5 6 7 8 9 10 11 12 13);
         let scratch = NodeScratch::new("GravityIndexLater");
-        let (words, columns) = (&self.words, &self.columns);
-        nbtree::btinsert_batch(scratch.mcx(), index, heap, words.len() / (n + 1), &mut |i, values, isnull| {
+        // the holder is empty from here on, an error's too
+        let (words, columns) = (core::mem::take(&mut self.words), &self.columns);
+        let row = |i: usize| words[i * (n + 1) + n] >> 47;
+        let unique = self.unique.then_some(&row as &dyn Fn(usize) -> u64);
+        nbtree::btinsert_batch(scratch.mcx(), index, heap, words.len() / (n + 1), unique, &mut |i, values, isnull| {
             let e = &words[i * (n + 1)..(i + 1) * (n + 1)];
             for (c, &(flip, _)) in columns.iter().enumerate() {
-                isnull[c] = e[n] >> c & 1 != 0;
+                isnull[c] = c < NULLS && e[n] >> c & 1 != 0;
                 values[c] = if isnull[c] { Datum::null() } else { Datum::from_u64(e[c] ^ flip) };
             }
-            ItemPointerData::new((e[n] >> 32) as u32, (e[n] >> 16) as u16)
+            ItemPointerData::new((e[n] >> 15) as u32, (e[n] >> NULLS) as u16 & 0x7ff)
         })?;
+        self.words = words;
         self.words.clear();
         Ok(())
     }
@@ -95,6 +135,11 @@ impl Later {
         heap.close(NoLock)?;
         r
     }
+}
+
+/// A TID's bits of the last word.
+fn place(tid: &ItemPointerData) -> u64 {
+    (ItemPointerGetBlockNumber(tid) as u64) << 15 | (ItemPointerGetOffsetNumber(tid) as u64) << NULLS
 }
 
 fn sort<const W: usize>(words: &mut [u64]) {

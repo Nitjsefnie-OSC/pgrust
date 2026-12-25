@@ -100,6 +100,13 @@ pub(crate) fn returned_tuple<'r, 't>(p: NonNull<HeapTupleData<'t>>) -> &'r HeapT
     unsafe { p.as_ref() }
 }
 
+/// rows_later.rs: a tuple over the image `t` formed in the holder's context, which the holder keeps until its rows are in
+/// and nobody else writes.
+pub(crate) fn held_tuple(t: &mut HeapTupleData<'_>) -> HeapTupleData<'static> {
+    // SAFETY: the caller's contract above
+    unsafe { HeapTupleData::from_raw_parts(t.header_ptr().cast_mut(), t.t_len, t.t_self, t.t_tableOid) }
+}
+
 /// A heap tuple's image bytes: `t_len` bytes at its header (HeapTupleData::from_raw_parts's contract: readable for `t_len`).
 pub(crate) fn tuple_bytes<'a>(t: &'a HeapTupleData<'_>) -> &'a [u8] {
     // SAFETY: the tuple's own contract above

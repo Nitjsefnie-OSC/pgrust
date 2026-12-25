@@ -45,7 +45,7 @@ p2 node=5 eligible rows=3 end=breaker(slot=2 Sort)
   project (1=v2.1, 2=v2.2, 3=v2.3, 4=v2.4)
   probe slot=1 inner=n6 JOIN_INNER catalog keys=(outer.1) decls=26/26:I32 clauses=(op607(outer.1, inner.3))
   project (1=relabel13718(outer.2), 2=inner.4, 3=inner.10, 4=op1880(fn313(inner.6), c23:1), 5=op1880(fn313(inner.6), c23:66), 6=inner.9, 7=outer.2, 8=inner.1, 9=inner.2, 10=inner.5, 11=inner.6, 12=inner.7, 13=inner.8)
-  sort keys=1+:Fp128@950#19,3+:I32,4+:I32,5+:I32,2+:Fp128@950#19 form=runs
+  sort keys=1+:Fp128@950#19#p,3+:I32#p,4+:I32#p,5+:I32#p,2+:Fp128@950#19 form=runs
   outs 1=w8:val 2=fx64:win/page 3=w4:val 4=vl:row
   outs 1=fx64:win/page 2=fx64:life/breaker 3=w4:val 4=w4:val 5=w4:val 6=vl:life/breaker 7=fx64:win/page 8=fx64:life/breaker 9=w4:val 10=w4:val 11=w2:val 12=fx64:life/breaker 13=fx64:life/breaker
 p3 node=3 serial site=-1 reason=NoDrivingSite end=breaker(slot=1 Materialize)

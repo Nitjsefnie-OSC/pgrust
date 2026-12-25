@@ -42,7 +42,7 @@ p2 node=7 serial site=0 reason=IndexSource end=breaker(slot=2 Sort)
     row (c23:16, c25:'UPDATE')
   project (1=v6.1, 2=v6.2)
   project (1=relabel13718(outer.1), 2=relabel13718(outer.2), 3=outer.4, 4=inner.1, 5=op1880(fn313(outer.6), c23:1), 6=op1880(fn313(outer.6), c23:66), 7=inner.2, 8=outer.1, 9=outer.3, 10=outer.5, 11=outer.6, 12=outer.7, 13=outer.8)
-  sort keys=1+:Fp128@950#19,2+:Fp128@950#19,4+:I32,5+:I32,6+:I32,3+:Fp128@950#19 form=runs
+  sort keys=1+:Fp128@950#19#p,2+:Fp128@950#19#p,4+:I32#p,5+:I32#p,6+:I32#p,3+:Fp128@950#19 form=runs
   outs 1=w8:val 2=fx64:win/page 3=w8:val 4=w8:val 5=w8:val 6=w8:val 7=w8:val 8=w8:val 9=w8:val 10=w8:val 11=w8:val 12=w8:val 13=w8:val 14=w8:val 15=w8:val 16=w8:val 17=w8:val 18=w8:val 19=w8:val 20=w8:val 21=w8:val 22=w8:val 23=w8:val 24=w8:val 25=w8:val 26=w8:val 27=w8:val 28=w8:val 29=w8:val 30=w8:val 31=w8:val 32=vl:win/page 33=vl:win/page 34=vl:win/page
   outs 1=fx64:win/page 2=w8:val 3=w8:val 4=fx64:life/breaker 5=w4:val 6=w2:val 7=fx64:life/breaker 8=fx64:life/breaker
   outs 1=fx64:life/breaker 2=fx64:win/page 3=w8:val 4=fx64:life/breaker 5=w4:val 6=w2:val 7=fx64:life/breaker 8=fx64:life/breaker

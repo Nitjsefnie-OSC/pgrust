@@ -5,7 +5,7 @@
 
 use mcx::PgVec;
 use types_error::PgResult;
-use types_nodes::NodeTag;
+use types_nodes::{Node, NodeTag};
 use types_pathnodes::{
     PathId, PathKey, RelId, Relids, RinfoId, SpecialJoinInfo, JOIN_INNER, JOIN_LEFT, JOIN_RIGHT,
 };
@@ -943,7 +943,7 @@ fn extract_lateral_vars_from_phvs<'mcx>(
 
 // paraminfo_get_equal_hashops (joinpath.c). None = not hashable.
 #[allow(clippy::type_complexity)]
-fn paraminfo_get_equal_hashops<'mcx>(
+pub(crate) fn paraminfo_get_equal_hashops<'mcx>(
     run: &mut PlannerRun<'mcx>,
     inner_path: PathId,
     outerrel: RelId,
@@ -977,6 +977,13 @@ fn paraminfo_get_equal_hashops<'mcx>(
         if hasheqoperator == 0 {
             return Ok(None);
         }
+        // Look the cache up under the collation the clause compares by, not the expression's own.
+        let expr = crate::equivclass::canonicalize_ec_expression(
+            mcx,
+            expr,
+            crate::costsize::expr_type_typmod(expr).0,
+            opexpr.inputcollid,
+        )?;
         if !param_exprs.iter().any(|&e| types_nodes::equal(*run.root.expr_node(e), expr)) {
             operators.push(hasheqoperator);
             param_exprs.push(run.intern_expr(expr));
@@ -998,22 +1005,78 @@ fn paraminfo_get_equal_hashops<'mcx>(
         if clauses::contain_volatile_functions(expr)? {
             return Ok(None);
         }
+        if !memoize_add_cache_key(run, expr, &mut param_exprs, &mut operators, &mut binary_mode)? {
+            return Ok(None);
+        }
+    }
+
+    // The key's value does not determine an upper level's Param inside it, so a change of the Param purges the cache
+    // (memoize_keyparamids): as a key of its own it keeps the entries.
+    for param in outer_level_params(run, &param_exprs)? {
+        memoize_add_cache_key(run, param, &mut param_exprs, &mut operators, &mut binary_mode)?;
+    }
+    Ok(Some((param_exprs, operators, binary_mode)))
+}
+
+// memoize_add_cache_key (joinpath.c): false where the type has no hash or equality.
+fn memoize_add_cache_key<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    expr: Node<'mcx>,
+    param_exprs: &mut PgVec<'mcx, types_pathnodes::NodeId>,
+    operators: &mut PgVec<'mcx, u32>,
+    binary_mode: &mut bool,
+) -> PgResult<bool> {
+    if !param_exprs.iter().any(|&e| types_nodes::equal(*run.root.expr_node(e), expr)) {
         let typ = crate::costsize::expr_type_typmod(expr).0;
         let entry = typcache::lookup_type_cache(
             typ,
             typcache::TYPECACHE_HASH_PROC | typcache::TYPECACHE_EQ_OPR,
         )?;
         if entry.hash_proc() == 0 || entry.eq_opr() == 0 {
-            return Ok(None);
+            return Ok(false);
         }
-        if !param_exprs.iter().any(|&e| types_nodes::equal(*run.root.expr_node(e), expr)) {
-            operators.push(entry.eq_opr());
-            param_exprs.push(id);
-        }
-        // Lateral Vars flow into opaque expressions: binary mode always.
-        binary_mode = true;
+        operators.push(entry.eq_opr());
+        param_exprs.push(run.intern_expr(expr));
     }
-    Ok(Some((param_exprs, operators, binary_mode)))
+    // What is done with the value elsewhere is unknown: compare bit by bit.
+    *binary_mode = true;
+    Ok(true)
+}
+
+/// The distinct Params inside `exprs` that an upper query level supplies (its plan_params): these alone have a value
+/// whenever a cache keyed by them is probed; an initplan's or a SubPlan's output may have none yet.
+pub(crate) fn outer_level_params<'mcx>(
+    run: &PlannerRun<'mcx>,
+    exprs: &[types_pathnodes::NodeId],
+) -> PgResult<Vec<Node<'mcx>>> {
+    let mut params = ExecParams(Vec::new());
+    for &id in exprs {
+        clauses::NodeWalker::visit(&mut params, *run.root.expr_node(id))?;
+    }
+    params.0.retain(|p| {
+        let id = p.as_param().expect("a Param").paramid;
+        run.suspended_roots
+            .iter()
+            .any(|s| s.root.plan_params.iter().any(|&pid| s.root.planner_param_item(pid).paramId == id))
+    });
+    Ok(params.0)
+}
+
+/// The distinct PARAM_EXEC Params of an expression (pull_exec_params_walker, joinpath.c).
+struct ExecParams<'mcx>(Vec<Node<'mcx>>);
+
+impl<'mcx> clauses::NodeWalker<'mcx> for ExecParams<'mcx> {
+    fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+        if let Some(p) = node.as_param() {
+            if p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC
+                && !self.0.iter().any(|&seen| types_nodes::equal(seen, node))
+            {
+                self.0.push(node);
+            }
+            return Ok(false);
+        }
+        clauses::expression_tree_walker(node, self)
+    }
 }
 
 // get_memoize_path (joinpath.c).
@@ -1063,7 +1126,7 @@ fn get_memoize_path<'mcx>(
     // caching only works when the whole join condition is parameterized.
     if inner_unique {
         let serials = {
-            let Some(pi) = &run.root.path(inner_path).base().param_info else {
+            if run.root.path(inner_path).base().param_info.is_none() {
                 return Ok(None);
             };
             crate::relnode::relids_copy(run.mcx, &pi.ppi_serials)

@@ -324,8 +324,8 @@ fn exec_params_and_paramids() {
     assert!(contain_exec_param(expr, &[7]).unwrap());
     assert!(!contain_exec_param(expr, &[8]).unwrap());
     let ids = pull_paramids(mcx, expr).unwrap();
-    assert!(ids.is_member(7) && ids.is_member(3));
-    assert_eq!(ids.num_members(), 2);
+    // an external Param's number says nothing of a PARAM_EXEC one's
+    assert!(ids.is_member(7) && !ids.is_member(3));
 }
 
 #[test]

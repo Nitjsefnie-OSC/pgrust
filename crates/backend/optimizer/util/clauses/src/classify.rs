@@ -637,13 +637,16 @@ struct PullParamids<'mcx> {
 impl<'mcx> NodeWalker<'mcx> for PullParamids<'mcx> {
     fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
         if let Some(p) = node.as_param() {
-            self.result.add_member(self.mcx, p.paramid)?;
+            if p.paramkind == ParamKind::PARAM_EXEC {
+                self.result.add_member(self.mcx, p.paramid)?;
+            }
             return Ok(false);
         }
         expression_tree_walker(node, self)
     }
 }
 
+/// The paramids of the PARAM_EXEC Params in `expr`.
 pub fn pull_paramids<'mcx>(mcx: mcx::Mcx<'mcx>, expr: Node<'mcx>) -> PgResult<Bitmapset<'mcx>> {
     let mut cx = PullParamids { mcx, result: Bitmapset::empty() };
     cx.visit(expr)?;

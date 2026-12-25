@@ -4272,10 +4272,7 @@ fn create_memoize_plan<'mcx>(
     for e in &param_exprs {
         collations.push(crate::pathkeys::expr_collation(e));
     }
-    let mut keyparamids = types_nodes::bitmapset::Bitmapset::empty();
-    for e in &param_exprs {
-        pull_paramids(run.mcx, e, &mut keyparamids)?;
-    }
+    let keyparamids = memoize_keyparamids(run, &param_expr_ids, &param_exprs, binary_mode)?;
 
     let mut tlist = NodeList::nil();
     for te in subplan.as_plan().expect("subplan").targetlist.iter() {
@@ -4298,21 +4295,28 @@ fn create_memoize_plan<'mcx>(
     Ok(plan.seal())
 }
 
-// pull_paramids (createplan.c) over the replaced (plan-side) exprs.
-fn pull_paramids<'mcx>(
-    mcx: ::mcx::Mcx<'mcx>,
-    node: Node<'mcx>,
-    out: &mut types_nodes::bitmapset::Bitmapset<'mcx>,
-) -> PgResult<()> {
-    if let Some(p) = node.as_param() {
-        out.add_member(mcx, p.paramid)?;
-        return Ok(());
+/// The Params whose change may leave a Memoize's cache alone, as the cache keys (`path_keys`; `plan_keys` once nestloop
+/// Params are in) determine their values: the nestloop Params (the inner scan reads the outer rel through the keys alone)
+/// and, in binary mode only, a Param that is a key by itself. An upper level's Param inside a larger key is none: two
+/// values of it may give one key.
+pub(crate) fn memoize_keyparamids<'mcx>(
+    run: &PlannerRun<'mcx>,
+    path_keys: &[types_pathnodes::NodeId],
+    plan_keys: &NodeList<'mcx>,
+    binary_mode: bool,
+) -> PgResult<types_nodes::Bitmapset<'mcx>> {
+    let mcx = run.mcx;
+    let mut ids = types_nodes::Bitmapset::empty();
+    for e in plan_keys {
+        ids.add_members(mcx, &clauses::pull_paramids(mcx, e)?)?;
     }
-    clauses::walker::expression_tree_mutator(mcx, node, &mut |n| {
-        pull_paramids(mcx, n, out)?;
-        Ok(None)
-    })?;
-    Ok(())
+    for &e in path_keys {
+        ids.del_members(&clauses::pull_paramids(mcx, *run.root.expr_node(e))?);
+    }
+    for e in path_keys.iter().map(|&e| *run.root.expr_node(e)).filter(|e| binary_mode && e.as_param().is_some()) {
+        ids.add_members(mcx, &clauses::pull_paramids(mcx, e)?)?;
+    }
+    Ok(ids)
 }
 
 // create_join_plan (createplan.c): build the join node, then gate any

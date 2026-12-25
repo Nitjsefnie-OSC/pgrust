@@ -87,9 +87,9 @@ impl GravityFrontendX64 {
     }
 }
 
-/// x86-64 immediate rules: any sign-extended imm32 for add/sub/and/or/xor
-/// and cmp (also when the compare is fused into the branch); no zero
-/// register, so `Select` never folds.
+/// x86-64 immediate rules: any sign-extended imm32 for add/sub/mul/and/or/xor, stores
+/// and cmp (also when the compare is fused into the branch or the select); no zero
+/// register, so `Select` never folds one.
 pub struct X64Imm;
 pub static X64_IMM: X64Imm = X64Imm;
 impl crate::view::ImmRules for X64Imm {
@@ -109,6 +109,30 @@ impl crate::view::ImmRules for X64Imm {
         false
     }
     fn phi_const(&self) -> bool {
+        true
+    }
+    fn sext_copy(&self) -> bool {
+        true
+    }
+    fn select_compare(&self) -> bool {
+        true
+    }
+    fn memory_operands(&self) -> bool {
+        true
+    }
+    fn fold_each_use(&self) -> bool {
+        true
+    }
+    fn store_imm(&self, k: i64) -> bool {
+        k as i32 as i64 == k
+    }
+    fn mul_imm(&self, k: i64) -> bool {
+        k as i32 as i64 == k
+    }
+    fn bool_imm(&self) -> bool {
+        true
+    }
+    fn mask32(&self) -> bool {
         true
     }
 }
@@ -488,7 +512,10 @@ where
             let ty = ty_of(machine, g(a));
             // A no-wrap result already fits its type: canonicalizing as I64
             // is a no-op, so pass that as the canon type.
-            let cty = if machine.adaptor().view.nowrap.get(result.unwrap().0 as usize).copied().unwrap_or(false) { Type::I64 } else { ty };
+            // Nor does one only stores read (`FnView::no_canon`), and a Bool's logic on 0/1 stays 0/1.
+            let view = &machine.adaptor().view;
+            let whole = view.nowrap.get(result.unwrap().0 as usize).copied().unwrap_or(false) || view.no_canon.get(inst.0 as usize).copied().unwrap_or(false) || ty == Type::Bool;
+            let cty = if whole { Type::I64 } else { ty };
             if let Some((k, cv)) = folded_imm_operand(machine, op) {
                 let w = bits(ty);
                 // The register operand is whichever side is not the folded
@@ -496,6 +523,21 @@ where
                 let src = if cv == b { a } else { b };
                 unary(machine, g(src), result.unwrap(), |m, rd, rn| {
                     let d = gp(rd);
+                    // one instruction where the result has a register of its own, or the operation names both
+                    let disp = if bop == IntBinOp::Sub { k.checked_neg().filter(|&n| n as i32 as i64 == n) } else { Some(k) };
+                    match (bop, disp) {
+                        (IntBinOp::Mul, _) => {
+                            insn!(m, fe64_IMUL64rri, d, gp(rn), k as i32)?;
+                            return canon(m, rd, cty);
+                        }
+                        (IntBinOp::And, _) if k == u32::MAX as i64 => return insn!(m, fe64_MOV32rr, d, gp(rn)),
+                        (IntBinOp::Add | IntBinOp::Sub, Some(disp)) if rd != rn => {
+                            let a = mem(rn, disp as i32)?;
+                            insn!(m, fe64_LEA64rm, d, a)?;
+                            return canon(m, rd, cty);
+                        }
+                        _ => {}
+                    }
                     match bop {
                         IntBinOp::Ushr if w < 64 => zext_into(m, rd, rn, ty)?,
                         _ => mov_gp(m, rd, rn)?,
@@ -634,9 +676,23 @@ where
             if folded_imm(machine, op).is_some() {
                 return Err(invalid("gravity_tpde: x86-64 never folds Select operands"));
             }
-            let c_ref = machine.value_ref(g(cond))?;
+            // The condition: its bool, or the operands of the compare fused into this select (`FnView::fuse_selects`).
+            let f = machine.adaptor().view.select_cmp.get(&inst.0).copied();
+            let c_ref = machine.value_ref(f.map_or(g(cond), |f| GValue(f.a.0)))?;
             let mut cp = c_ref.part(0);
             let c = cp.load_to_reg()?;
+            let d_ref = f.and_then(|f| f.b).map(|b| machine.value_ref(GValue(b.0))).transpose()?;
+            let mut dp = d_ref.as_ref().map(|r| r.part(0));
+            let d = dp.as_mut().map(|p| p.load_to_reg()).transpose()?;
+            // The flags, set before the result's register is written (it may be an operand's), then the jumps on which
+            // the else value is taken: no move between touches the flags.
+            let flags = |m: &M| -> PgResult<[Option<Jump>; 2]> {
+                let Some(f) = f else {
+                    insn!(m, fe64_TEST64rr, gp(c), gp(c))?;
+                    return Ok([Some(Jump::je), None]);
+                };
+                compare_flags(m, &f, c, d)
+            };
             if ty.is_float() {
                 let size = ty.bytes();
                 binary_fresh(machine, g(a), g(b), result.unwrap(), |m, rd, rn, rm| {
@@ -646,29 +702,32 @@ where
                     let y = t2.alloc_gp()?;
                     fp_to_gp(m, x, rn, size)?;
                     fp_to_gp(m, y, rm, size)?;
-                    insn!(m, fe64_TEST64rr, gp(c), gp(c))?;
-                    cmov(m, Jump::je, x, y)?;
+                    let [first, second] = flags(m)?;
+                    pick(m, first, second, x, y)?;
                     gp_to_fp(m, rd, x, size)
                 })?;
             } else {
+                // `rd` may alias `rn` (reuse) but never `rm`
                 binary(machine, g(a), g(b), result.unwrap(), |m, rd, rn, rm| {
-                    // `rd` may alias `rn` (reuse) but never `rm`; every move
-                    // before the `test` preserves the flags anyway.
+                    let [first, second] = flags(m)?;
                     mov_gp(m, rd, rn)?;
-                    insn!(m, fe64_TEST64rr, gp(c), gp(c))?;
-                    cmov(m, Jump::je, rd, rm)
+                    pick(m, first, second, rd, rm)
                 })?;
             }
             Ok(true)
         }
         Op::Load { ty, ptr, offset, .. } | Op::LoadZext { ty, ptr, offset, .. } => {
-            let p_ref = machine.value_ref(g(ptr))?;
+            let (base, index, offset) = address(machine, inst, g(ptr), offset);
+            let p_ref = machine.value_ref(base)?;
             let mut pp = p_ref.part(0);
+            let x_ref = index.map(|x| machine.value_ref(x.0)).transpose()?;
+            let mut xp = x_ref.as_ref().map(|r| r.part(0));
             let r_ref = machine.result_ref(result.unwrap())?;
             let mut rp = r_ref.part(0);
             let base = pp.load_to_reg()?;
+            let at = xp.as_mut().map(|p| p.load_to_reg()).transpose()?;
             let dst = rp.alloc_reg()?;
-            let m = mem(base, offset)?;
+            let m = mem_at(base, at.zip(index.map(|x| x.1)), offset)?;
             let zext = matches!(op, Op::LoadZext { .. }) || machine.adaptor().view.load_zext.get(inst.0 as usize).copied().unwrap_or(false);
             match ty {
                 Type::I8 if zext => insn!(machine, fe64_MOVZXr32m8, gp(dst), m)?,
@@ -688,13 +747,26 @@ where
         }
         Op::Store { ptr, offset, value, .. } => {
             let ty = ty_of(machine, g(value));
-            let p_ref = machine.value_ref(g(ptr))?;
+            let (base, index, offset) = address(machine, inst, g(ptr), offset);
+            let p_ref = machine.value_ref(base)?;
             let mut pp = p_ref.part(0);
+            let x_ref = index.map(|x| machine.value_ref(x.0)).transpose()?;
+            let mut xp = x_ref.as_ref().map(|r| r.part(0));
+            let base = pp.load_to_reg()?;
+            let at = xp.as_mut().map(|p| p.load_to_reg()).transpose()?;
+            let m = mem_at(base, at.zip(index.map(|x| x.1)), offset)?;
+            if let Some(k) = folded_imm(machine, op) {
+                match ty {
+                    Type::Bool | Type::I8 => insn!(machine, fe64_MOV8mi, m, k as i8)?,
+                    Type::I16 => insn!(machine, fe64_MOV16mi, m, k as i16)?,
+                    Type::I32 => insn!(machine, fe64_MOV32mi, m, k as i32)?,
+                    _ => insn!(machine, fe64_MOV64mi, m, k as i32)?,
+                }
+                return Ok(true);
+            }
             let v_ref = machine.value_ref(g(value))?;
             let mut vp = v_ref.part(0);
-            let base = pp.load_to_reg()?;
             let src = vp.load_to_reg()?;
-            let m = mem(base, offset)?;
             match ty {
                 Type::Bool | Type::I8 => insn!(machine, fe64_MOV8mr, m, gp(src))?,
                 Type::I16 => insn!(machine, fe64_MOV16mr, m, gp(src))?,
@@ -747,6 +819,18 @@ where
             unary(machine, GValue(nv + slot.0), result.unwrap(), |m, rd, rn| mov_gp(m, rd, rn))?;
             Ok(true)
         }
+        Op::PtrAdd { base, .. } if machine.adaptor().view.address.contains_key(&inst.0) => {
+            let (base, index, offset) = address(machine, inst, g(base), 0);
+            let Some((index, scale)) = index else {
+                unary(machine, base, result.unwrap(), |m, rd, rn| {
+                    let a = mem(rn, offset)?;
+                    insn!(m, fe64_LEA64rm, gp(rd), a)
+                })?;
+                return Ok(true);
+            };
+            ptr_add(machine, base, index, scale, offset, result.unwrap())?;
+            Ok(true)
+        }
         Op::PtrAdd { base, index, scale, offset } => {
             if let Some(k) = folded_imm(machine, op) {
                 // Constant index: `lea rd, [rn + k * scale + offset]`.
@@ -761,23 +845,7 @@ where
                 })?;
                 return Ok(true);
             }
-            binary_fresh(machine, g(base), g(index), result.unwrap(), |m, rd, rn, rm| {
-                if scale == 0 {
-                    if offset != 0 {
-                        let a = mem(rn, offset)?;
-                        insn!(m, fe64_LEA64rm, gp(rd), a)
-                    } else {
-                        mov_gp(m, rd, rn)
-                    }
-                } else if matches!(scale, 1 | 2 | 4 | 8) {
-                    let a = FE_MEM(gp(rn), scale, gp(rm), offset).map_err(encoding_error)?;
-                    insn!(m, fe64_LEA64rm, gp(rd), a)
-                } else {
-                    insn!(m, fe64_IMUL64rri, gp(rd), gp(rm), i32::from(scale))?;
-                    let a = FE_MEM(gp(rn), 1, gp(rd), offset).map_err(encoding_error)?;
-                    insn!(m, fe64_LEA64rm, gp(rd), a)
-                }
-            })?;
+            ptr_add(machine, g(base), g(index), u32::from(scale), offset, result.unwrap())?;
             Ok(true)
         }
         Op::Call { callee, ref args } => {
@@ -795,6 +863,118 @@ where
             Ok(true)
         }
     }
+}
+
+/// The address of memory or `ptr_add` instruction `inst`: base, index and scale, displacement, with the `ptr_add`s under it
+/// taken in (`FnView::fuse_memory_operands`).
+fn address<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, inst: GInst, ptr: GValue, offset: i32) -> (GValue, Option<(GValue, u32)>, i32) {
+    match machine.adaptor().view.address.get(&inst.0) {
+        Some(&(base, index, disp)) => (GValue(base), index.map(|(i, scale)| (GValue(i), scale)), disp as i32),
+        None => (ptr, None, offset),
+    }
+}
+
+fn mem_at(base: Reg, index: Option<(Reg, u32)>, off: i32) -> PgResult<FeMem> {
+    match index {
+        None => mem(base, off),
+        Some((i, scale)) => FE_MEM(gp(base), scale as _, gp(i), off).map_err(encoding_error),
+    }
+}
+
+/// `base + index * scale + offset` into a register of its own.
+fn ptr_add<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, base: GValue, index: GValue, scale: u32, offset: i32, result: GValue) -> PgResult<()>
+where
+    M::Target: X64CompilerState,
+{
+    binary_fresh(machine, base, index, result, |m, rd, rn, rm| {
+        if scale == 0 {
+            if offset != 0 {
+                let a = mem(rn, offset)?;
+                insn!(m, fe64_LEA64rm, gp(rd), a)
+            } else {
+                mov_gp(m, rd, rn)
+            }
+        } else if matches!(scale, 1 | 2 | 4 | 8) {
+            let a = FE_MEM(gp(rn), scale as _, gp(rm), offset).map_err(encoding_error)?;
+            insn!(m, fe64_LEA64rm, gp(rd), a)
+        } else {
+            insn!(m, fe64_IMUL64rri, gp(rd), gp(rm), scale as i32)?;
+            let a = FE_MEM(gp(rn), 1, gp(rd), offset).map_err(encoding_error)?;
+            insn!(m, fe64_LEA64rm, gp(rd), a)
+        }
+    })
+}
+
+/// The compare `f` of `ra` and `rb` (none: its immediate), and the conditions, either of which says it is false.
+fn compare_flags<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, f: &crate::view::FusedCmp, ra: Reg, rb: Option<Reg>) -> PgResult<[Option<Jump>; 2]>
+where
+    M::Target: X64CompilerState,
+{
+    if let Some(cond) = f.fcond {
+        let rb = rb.expect("a float compare has two registers");
+        let (x, y) = if matches!(cond, FloatCond::Lt | FloatCond::Le) { (rb, ra) } else { (ra, rb) };
+        if f.is_f64 {
+            insn!(machine, fe64_SSE_UCOMISDrr, xmm(x), xmm(y))?;
+        } else {
+            insn!(machine, fe64_SSE_UCOMISSrr, xmm(x), xmm(y))?;
+        }
+        // unordered sets ZF, PF and CF
+        return Ok(match cond {
+            FloatCond::Lt | FloatCond::Gt => [Some(Jump::jbe), None],
+            FloatCond::Le | FloatCond::Ge => [Some(Jump::jb), None],
+            FloatCond::Ordered => [Some(Jump::jp), None],
+            FloatCond::Unordered => [Some(Jump::jnp), None],
+            FloatCond::Eq => [Some(Jump::jne), Some(Jump::jp)],
+            FloatCond::Ne => [None, None], // equal and ordered: two flags at once (`pick`)
+        });
+    }
+    match (f.self_ext, rb) {
+        (Some(w), _) => {
+            let mut tmp = ScratchReg::new(machine);
+            let t = tmp.alloc_gp()?;
+            match w {
+                8 => insn!(machine, fe64_MOVSXr64r8, gp(t), gp(ra))?,
+                16 => insn!(machine, fe64_MOVSXr64r16, gp(t), gp(ra))?,
+                _ => insn!(machine, fe64_MOVSXr64r32, gp(t), gp(ra))?,
+            }
+            insn!(machine, fe64_CMP64rr, gp(ra), gp(t))?;
+        }
+        (None, None) if f.imm == 0 && matches!(f.icond, Some(IntCond::Eq | IntCond::Ne)) => insn!(machine, fe64_TEST64rr, gp(ra), gp(ra))?,
+        (None, None) => insn!(machine, fe64_CMP64ri, gp(ra), f.imm as i32)?,
+        (None, Some(rb)) => insn!(machine, fe64_CMP64rr, gp(ra), gp(rb))?,
+    }
+    Ok([Some(match f.icond.expect("a select's compare is an integer or a float one") {
+        IntCond::Eq => Jump::jne,
+        IntCond::Ne => Jump::je,
+        IntCond::Slt => Jump::jge,
+        IntCond::Sle => Jump::jg,
+        IntCond::Sgt => Jump::jle,
+        IntCond::Sge => Jump::jl,
+        IntCond::Ult => Jump::jae,
+        IntCond::Ule => Jump::ja,
+        IntCond::Ugt => Jump::jbe,
+        IntCond::Uge => Jump::jb,
+    }), None])
+}
+
+/// `dst` (the then value) replaced by `els` where the flags say the condition is false: `compare_flags`' jumps, or, with
+/// none (a float `!=`), on equal and ordered.
+fn pick<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, first: Option<Jump>, second: Option<Jump>, dst: Reg, els: Reg) -> PgResult<()>
+where
+    M::Target: X64CompilerState,
+{
+    if first.is_none() {
+        // the else value stays where not equal or unordered takes the then value back
+        let mut tmp = ScratchReg::new(machine);
+        let t = tmp.alloc_gp()?;
+        mov_gp(machine, t, dst)?;
+        cmov(machine, Jump::je, dst, els)?;
+        return cmov(machine, Jump::jp, dst, t);
+    }
+    for j in [first, second].into_iter().flatten() {
+        cmov(machine, j, dst, els)?;
+    }
+    Ok(())
 }
 
 /// Same rule as `gravity_interp::canon`: narrow ints sign-extended, Bool 0/1.
@@ -819,7 +999,7 @@ fn folded_imm<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, op: &Op) -> O
 fn folded_imm_operand<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, op: &Op) -> Option<(i64, gravity_ir::Value)> {
     let a = machine.adaptor();
     let view = &a.view;
-    let cv = crate::view::imm_operand(a.func(), &view.const_of, op, a.rules).filter(|c| view.const_fused[c.index()])?;
+    let cv = crate::view::imm_operand(a.func(), &view.const_of, op, a.rules).filter(|c| view.const_fused[c.index()] || a.rules.fold_each_use())?;
     let (cty, cbits) = view.const_of[cv.index()].unwrap();
     Some((crate::view::const_canon(cty, cbits), cv))
 }
@@ -857,6 +1037,11 @@ where
     let w = bits(ty);
     match op {
         IntBinOp::Add | IntBinOp::Sub | IntBinOp::Mul | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor => binary(machine, a, b, result, |m, rd, rn, rm| {
+            if op == IntBinOp::Add && rd != rn && rd != rm {
+                let a = FE_MEM(gp(rn), 1, gp(rm), 0).map_err(encoding_error)?;
+                insn!(m, fe64_LEA64rm, gp(rd), a)?;
+                return canon(m, rd, cty);
+            }
             two_addr_gp(m, rd, rn, rm, op != IntBinOp::Sub, |m, d, s| {
                 let (d, s) = (gp(d), gp(s));
                 match op {

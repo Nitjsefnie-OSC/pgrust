@@ -476,6 +476,8 @@ pub fn subquery_planner<'mcx>(
         remove_useless_result_rtes(run, &mut *parse)?;
     }
 
+    crate::own_row::widen(run, &mut *parse)?;
+
     // Mutation done; seal the Query by reference (C shares root->parse by
     // pointer; parse is already arena-resident).
     let sealed: &'mcx Query<'mcx> = parse;

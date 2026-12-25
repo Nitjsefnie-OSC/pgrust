@@ -3146,6 +3146,69 @@ mod join {
         assert!(!unique(2).1);
     }
 
+    /// own_row.rs: SELECT .. FROM t, (SELECT x.<key> AS a, x.pad AS r FROM t x LIMIT 5) w WHERE t.a = w.a AND (t.pad IS NULL
+    /// OR w.r IS NULL). By t's primary key the subquery's row is the one the join finds, so the OR is tested on it alone too.
+    #[test]
+    fn a_test_of_a_row_joined_to_itself_moves_below_the_join() {
+        use types_nodes::primnodes::{Alias, BoolExpr, BoolExprType, NullTest, NullTestType, OpExpr};
+        let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !guc_tables::vars::work_mem.installed() {
+            init_small::init_seams();
+        }
+        if !syscache_seams::pg_constraint_primary_key_attnos::is_installed() {
+            syscache_seams::pg_constraint_primary_key_attnos::set(|mcx, relid, _| {
+                let mut key = mcx::PgVec::new_in(mcx);
+                key.push(1i16);
+                Ok((relid == TBL).then_some((key, 1)))
+            });
+        }
+        // the tests of the subquery's scan: (their number, the outputs of the subquery)
+        let below = |key: i16| {
+            let cx = cx();
+            let mcx = cx.mcx();
+            let var = |no, at| Node::mk_var(mcx, no, at, 23, -1, 0, 0).unwrap();
+            let rel = |i| Node::mk_range_tbl_ref(mcx, i).unwrap();
+            let names = |n: &'static str| {
+                let colnames = NodeList::make2(mcx, Node::mk_string(mcx, "a").unwrap(), Node::mk_string(mcx, "pad").unwrap()).unwrap();
+                Some(alloc_leak_in(mcx, Alias { aliasname: Some(n), colnames }).unwrap() as &Alias)
+            };
+            let table = || {
+                let mut rte = Node::build::<types_nodes::parsenodes::RangeTblEntry>(mcx).unwrap();
+                (rte.rtekind, rte.relid, rte.relkind, rte.rellockmode, rte.eref) = (RTEKind::RTE_RELATION, TBL, b'r', 1, names("t"));
+                rte.seal()
+            };
+            let mut sub = join_query_rels(mcx, TBL, TBL);
+            sub.rtable = NodeList::make1(mcx, table()).unwrap();
+            let col = |no, at, n| Node::mk_target_entry(mcx, var(no, at), n, None, false).unwrap();
+            sub.targetList = NodeList::make2(mcx, col(1, key, 1), col(1, 2, 2)).unwrap();
+            sub.jointree = Some(alloc_leak_in(mcx, FromExpr { fromlist: NodeList::make1(mcx, rel(1)).unwrap(), quals: None }).unwrap());
+            sub.limitCount = Some(Node::mk_const(mcx, 20, -1, 0, 8, types_datum::Datum::from_i64(5), false, true).unwrap());
+            let mut w = Node::build::<types_nodes::parsenodes::RangeTblEntry>(mcx).unwrap();
+            (w.rtekind, w.subquery, w.eref) = (RTEKind::RTE_SUBQUERY, Some(alloc_leak_in(mcx, sub).unwrap()), names("w"));
+            let null = |v| Node::mk(mcx, NullTest { arg: v, nulltesttype: NullTestType::IS_NULL, argisrow: false, location: -1 }).unwrap();
+            let or = BoolExpr { boolop: BoolExprType::OR_EXPR, args: NodeList::make2(mcx, null(var(1, 2)), null(var(2, 2))).unwrap(), location: -1 };
+            let args = NodeList::make2(mcx, var(1, 1), var(2, 1)).unwrap();
+            let eq = OpExpr { opno: INT4EQ_OP, opfuncid: INT4EQ_PROC, opresulttype: 16, opretset: false, opcollid: 0, inputcollid: 0, args, location: -1 };
+            let both = NodeList::make2(mcx, Node::mk(mcx, eq).unwrap(), Node::mk(mcx, or).unwrap()).unwrap();
+            let and = BoolExpr { boolop: BoolExprType::AND_EXPR, args: both, location: -1 };
+            let mut q = join_query_rels(mcx, TBL, TBL);
+            q.rtable = NodeList::make2(mcx, table(), w.seal()).unwrap();
+            q.jointree = Some(alloc_leak_in(mcx, FromExpr { fromlist: NodeList::make2(mcx, rel(1), rel(2)).unwrap(), quals: Some(Node::mk(mcx, and).unwrap()) }).unwrap());
+            let p = planner(mcx, leak_q(mcx, q), "SELECT .. FROM t, (SELECT .. FROM t x LIMIT 5) w", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap();
+            fn scan<'m>(n: Node<'m>) -> Option<(usize, usize)> {
+                if let Some(s) = n.as_subquery_scan() {
+                    let sub = s.subplan.unwrap();
+                    return Some((s.scan.plan.qual.len(), super::plan_of_node(sub).targetlist.len()));
+                }
+                let p = super::plan_of_node(n);
+                [p.lefttree, p.righttree].into_iter().flatten().find_map(scan)
+            }
+            scan(p.planTree.unwrap()).expect("a scan of the subquery")
+        };
+        assert_eq!(below(1), (1, 3), "the OR on the subquery's own row, over the column it gives now");
+        assert_eq!(below(2), (0, 2), "joined by another column: the rows are not the same");
+    }
+
     /// replan.rs: a plan the engine refuses is planned again under other settings, the cheapest admitted one is the
     /// statement's, and the settings are back after; with none admitted the first plan stands.
     #[test]

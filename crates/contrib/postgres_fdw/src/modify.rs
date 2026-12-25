@@ -919,8 +919,9 @@ fn flush_pending_inserts<'mcx>(
         return Err(connection::remote_error(&res, Some(&st.query)));
     }
     // ExecBatchInsert (nodeModifyTable.c:1411-1412): the rows the remote
-    // reports as inserted (ON CONFLICT DO NOTHING skips are not counted).
-    let n_rows = cmd_tuples(&res.cmd_tag);
+    // reports as inserted (ON CONFLICT DO NOTHING skips are not counted),
+    // never more than were sent (a remote rule can report more, CVE-2026-120149).
+    let n_rows = cmd_tuples(&res.cmd_tag).min(i64::from(n));
     if st.can_set_tag && n_rows > 0 {
         estate.es_processed += n_rows as u64;
     }

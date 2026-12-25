@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Barrier};
 
-use gravity_abi::breaker::{fits_inline_at, Candidates, HashAgg, KeyKind, Rec, RecordLayout, SlotKind, SubSplit, HASHAGG_HDR, MAX_RECORD_KEYS, MAX_RECORD_SLOTS};
+use gravity_abi::breaker::{fits_inline_at, Candidates, HashAgg, KeyKind, Rec, RecordLayout, SlotKind, SubSplit, HASHAGG_HDR, LAYOUT_WORDS, MAX_RECORD_KEYS, MAX_RECORD_SLOTS};
 use gravity_abi::hash::KeyHash;
 use gravity_kernels::table::fold_jit::{self, SETS, WAYS};
 use gravity_kernels::table::owner_fold::{owner_fold, Fold};
@@ -30,11 +30,15 @@ fn layouts(count: usize, seed: u64) -> Vec<RecordLayout> {
             continue;
         }
         let l = RecordLayout::with_sentinel(&keys_k, &slots, true, None);
-        if keys.insert(fold_jit::key(&l)) {
+        if keys.insert(key(&l)) {
             out.push(l);
         }
     }
     out
+}
+
+fn key(l: &RecordLayout) -> [u64; LAYOUT_WORDS] {
+    fold_jit::key(l).expect("an inline layout's fold")
 }
 
 fn records(layout: &RecordLayout, n: usize, domain: u64, seed: u64) -> Vec<u8> {
@@ -129,7 +133,7 @@ fn eight_owners_meeting_one_new_layout_fold_alike() {
         assert!(got.2 == want.2, "the candidate list");
     }
     assert_eq!(fold_jit::COMPILED.load(Ordering::Relaxed) - before, 1, "one compile for the layout");
-    assert!(fold_jit::find(&fold_jit::key(&layout)).is_some_and(|p| p.entry().is_some()), "the layout's fold filed");
+    assert!(fold_jit::find(&key(&layout)).is_some_and(|p| p.entry().is_some()), "the layout's fold filed");
 }
 
 #[test]
@@ -155,7 +159,7 @@ fn more_layouts_than_slots_evict_and_fold_right() {
 #[test]
 fn three_hundred_layouts_three_rounds_recompile_only_where_a_set_overflows() {
     let _one = installed();
-    let set = |l: &RecordLayout| KeyHash::of(&fold_jit::key(l)).part(SETS.trailing_zeros());
+    let set = |l: &RecordLayout| KeyHash::of(&key(l)).part(SETS.trailing_zeros());
     let all = layouts(300, 0xc7c);
     let mut per_set = std::collections::HashMap::new();
     for l in &all {
@@ -181,19 +185,19 @@ fn three_hundred_layouts_three_rounds_recompile_only_where_a_set_overflows() {
 #[test]
 fn a_pinned_fold_outlives_its_set_turning_over() {
     let _one = installed();
-    let set = |l: &RecordLayout| KeyHash::of(&fold_jit::key(l)).part(SETS.trailing_zeros());
+    let set = |l: &RecordLayout| KeyHash::of(&key(l)).part(SETS.trailing_zeros());
     let all = layouts(SETS * WAYS * 6, 0x5e7);
     let first = all[0];
     let same: Vec<&RecordLayout> = all.iter().skip(1).filter(|l| set(l) == set(&first)).take(3 * WAYS).collect();
     assert!(same.len() >= 2 * WAYS, "layouts sharing a set");
     let recs = records(&first, 300, 50, 1);
     let _ = fold_into(&first, &recs, 300, false);
-    let pin = fold_jit::find(&fold_jit::key(&first)).expect("filed");
+    let pin = fold_jit::find(&key(&first)).expect("filed");
     for l in &same {
         let r = records(l, 300, 50, 2);
         assert!(fold_into(l, &r, 300, false) == fold_into(l, &r, 300, true));
     }
-    assert!(fold_jit::find(&fold_jit::key(&first)).is_some(), "the pinned fold stays");
+    assert!(fold_jit::find(&key(&first)).is_some(), "the pinned fold stays");
     drop(pin);
     assert!(fold_into(&first, &recs, 300, false) == fold_into(&first, &recs, 300, true));
 }

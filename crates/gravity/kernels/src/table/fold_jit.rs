@@ -1,8 +1,8 @@
 //! Owner folds compiled per layout, per process: at most `SETS * WAYS` live (a full set evicts an unpinned slot and frees
 //! its code); a miss compiles under a try-lock, never waited on (the other owners fold through the counted loops).
-use super::owner_fold::{full_at, Fold};
+use super::owner_fold::{full_at, Fold, FOLD_KEYS, FOLD_SLOTS};
 use crate::contract::Host;
-use gravity_abi::breaker::{Candidates, HashAgg, RecordLayout, FOLD_OVERFLOW, FOLD_PF, LAYOUT_WORDS};
+use gravity_abi::breaker::{Candidates, HashAgg, RecordLayout, SlotKind, FOLD_OVERFLOW, FOLD_PF, LAYOUT_WORDS};
 use gravity_abi::hash::KeyHash;
 use gravity_abi::program::Entry;
 use gravity_abi::Ctx;
@@ -92,14 +92,32 @@ pub static REFUSED: AtomicU64 = AtomicU64::new(0);
 pub static EVICTED: AtomicU64 = AtomicU64::new(0);
 pub static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Key kinds cleared: the fold never reads them.
-pub fn key(l: &RecordLayout) -> [u64; LAYOUT_WORDS] {
+/// What a compiled fold depends on, in words: an inline layout's own, its key kinds cleared (the fold never reads them); a
+/// wide one's counts, flags and sentinel, then its slot kinds a byte each (its offsets follow from them). Never the wide
+/// tier's address: it lies in a program's arena, and another program's layout may lie there next. `None`: no such fold.
+pub fn key(l: &RecordLayout) -> Option<[u64; LAYOUT_WORDS]> {
+    const KINDS: usize = 1; // the first word of the kinds
+    const _: () = assert!(8 * (LAYOUT_WORDS - KINDS - 1) >= FOLD_SLOTS && core::mem::size_of::<SlotKind>() == 1);
+    if l.is_wide() {
+        let (nw, ns) = (l.nkeys(), l.nslots());
+        if nw > FOLD_KEYS || ns > FOLD_SLOTS {
+            return None;
+        }
+        let mut w = [0u64; LAYOUT_WORDS];
+        w[0] = nw as u64 | (ns as u64) << 8 | (l.sentinel_slot() as u64) << 16 | (l.partition_keys() as u64) << 24 | (l.flags as u64) << 32;
+        for (j, k) in l.slot_kinds().iter().enumerate() {
+            w[KINDS + j / 8] |= (*k as u64) << (8 * (j % 8));
+        }
+        // an inline layout's last word, the wide tier's, is 0
+        w[LAYOUT_WORDS - 1] = 1;
+        return Some(w);
+    }
     let mut w = l.words();
     let at = core::mem::offset_of!(RecordLayout, keys);
     // SAFETY: the layout's bytes as words (`RecordLayout::words`); the key kinds' bytes lie inside them.
     let b = unsafe { core::slice::from_raw_parts_mut(w.as_mut_ptr().cast::<u8>(), 8 * LAYOUT_WORDS) };
     b[at..at + core::mem::size_of_val(&l.keys)].fill(0);
-    w
+    Some(w)
 }
 
 fn set_index(key: &[u64; LAYOUT_WORDS]) -> usize {

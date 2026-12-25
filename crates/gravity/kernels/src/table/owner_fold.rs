@@ -1,7 +1,7 @@
 //! Every fold here merges as `Rec::fold` does: a table folds byte for byte as `HashAgg::fold_run` folds it.
 use crate::ops::sort::topn::t3::{Plan, NPARAMS};
 use crate::ops::sort::topn::t3_dense::{Area, Dense, AREA_PAIRS, AREA_SHIFT};
-use gravity_abi::breaker::{float8_pl, prefetch_read, Candidates, HashAgg, Rec, RecordLayout, SlotKind, SubSplit, FOLD_OVERFLOW, FOLD_PF, LAYOUT_IMPLICIT_COUNT, LAYOUT_KEY_TIES, MAX_RECORD_KEYS, MAX_RECORD_SLOTS, MOVING};
+use gravity_abi::breaker::{float8_pl, prefetch_read, Candidates, HashAgg, Rec, RecordLayout, SlotKind, SubSplit, FOLD_OVERFLOW, FOLD_PF, LAYOUT_IMPLICIT_COUNT, LAYOUT_KEY_TIES, MAX_RECORD_KEYS, MOVING};
 use gravity_abi::hash::KeyHash;
 use super::fold_jit;
 
@@ -13,6 +13,11 @@ pub struct Op {
     pub k: u64,
 }
 
+/// The most key words and slots of a layout with a fold of its own (the wide tier has no bound; its slots' valid bits must
+/// lie in one word).
+pub const FOLD_KEYS: usize = 16;
+pub const FOLD_SLOTS: usize = 24;
+
 const NO_OP: Op = Op { off: 0, j: 0, k: 0 };
 pub const SIGN: u64 = 1 << 63;
 
@@ -21,10 +26,10 @@ pub const SIGN: u64 = 1 << 63;
 #[derive(Clone, Copy)]
 pub struct Fold {
     layout: RecordLayout,
-    adds: [Op; MAX_RECORD_SLOTS],
-    wides: [Op; MAX_RECORD_SLOTS],
-    ext: [Op; MAX_RECORD_SLOTS],
-    rest: [Op; MAX_RECORD_SLOTS],
+    adds: [Op; FOLD_SLOTS],
+    wides: [Op; FOLD_SLOTS],
+    ext: [Op; FOLD_SLOTS],
+    rest: [Op; FOLD_SLOTS],
     n: [u8; 4],
     implicit: Option<Op>,
     valid: Option<usize>,
@@ -35,19 +40,19 @@ pub struct Fold {
 }
 
 impl Fold {
-    /// `None` where a merge reads across slots (`LAYOUT_KEY_TIES`, a hosted state) or the layout is wide.
+    /// `None` where a merge reads across slots (`LAYOUT_KEY_TIES`, a hosted state) or the layout is past `FOLD_KEYS` or `FOLD_SLOTS`.
     pub fn of(l: &RecordLayout) -> Option<Fold> {
         let (nw, ns) = (l.nkeys(), l.nslots());
-        if l.is_wide() || l.flags & LAYOUT_KEY_TIES != 0 || nw == 0 || nw > MAX_RECORD_KEYS || ns > MAX_RECORD_SLOTS {
+        if l.flags & LAYOUT_KEY_TIES != 0 || nw == 0 || nw > FOLD_KEYS || ns > FOLD_SLOTS {
             return None;
         }
         let implicit = l.flags & LAYOUT_IMPLICIT_COUNT != 0;
         let mut f = Fold {
             layout: *l,
-            adds: [NO_OP; MAX_RECORD_SLOTS],
-            wides: [NO_OP; MAX_RECORD_SLOTS],
-            ext: [NO_OP; MAX_RECORD_SLOTS],
-            rest: [NO_OP; MAX_RECORD_SLOTS],
+            adds: [NO_OP; FOLD_SLOTS],
+            wides: [NO_OP; FOLD_SLOTS],
+            ext: [NO_OP; FOLD_SLOTS],
+            rest: [NO_OP; FOLD_SLOTS],
             n: [0; 4],
             implicit: None,
             valid: l.has_validity().then_some(l.valid_off() as usize),
@@ -94,7 +99,7 @@ impl Fold {
     /// The hook's accumulator opens zeroed (`t3_dense::Area::group`): only slots that open at zero ride.
     pub fn dense(l: &RecordLayout) -> Option<Fold> {
         let f = Fold::of(l)?;
-        (f.valid.is_none() && f.nw == 2 && f.n[2] == 0 && f.n[3] == 0).then_some(f)
+        (!l.is_wide() && f.valid.is_none() && f.nw == 2 && f.n[2] == 0 && f.n[3] == 0).then_some(f)
     }
 
     /// The zero key's word sits past the table's last identity, inside the record space (`8 * nw + 8` bytes a record).
@@ -239,7 +244,9 @@ impl Fold {
             5 => run::<5>(t, recs, nrecs, split, cand, self),
             6 => run::<6>(t, recs, nrecs, split, cand, self),
             7 => run::<7>(t, recs, nrecs, split, cand, self),
-            _ => run::<8>(t, recs, nrecs, split, cand, self),
+            8 => run::<8>(t, recs, nrecs, split, cand, self),
+            // wider keys have the compiled fold alone
+            _ => (*t).fold_run(recs, nrecs, split, &mut *cand),
         }
     }
 
@@ -810,13 +817,14 @@ pub unsafe fn owner_fold_ident(params: *const u64, t: *mut HashAgg, recs: *const
 /// # Safety
 /// `FoldFn`'s contract.
 pub unsafe fn owner_fold(_params: *const u64, t: *mut HashAgg, recs: *const u8, nrecs: usize, split: SubSplit, cand: *mut Candidates) -> i64 {
-    let key = fold_jit::key(&(*t).layout);
+    let layout = (*t).layout;
+    let Some(key) = fold_jit::key(&layout) else { return (*t).fold_run(recs, nrecs, split, &mut *cand) };
     if split.depth == 0 {
         if let Some((_pin, e)) = fold_jit::find(&key).and_then(|p| p.entry().map(|e| (p, e))) {
             return fold_jit::run(e, t, recs, nrecs, cand);
         }
     }
-    match Fold::of(&(*t).layout) {
+    match Fold::of(&layout) {
         Some(f) if split.depth == 0 => match fold_jit::get(&f, &key).and_then(|p| p.entry().map(|e| (p, e))) {
             Some((_pin, e)) => fold_jit::run(e, t, recs, nrecs, cand),
             None => f.run(t, recs, nrecs, split, cand),

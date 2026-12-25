@@ -1,13 +1,13 @@
 //! `Fold::run`'s loop for one layout, its constants inline. Every merge equals `Fold::fold`'s: a table folds byte for byte
 //! as the counted loops fold it. No sub-split filter (kernels `owner_fold` sends a sub-split to the loops).
-use gravity_abi::breaker::{Candidates, FOLD_OVERFLOW, FOLD_PF, MAX_RECORD_KEYS, MOVING};
+use gravity_abi::breaker::{Candidates, FOLD_OVERFLOW, FOLD_PF, MOVING};
 use core::mem::offset_of;
 use gravity_expr::emit::hash::{emit_hash_mix, emit_home_at, emit_key_hash_with, Bits};
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
 use gravity_ir::{ConvOp, FloatBinOp, Func, HostFlags, IntBinOp, IntCond, Type, Value};
 use gravity_kernels::contract::entry3;
 use gravity_kernels::table::fold_jit::{FoldCall, SlotHost};
-use gravity_kernels::table::owner_fold::{Fold, Op, SIGN};
+use gravity_kernels::table::owner_fold::{Fold, Op, FOLD_KEYS, SIGN};
 
 /// `(ptr FoldCall) -> i64`, `FoldFn`'s value.
 ///
@@ -16,7 +16,7 @@ use gravity_kernels::table::owner_fold::{Fold, Op, SIGN};
 /// such value is spilled on every record's path).
 pub fn emit(pb: &mut ProgramBuilder, f: &Fold) -> Option<Func> {
     let (rec, sent, nw, _) = f.shape();
-    if rec % 8 != 0 || nw == 0 || nw > MAX_RECORD_KEYS || FOLD_PF * rec > i32::MAX as usize {
+    if rec % 8 != 0 || nw == 0 || nw > FOLD_KEYS || FOLD_PF * rec > i32::MAX as usize {
         return None;
     }
     let host = pb.declare_host("owner_fold_slot", &[Type::Ptr, Type::I64, Type::Ptr, Type::Ptr], Some(Type::I64), entry3::<SlotHost> as *const () as usize, HostFlags { touches_memory: true, worker: true, ..HostFlags::default() });
@@ -44,7 +44,7 @@ pub fn emit(pb: &mut ProgramBuilder, f: &Fold) -> Option<Func> {
     let rec_c = b.iconst(Type::I64, rec as i64);
     let mix0 = emit_hash_mix(&mut b);
     let words = |b: &mut FunctionBuilder<'_>, p: Value| {
-        let mut w = [zero; MAX_RECORD_KEYS];
+        let mut w = [zero; FOLD_KEYS];
         for (k, v) in w.iter_mut().enumerate().take(nw) {
             *v = b.load(Type::I64, p, (8 * k) as i32);
         }

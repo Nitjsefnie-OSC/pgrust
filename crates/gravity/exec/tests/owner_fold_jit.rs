@@ -1,10 +1,10 @@
 //! The compiled owner fold, the counted loops and `HashAgg::fold_run` agree on the return, the table and the candidates.
 
-use gravity_abi::breaker::{fits_inline_at, Candidates, HashAgg, IntervalSum, KeyKind, Rec, RecordLayout, SlotKind, SubSplit, FOLD_OVERFLOW, HASHAGG_HDR, MAX_RECORD_KEYS, MAX_RECORD_SLOTS};
+use gravity_abi::breaker::{fits_inline_at, Candidates, HashAgg, IntervalSum, KeyKind, Rec, RecordLayout, SlotKind, SubSplit, WideLayout, FOLD_OVERFLOW, HASHAGG_HDR, MAX_RECORD_KEYS, MAX_RECORD_SLOTS};
 use gravity_abi::hash::Depth;
 use gravity_exec::table::fold_code::compile;
 use gravity_kernels::table::fold_jit::{self, Made};
-use gravity_kernels::table::owner_fold::Fold;
+use gravity_kernels::table::owner_fold::{Fold, FOLD_KEYS, FOLD_SLOTS};
 
 fn lcg(s: &mut u64) -> u64 {
     *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -12,6 +12,9 @@ fn lcg(s: &mut u64) -> u64 {
 }
 
 use SlotKind::*;
+
+/// The bytes of the largest record here: every key word and slot, each slot a wide average.
+const REC: usize = 8 * FOLD_KEYS + 40 * FOLD_SLOTS + 8;
 
 /// `RecordLayout::new_nn` refuses the integer and code maxima.
 const NN_KINDS: &[SlotKind] = &[Count, SumI64, SumI128, AvgI128, SumF64, MinCode, SumF32, F64Accum, SumNum, AvgNum, SumNumWide, AvgNumWide, IntervalMin, IntervalMax];
@@ -47,7 +50,33 @@ fn layouts(count: usize, seed: u64, pool: &[SlotKind]) -> Vec<RecordLayout> {
     out
 }
 
-fn make_record(buf: &mut [u8; 256], layout: &RecordLayout, keys: &[u64], v: u64, null: bool, big: bool) {
+fn wide(nw: usize, slots: &[SlotKind], validity: bool, sentinel: Option<usize>) -> RecordLayout {
+    let mut all = slots.to_vec();
+    if sentinel.is_none() {
+        all.push(Count);
+    }
+    let (at, off) = (sentinel.unwrap_or(slots.len()), vec![0u32; all.len()].leak());
+    let w = WideLayout::compute_at(vec![KeyKind::I64; nw].leak(), all.leak(), off, validity, at);
+    RecordLayout::wide(Box::leak(Box::new(w)), validity, sentinel.is_none())
+}
+
+/// Layouts of the wide tier, up to the fold's bounds.
+fn wides(count: usize, seed: u64, pool: &[SlotKind]) -> Vec<RecordLayout> {
+    let mut rng = seed;
+    let mut next = |n: usize| (lcg(&mut rng) % n as u64) as usize;
+    (0..count)
+        .map(|i| {
+            let (nw, ns, validity) = (1 + next(FOLD_KEYS), 1 + next(FOLD_SLOTS - 1), next(2) == 0);
+            let (nw, ns) = if i == 0 { (FOLD_KEYS, FOLD_SLOTS - 1) } else { (nw, ns) };
+            let kinds: Vec<SlotKind> = pool.iter().copied().filter(|k| (if validity { VALID_KINDS } else { NN_KINDS }).contains(k)).collect();
+            let slots: Vec<SlotKind> = (0..ns).map(|_| kinds[next(kinds.len())]).collect();
+            let sentinel = if next(2) == 0 { None } else { slots.iter().position(|&k| k == Count) };
+            wide(nw, &slots, validity, sentinel)
+        })
+        .collect()
+}
+
+fn make_record(buf: &mut [u8; REC], layout: &RecordLayout, keys: &[u64], v: u64, null: bool, big: bool) {
     buf.fill(0);
     let r = unsafe { Rec::at(buf.as_mut_ptr(), layout) };
     r.open(keys);
@@ -90,7 +119,7 @@ fn make_record(buf: &mut [u8; 256], layout: &RecordLayout, keys: &[u64], v: u64,
 fn records(layout: &RecordLayout, n: usize, domain: u64, seed: u64, big: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rng = seed;
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; REC];
     for i in 0..n {
         let keys: Vec<u64> = (0..layout.nkeys()).map(|_| lcg(&mut rng) % domain).collect();
         let v = lcg(&mut rng) | lcg(&mut rng) << 40;
@@ -184,7 +213,7 @@ fn cases(n: usize) -> Vec<Case> {
 fn every_layout_compiles_and_folds_as_the_loops_and_the_generic_fold() {
     let (mut bytes, mut us) = (Vec::new(), Vec::new());
     for (pool, seed, count) in [(PLAIN_KINDS, 0xd01u64, 120usize), (VALID_KINDS, 0x9e3, 80), (NN_KINDS, 0x51, 40)] {
-        for layout in layouts(count, seed, pool) {
+        for layout in layouts(count, seed, pool).into_iter().chain(wides(count / 4, seed, pool)) {
             let w = what(&layout);
             let t0 = std::time::Instant::now();
             let c = compiled(&layout);
@@ -221,7 +250,7 @@ fn a_float_sum_that_overflows_refuses() {
 
 #[test]
 fn the_compiled_fold_continues_a_table_the_loops_began() {
-    for layout in layouts(12, 0x77, VALID_KINDS) {
+    for layout in layouts(12, 0x77, VALID_KINDS).into_iter().chain(wides(6, 0x77, VALID_KINDS)) {
         let c = compiled(&layout);
         let f = Fold::of(&layout).expect("a generated fold");
         let (n, rec) = (4000usize, layout.size() as usize);
@@ -245,4 +274,22 @@ fn the_compiled_fold_continues_a_table_the_loops_began() {
         assert_eq!((ca.len, ca.overflow), (cb.len, cb.overflow));
         assert!(a.region == b.region && a.cand == b.cand, "{}", what(&layout));
     }
+}
+
+/// A wide layout's fold is filed under what it is, never under its address: a program's arena goes, and another layout may
+/// lie there next. Past the bounds there is no fold.
+#[test]
+fn a_wide_layouts_fold_is_filed_by_its_shape() {
+    let of = |nw: usize, slots: &[SlotKind], validity: bool, sentinel: Option<usize>| fold_jit::key(&wide(nw, slots, validity, sentinel));
+    let slots = [Count, SumI64, MinI64, SumNum, SumI64, SumI64, SumI64, SumI64, MaxI64, Count];
+    let key = of(12, &slots, true, Some(0));
+    assert!(key.is_some() && key == of(12, &slots, true, Some(0)), "two copies of one layout");
+    let mut other = slots;
+    other[8] = MinI64;
+    for (k, what) in [(of(11, &slots, true, Some(0)), "keys"), (of(12, &other, true, Some(0)), "a slot's kind"), (of(12, &slots, false, Some(0)), "validity"), (of(12, &slots, true, Some(9)), "the sentinel"), (of(12, &slots, true, None), "an implicit count")] {
+        assert!(k.is_some() && k != key, "{what}");
+    }
+    assert_eq!(of(FOLD_KEYS + 1, &slots, true, Some(0)), None);
+    assert_eq!(of(2, &[Count; FOLD_SLOTS + 1], true, Some(0)), None);
+    assert!(Fold::of(&wide(FOLD_KEYS + 1, &slots, true, Some(0))).is_none() && Fold::of(&wide(2, &[Count; FOLD_SLOTS + 1], true, Some(0))).is_none());
 }

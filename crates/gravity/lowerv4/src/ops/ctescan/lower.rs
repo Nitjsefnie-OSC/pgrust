@@ -886,13 +886,16 @@ const HELD: i64 = 2;
 
 /// `Pull::Grow` for CTE `k` (InitPlan `i`), not quiet: the effects licence to run ahead (no VOLATILE call by the InitPlan's
 /// effects, no lock or write; never in the plan-order run), and every pipeline of its pulled set and of the recursive
-/// union's term set (`RECURSIVE_SET`) reads a table, an index of initdb's operators, a constant, a VALUES list or a slot through filters, gates, projections, running window steps, set-operation steps and unpruned union arms whose
+/// union's term set (`RECURSIVE_SET`) reads a table, an index or a bitmap of initdb's operators, a constant, a VALUES list or a slot through filters, gates, projections, hash probes that fill no inner row, running window steps, set-operation steps and unpruned union arms whose
 /// expressions hold no user code, no value of a user type (so no key a step compares is one) and no VOLATILE call (the
-/// effects home's `user_fn`, which reads decompose's `effects::user_code` as D439's cap does, `user_typed`, `volatile`, `volatile_check`), with no group, ending in a store. Anything
+/// effects home's `user_fn`, which reads decompose's `effects::user_code` as D439's cap does, `user_typed`, `volatile`, `volatile_check`), with no group, ending in a store (a producer
+/// in a hash table too: it runs whole at the first pull whatever the budget, as `batches`' producers do). Anything
 /// else, fail closed, pulls one row per miss: user code's raise leaves SPI, GUC or snapshot state the statement cannot
 /// hold (D2044), so no row of it may run ahead to be held.
 fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompose::effects::Licence> {
     use crate::graph::EndKind;
+    use gravity_decompose::join::JoinDesc;
+    use types_nodes::jointype::JoinType;
     use types_nodes::Node;
     let still = |n: Node<'_>| !crate::effects::user_fn(gx, n) && !crate::effects::user_typed(gx, n) && !crate::effects::volatile(gx, n) && !crate::effects::volatile_check(gx, n);
     // the effects licence for running the plan ahead of its readers (denied in the plan-order run, `deny_all`); its recheck
@@ -909,14 +912,17 @@ fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompos
             Source::Range { .. } | Source::Const | Source::Breaker { .. } => true,
             Source::Values { lists, .. } => lists.iter().all(still),
             Source::Index { indexid, keys, recheck, .. } => crate::effects::initdb_index(gx, *indexid, keys) && keys.iter().map(|x| x.value).chain(recheck.iter()).all(still),
+            Source::Bitmap { plan, recheck, .. } => crate::effects::bitmap_all(plan, &|i, keys, _| crate::effects::initdb_index(gx, i, keys) && keys.iter().all(|x| still(x.value))) && recheck.iter().all(still),
             _ => false,
         };
-        let end = matches!(gx.end_kind(q), EndKind::Sink | EndKind::Breaker(BreakerKind::Materialize));
+        let end = matches!(gx.end_kind(q), EndKind::Sink | EndKind::Breaker(BreakerKind::Materialize)) || q != k && gx.end_kind(q) == EndKind::Breaker(BreakerKind::HashBuild);
         src && end && gx.group_at(q).is_none()
             && p.ops.iter().all(|op| match op {
                 Op::Filter(n) | Op::Gate(n) => still(*n),
                 Op::Project(l) => l.iter().all(still),
                 Op::SetOp(_) => true,
+                Op::Join(JoinDesc::Build { keys, .. }) => q != k && keys.iter().all(still),
+                Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, keys, clauses, qual, .. }) => keys.iter().chain(clauses.iter()).chain(qual.iter()).all(still),
                 // its rows leave one behind the other: an error of the step's is held behind the rows before it
                 Op::Running(w) => crate::effects::window_still(&w.win, &still),
                 Op::Append(AppendDesc::Arm { prune: None, .. } | AppendDesc::Feed { .. }) => true,

@@ -16,7 +16,18 @@ fn a_window_over_the_last_row_calls_no_buffer() {
 /// A CTE over such a window and an index scan is pulled many rows at a time, though its lag's argument may overflow.
 #[test]
 fn a_cte_over_a_running_window_is_not_pulled_by_the_row() {
-    let p = common::manifest_dir().join("tests/window/running_cte.plan");
+    grown("tests/window/running_cte.plan");
+}
+
+/// A CTE over a hash join of a bitmap scan (tests/ctescan/join.plan) is pulled many rows at a time, though its sum may
+/// overflow: its hash table is built whole at the first pull whatever the pull asks for.
+#[test]
+fn a_cte_over_a_hash_join_is_not_pulled_by_the_row() {
+    grown("tests/ctescan/join.plan");
+}
+
+fn grown(plan: &str) {
+    let p = common::manifest_dir().join(plan);
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     fires::set(true);
     let l = common::lower_fixture(&text).expect("the fixture decomposes");

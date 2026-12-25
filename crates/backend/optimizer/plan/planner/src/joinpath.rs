@@ -1199,6 +1199,38 @@ fn reltarget_contains_volatile(run: &mut PlannerRun<'_>, rel: RelId) -> PgResult
     Ok(volatil)
 }
 
+/// Whether an input path is parameterized by an outer join computed at this very join: `sjinfo`'s own, or a pushed-down
+/// one completed here by outer-join identity 3, whose relid neither input has (PostgreSQL 52cb122).
+fn awaits_this_join(
+    run: &PlannerRun<'_>,
+    joinrel: RelId,
+    outer_path: PathId,
+    inner_path: PathId,
+    sjinfo: &SpecialJoinInfo<'_>,
+) -> bool {
+    use crate::relnode::{relids_is_empty, relids_is_member, relids_overlap};
+    let root = &run.root;
+    if sjinfo.ojrelid == 0 {
+        return false;
+    }
+    let (outer, inner) = (root.path(outer_path).base(), root.path(inner_path).base());
+    [outer, inner].into_iter().map(crate::pathnode::path_req_outer).any(|req| {
+        if relids_is_empty(req) {
+            return false;
+        }
+        if relids_is_member(sjinfo.ojrelid as i32, req) {
+            return true;
+        }
+        if !relids_overlap(req, &root.rel(joinrel).relids) {
+            return false;
+        }
+        let own = [&root.rel(outer.parent).relids, &root.rel(inner.parent).relids];
+        crate::relnode::relids_members(req).any(|m| {
+            relids_is_member(m, &root.rel(joinrel).relids) && !own.iter().any(|r| relids_is_member(m, r))
+        })
+    })
+}
+
 fn try_nestloop_path<'mcx>(
     run: &mut PlannerRun<'mcx>,
     joinrel: RelId,
@@ -1223,10 +1255,7 @@ fn try_nestloop_path<'mcx>(
         let root = &run.root;
         let inner_paramrels = crate::pathnode::path_req_outer(root.path(inner_path).base());
         let outer_paramrels = crate::pathnode::path_req_outer(root.path(outer_path).base());
-        if sjinfo.ojrelid != 0
-            && (relids_is_member(sjinfo.ojrelid as i32, inner_paramrels)
-                || relids_is_member(sjinfo.ojrelid as i32, outer_paramrels))
-        {
+        if awaits_this_join(run, joinrel, outer_path, inner_path, sjinfo) {
             return Ok(());
         }
         // Input-path parameterizations refer to topmost parents
@@ -1381,15 +1410,7 @@ fn try_mergejoin_path<'mcx>(
             innersortkeys, jointype, inner_unique, sjinfo, restrictlist,
         );
     }
-    if sjinfo.ojrelid != 0
-        && (relids_is_member(
-            sjinfo.ojrelid as i32,
-            crate::pathnode::path_req_outer(run.root.path(inner_path).base()),
-        ) || relids_is_member(
-            sjinfo.ojrelid as i32,
-            crate::pathnode::path_req_outer(run.root.path(outer_path).base()),
-        ))
-    {
+    if awaits_this_join(run, joinrel, outer_path, inner_path, sjinfo) {
         return Ok(());
     }
     let required_outer = crate::pathnode::calc_non_nestloop_required_outer(
@@ -1736,15 +1757,7 @@ fn try_hashjoin_path<'mcx>(
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
     use crate::relnode::{relids_is_empty, relids_is_member, relids_overlap};
-    if sjinfo.ojrelid != 0
-        && (relids_is_member(
-            sjinfo.ojrelid as i32,
-            crate::pathnode::path_req_outer(run.root.path(inner_path).base()),
-        ) || relids_is_member(
-            sjinfo.ojrelid as i32,
-            crate::pathnode::path_req_outer(run.root.path(outer_path).base()),
-        ))
-    {
+    if awaits_this_join(run, joinrel, outer_path, inner_path, sjinfo) {
         return Ok(());
     }
     let required_outer = crate::pathnode::calc_non_nestloop_required_outer(

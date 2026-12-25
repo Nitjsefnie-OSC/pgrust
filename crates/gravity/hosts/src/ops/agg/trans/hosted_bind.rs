@@ -50,8 +50,13 @@ pub(crate) struct Spec {
     pub(crate) resword: Oid,
     pub(crate) aggref: NonNull<()>,
     pub(crate) distinct: Option<crate::ops::group::hosted_distinct::Sorted>,
+    /// `ordered_set_transition` over one input, not DISTINCT: a row past the state's first goes straight to its sort.
+    pub(crate) ordered: bool,
     pub(crate) shared: bool, // D1463: ExecInitAgg's aggshared (another aggregate on this aggtransno, V4R-424): AggStateIsShared
 }
+
+/// pg_proc's `ordered_set_transition` (one aggregated argument; `ordered_set_transition_multi` is another).
+const ORDERED_SET_TRANSITION: Oid = 3970;
 
 /// One aggregate's calls in one slot: its transfn, finalfn and combinefn (when it has one) bound with their frames.
 pub(crate) struct Calls {
@@ -202,7 +207,9 @@ pub(crate) fn specs(aggrefs: &[&'static Aggref<'static>], width: u16, keep: &Mem
         }
         let reslen = match gravity_fn::typesem::storage::len_byval(a.aggtype)? { (_, true) => 0, (len, false) => len };
         let resword = lsyscache::typ::getBaseType(a.aggtype)?;
-        specs.push(Spec { a, shape, ninputs: a.aggargtypes.iter().count() - direct.len(), direct, translen, transbyval, initval, reslen, resword, aggref: NonNull::from(a).cast(), distinct, shared: a.aggtransno >= 0 && aggrefs.iter().filter(|o| o.aggtransno == a.aggtransno).count() > 1 }); // alloc: Exec
+        let ninputs = a.aggargtypes.iter().count() - direct.len();
+        let ordered = shape.aggtransfn == ORDERED_SET_TRANSITION && ninputs == 1 && distinct.is_none();
+        specs.push(Spec { a, shape, ninputs, ordered, direct, translen, transbyval, initval, reslen, resword, aggref: NonNull::from(a).cast(), distinct, shared: a.aggtransno >= 0 && aggrefs.iter().filter(|o| o.aggtransno == a.aggtransno).count() > 1 }); // alloc: Exec
     }
     if parallel {
         // ExecInitAgg's combine phase checks the combinefn as the aggregate's owner too

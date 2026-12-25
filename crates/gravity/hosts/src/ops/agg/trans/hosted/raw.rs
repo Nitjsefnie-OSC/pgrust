@@ -113,6 +113,11 @@ impl AggArena {
             return self.keep_first(k, j, aggno, s, args.read(), nulls.read() != 0);
         }
         let (i, k) = (self.agg(aggno)?, self.slot(ordinal)?);
+        // an ordered-set aggregate's state, opened by its first row: this row's input goes to its sort without the call
+        if self.specs[i].ordered && s.add(STATE_INIT).read() == 1 && s.add(STATE_NULL).read() == 0 && (s.add(STATE_AGGNO) as *const u32).read_unaligned() == aggno {
+            orderedsetaggs::ordered_set_put(Datum::from_u64((s.add(STATE_VALUE) as *const u64).read_unaligned()), Datum::from_u64(args.read()), nulls.read() != 0)?;
+            return Ok(self.counted(k));
+        }
         self.collations_armed(k)?;
         if s.add(STATE_INIT).read() != 0 && (s.add(STATE_AGGNO) as *const u32).read_unaligned() != aggno {
             return Ok(()); // V4R-424: PG's shared transition state (one aggtransno): the aggregate that opened it steps it
@@ -126,7 +131,7 @@ impl AggArena {
     /// The transition proper of aggregate `i` in slot `k` (a DISTINCT aggregate's per distinct value, m6_agg_distinct.rs).
     pub(crate) unsafe fn advance(&mut self, k: usize, i: usize, aggno: u32, s: *mut u8, args: *const u64, nulls: *const u8) -> PgResult<()> {
         let spec = &self.specs[i];
-        let Slot { aggs, node, tmp, calls, .. } = &mut self.slots[k];
+        let Slot { aggs, node, tmp, .. } = &mut self.slots[k];
         let h = &mut aggs[i];
         AggArena::init_parts(node, spec, s, aggno)?;
         let strict = h.transfn.fn_strict;
@@ -178,11 +183,17 @@ impl AggArena {
         value.write_unaligned(new.as_u64());
         s.add(STATE_NULL).write(rnull as u8);
         tmp.reset();
-        *calls = calls.wrapping_add(1);
-        if *calls % 256 == 0 {
-            self.slots[k].charge();
-        }
+        self.counted(k);
         Ok(())
+    }
+
+    /// One transition more in slot `k`: every 256th refreshes the slot's bytes.
+    fn counted(&mut self, k: usize) {
+        let s = &mut self.slots[k];
+        s.calls = s.calls.wrapping_add(1);
+        if s.calls % 256 == 0 {
+            s.charge();
+        }
     }
 
     /// `initialize_aggregate` for a slot not yet holding a state: the initcond (a per-group copy when by reference), and

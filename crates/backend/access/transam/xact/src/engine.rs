@@ -1157,6 +1157,8 @@ fn CommitTransactionCommandInternal() -> PgResult<bool> {
             }
             match cur_block_state() {
                 TBLOCK_END => {
+                    // a subtransaction may have switched to read-only: AND CHAIN takes the outer one's (PostgreSQL 3ec393a)
+                    let savetc = save_transaction_characteristics_in(xp);
                     CommitTransaction(xp)?;
                     xp.with(|s| s.current_mut().block_state = TBLOCK_DEFAULT);
                     if xp.with(|s| s.current().chain) {
@@ -1264,7 +1266,10 @@ fn AbortCurrentTransactionInternal() -> PgResult<bool> {
         }
 
         TBLOCK_INPROGRESS | TBLOCK_PARALLEL_INPROGRESS => {
+            // AbortTransaction resets them; ROLLBACK AND CHAIN wants them (PostgreSQL 3ec393a)
+            let savetc = save_transaction_characteristics_in(xp);
             AbortTransaction(xp)?;
+            RestoreTransactionCharacteristics(savetc);
             xp.with(|s| s.current_mut().block_state = TBLOCK_ABORT);
             // CleanupTransaction happens when we exit TBLOCK_ABORT_END
         }

@@ -3169,31 +3169,34 @@ impl<'m> TuplesortData<'m> {
         if !whole || tuples.len() > UNCHECKED_MAX || tuples.iter().any(|t| t.isnull1) {
             return false;
         }
+        // the words alone are sorted, a third of the tuples' bytes, and written back
+        let mut words = PgVec::new_in(self.mcx);
+        if words.try_reserve_exact(tuples.len()).is_err() {
+            return false;
+        }
         let desc = self.sort_keys[0].ssup_reverse;
         macro_rules! by {
-            ($key:expr) => {{
-                let key = $key;
+            ($word:expr, $datum:expr) => {{
+                words.extend(tuples.iter().map(|t| $word(t.datum1)));
+                words.sort_unstable();
                 if desc {
-                    tuples.sort_unstable_by_key(|t| core::cmp::Reverse(key(t.datum1)));
-                } else {
-                    tuples.sort_unstable_by_key(|t| key(t.datum1));
+                    words.reverse();
                 }
+                tuples.iter_mut().zip(&words).for_each(|(t, &w)| t.datum1 = $datum(w));
             }};
         }
+        // a float's bits as an integer of its order, a negative's below its sign reversed, and back
+        let folded = |w: i64| w ^ ((w >> 63) as u64 >> 1) as i64;
         match self.sort_keys[0].comparator {
-            SortComparator::SignedI64 => by!(|d: Datum| d.as_i64()),
-            SortComparator::Int32 => by!(|d: Datum| d.as_i32()),
-            SortComparator::Int16 => by!(|d: Datum| d.as_i16()),
-            SortComparator::Uint32 => by!(|d: Datum| d.as_u32()),
+            SortComparator::SignedI64 => by!(|d: Datum| d.as_i64(), Datum::from_i64),
+            SortComparator::Int32 => by!(|d: Datum| d.as_i32() as i64, |w| Datum::from_i32(w as i32)),
+            SortComparator::Int16 => by!(|d: Datum| d.as_i16() as i64, |w| Datum::from_i16(w as i16)),
+            SortComparator::Uint32 => by!(|d: Datum| d.as_u32() as i64, |w| Datum::from_u32(w as u32)),
             SortComparator::Float64 => {
                 if tuples.iter().any(|t| t.datum1.as_f64().is_nan() || t.datum1.as_f64().to_bits() == 1 << 63) {
                     return false;
                 }
-                // the bits of any other float order as integers, a negative's below its sign reversed
-                by!(|d: Datum| {
-                    let w = d.as_f64().to_bits() as i64;
-                    w ^ ((w >> 63) as u64 >> 1) as i64
-                })
+                by!(|d: Datum| folded(d.as_f64().to_bits() as i64), |w| Datum::from_f64(f64::from_bits(folded(w) as u64)))
             }
             _ => return false,
         }

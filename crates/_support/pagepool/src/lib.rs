@@ -681,6 +681,21 @@ pub unsafe fn give_back_any(lo: usize, len: usize, huge: bool) -> core::ffi::c_i
     unsafe { pagegive::give_back(lo, len, m) }
 }
 
+/// `give_back_any` for blocks of a region whose owner writes to none of them again, however small they are: a superpage's
+/// folio is split before a part of it goes back, where the modes that spare a superpage in use would keep the part.
+/// # Safety
+/// As `pagegive::give_back`.
+#[cfg(target_os = "linux")]
+pub unsafe fn give_back_dead(lo: usize, len: usize) -> core::ffi::c_int {
+    if thp_partial() == 0 || !owns(lo as *const u8) || !span::huge_at(lo) {
+        // SAFETY: the caller's contract.
+        return unsafe { give_back_any(lo, len, true) };
+    }
+    os::split_partial(lo, len);
+    // SAFETY: the caller's contract.
+    unsafe { pagegive::give_back(lo, len, pagegive::Mapping::Pool { huge: true }) }
+}
+
 /// D4760 `THP_KEEP` for `give_back_any`: the whole superpages inside `[lo, lo + len)` go back; the parts of superpages
 /// the range only covers in part stay mapped, written zero (the contract: the range reads zero after). With no whole
 /// superpage inside, nothing is done and -1 is returned: the callers' refusal road (they zero or keep the bytes

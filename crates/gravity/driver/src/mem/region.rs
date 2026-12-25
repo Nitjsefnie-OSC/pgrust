@@ -1839,7 +1839,7 @@ pub(crate) fn give_pages_inside(ptr: *const u8, bytes: usize) {
     let (lo, hi) = ((ptr as usize).next_multiple_of(page), (ptr as usize + bytes) / page * page);
     if hi > lo {
         // SAFETY: whole pages of the caller's block, whose bytes are dead (`Merge::folded_blocks`)
-        unsafe { pagepool::give_back_any(lo, hi - lo, true) };
+        unsafe { pagepool::give_back_dead(lo, hi - lo) };
     }
 }
 

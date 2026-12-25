@@ -155,6 +155,17 @@ fn thp_partial_modes() {
         assert!(all(q, BLOCK, 0), "mode 2: a run taken again from the OS reads zero");
     }
 
+    // mode 3 (the default) spares a superpage in use from an inline give-back; `give_back_dead` takes the part all the same
+    set_thp_partial(3);
+    fill(sa, 8 * MIB, 0xcd);
+    // SAFETY: inside our span, its bytes dead to the test.
+    unsafe {
+        assert_eq!(give_back_any(sa + RUN, RUN, true), -1, "mode 3: part of a superpage in use is kept");
+        assert_eq!(give_back_dead(sa + RUN, RUN), 0);
+    }
+    assert_eq!((resident(sa + RUN, RUN), resident(sa + 2 * RUN, RUN)), (0, RUN), "the dead part alone left the process");
+    assert!(all(sa, RUN, 0xcd) && all(sa + RUN, RUN, 0) && all(sa + 2 * RUN, 8 * MIB - 2 * RUN, 0xcd));
+
     set_thp_partial(0);
     // SAFETY: ours, each freed once.
     unsafe {

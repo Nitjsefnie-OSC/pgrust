@@ -681,7 +681,8 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
 }
 
 /// PGRCSERVE M1 (`WritePlan::defer`, PGRCSERVE.md §1.4): not for a one-row source, RETURNING of a system column but tableoid,
-/// or a per-row call that acts past itself (source, RETURNING, check options, the statement's other subplans).
+/// or a per-row call that acts past itself (source, RETURNING, check options, the statement's other plans), or another
+/// writer, which may look for this one's rows (ON CONFLICT, a row trigger).
 fn insert_defer<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> bool {
     let Some(src) = mt.plan.lefttree else { return false };
     if src.node_tag() == NodeTag::T_Result && src.as_plan().is_some_and(|p| p.lefttree.is_none()) {
@@ -700,7 +701,10 @@ fn insert_defer<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> bool {
         return false;
     }
     let me = mt as *const ModifyTable<'_> as *const u8;
-    !b.stmt.subplans.iter().flatten().any(|r| r.as_modify_table().is_none_or(|m| !core::ptr::eq(m as *const ModifyTable<'_> as *const u8, me)) && acts(crate::rerun::of_plan(b.stmt, b.facts, b.arena, r)))
+    !b.stmt.planTree.into_iter().chain(b.stmt.subplans.iter().flatten()).any(|r| match r.as_modify_table() {
+        Some(m) => !core::ptr::eq(m as *const ModifyTable<'_> as *const u8, me),
+        None => acts(crate::rerun::of_plan(b.stmt, b.facts, b.arena, r)),
+    })
 }
 
 /// D3681: the plan node id of the Append under top-level UPDATE / DELETE `mt` whose twin scans may be read as one relation

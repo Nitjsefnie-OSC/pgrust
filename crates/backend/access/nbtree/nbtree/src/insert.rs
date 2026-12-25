@@ -199,50 +199,10 @@ fn bt_doinsert<'mcx>(
     let mut insertstate = InsertState::new(itup, &mut itup_key);
 
     let mut stack: ::mcx::PgVec<'mcx, StackEntry> = ::mcx::PgVec::new_in(mcx);
-    // C's `goto search` restart after waiting out a conflicting inserter.
-    loop {
+    if checkingunique {
+        is_unique = bt_search_unique(mcx, rel, heap_rel, &mut insertstate, check_unique, &mut frame, &mut stack)?;
+    } else {
         bt_search_insert(rel, heap_rel, &mut insertstate, &mut frame, &mut stack)?;
-
-        if !checkingunique {
-            break;
-        }
-        // SAFETY: insertstate.buf pinned + write-locked by the search.
-        let (xwait, speculative_token) = unsafe {
-            bt_check_unique(
-                mcx,
-                rel,
-                &mut insertstate,
-                heap_rel,
-                check_unique,
-                &mut is_unique,
-                &mut frame,
-            )?
-        };
-        if TransactionIdIsValid(xwait) {
-            let pin = insertstate.buf.take().expect("leaf pinned");
-            bt_relbuf(rel, pin)?;
-            // Speculative insertion: wait for its verdict, not the whole xact.
-            let heap_tid = unsafe { t_tid(itup) };
-            if speculative_token != 0 {
-                lmgr::SpeculativeInsertionWait(xwait, speculative_token)?;
-            } else {
-                lmgr::XactLockTableWait(
-                    xwait,
-                    Some(rel),
-                    Some(&heap_tid),
-                    ::types_storage::lock::XLTW_Oper::InsertIndex,
-                )?;
-            }
-            stack.clear();
-            debug_assert!(!insertstate.bounds_valid);
-            continue;
-        }
-
-        if insertstate.itup_key.heapkeyspace {
-            // SAFETY: owned image.
-            insertstate.itup_key.scantid = Some(unsafe { t_tid(itup) });
-        }
-        break;
     }
 
     if !matches!(check_unique, IndexUniqueCheck::UNIQUE_CHECK_EXISTING) {
@@ -290,6 +250,48 @@ fn bt_doinsert<'mcx>(
         bt_relbuf(rel, buf)?;
     }
 
+    Ok(is_unique)
+}
+
+/// The leaf of a unique index the entry goes to, found by its key alone and checked for a live equal entry (another
+/// transaction's waited for); the entry's TID is back in the key. `_bt_check_unique`'s answer.
+pub(crate) fn bt_search_unique<'mcx>(
+    mcx: Mcx<'mcx>,
+    rel: &Relation<'mcx>,
+    heap_rel: &Relation<'mcx>,
+    insertstate: &mut InsertState<'_>,
+    check_unique: IndexUniqueCheck,
+    frame: &mut OrderProcFrame,
+    stack: &mut ::mcx::PgVec<'mcx, StackEntry>,
+) -> PgResult<bool> {
+    let itup = insertstate.itup;
+    let mut is_unique = false;
+    // C's `goto search` restart after waiting out a conflicting inserter.
+    loop {
+        bt_search_insert(rel, heap_rel, insertstate, frame, stack)?;
+        // SAFETY: insertstate.buf pinned + write-locked by the search.
+        let (xwait, speculative_token) =
+            unsafe { bt_check_unique(mcx, rel, insertstate, heap_rel, check_unique, &mut is_unique, frame)? };
+        if !TransactionIdIsValid(xwait) {
+            break;
+        }
+        let pin = insertstate.buf.take().expect("leaf pinned");
+        bt_relbuf(rel, pin)?;
+        // SAFETY: the caller's live image
+        let heap_tid = unsafe { t_tid(itup) };
+        // Speculative insertion: wait for its verdict, not the whole xact.
+        if speculative_token != 0 {
+            lmgr::SpeculativeInsertionWait(xwait, speculative_token)?;
+        } else {
+            lmgr::XactLockTableWait(xwait, Some(rel), Some(&heap_tid), ::types_storage::lock::XLTW_Oper::InsertIndex)?;
+        }
+        stack.clear();
+        debug_assert!(!insertstate.bounds_valid);
+    }
+    if insertstate.itup_key.heapkeyspace {
+        // SAFETY: the caller's live image
+        insertstate.itup_key.scantid = Some(unsafe { t_tid(itup) });
+    }
     Ok(is_unique)
 }
 
@@ -992,7 +994,7 @@ fn unique_violation<'mcx>(
 }
 
 // ItemIdMarkDead + BTP_HAS_GARBAGE hint stores (same contract as killitems).
-unsafe fn mark_item_dead(page: &PageRef<'_>, offnum: OffsetNumber) {
+pub(crate) unsafe fn mark_item_dead(page: &PageRef<'_>, offnum: OffsetNumber) {
     let off = SizeOfPageHeaderData
         + (offnum as usize - 1) * core::mem::size_of::<::types_storage::bufpage::ItemIdData>();
     let p = page
@@ -1005,7 +1007,7 @@ unsafe fn mark_item_dead(page: &PageRef<'_>, offnum: OffsetNumber) {
     p.write(iid);
 }
 
-unsafe fn set_page_has_garbage(page: &PageRef<'_>) {
+pub(crate) unsafe fn set_page_has_garbage(page: &PageRef<'_>) {
     let off =
         crate::page::page_special_off(page) + core::mem::offset_of!(BTPageOpaqueData, btpo_flags);
     let p = page.as_ptr().add(off).cast::<u16>().cast_mut();

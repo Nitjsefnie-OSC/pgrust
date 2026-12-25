@@ -115,6 +115,7 @@ pub fn drive(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, scratch: &mut
         }
         Ok(ran)
     });
+    let out = out.map_err(gravity_hosts::ops::modifytable::trigger_stmt::earlier_conflict);
     // D4474: the wire node keeps at most FRAME_KEEP of its framing buffer past the run (printtup's shutdown frees its row buffer)
     if let Some(w) = wire.as_deref_mut() {
         w.end_run();

@@ -1461,7 +1461,8 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
         }
         State::Created => Err(crate::glue::internal("gravity_entry: ExecutorRun before ExecutorStart")),
         State::Explained => Err(crate::glue::internal("gravity_entry: ExecutorRun of an EXPLAIN without ANALYZE")),
-    });
+    })
+    .map_err(gravity_hosts::ops::modifytable::trigger_stmt::earlier_conflict);
     drop(nested);
     if let Err(e) = &r {
         crate::runner::note_tag_refused(e); // D4206: a run-ahead error's refusal is the statement's here

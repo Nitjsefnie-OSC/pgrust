@@ -53,6 +53,16 @@ seam_core::seam!(
     ) -> PgResult<bool>
 );
 
+// The referencing column of a foreign key whose check says the same for every row of one value: a key of one column,
+// compared by an operator of the system's, to a parent that is no partitioned table (`check_memo` remembers its keys by
+// the same rule).
+seam_core::seam!(
+    pub fn ri_fkey_check_column<'mcx>(
+        trigger: &Trigger<'mcx>,
+        fk_rel: &Relation<'mcx>,
+    ) -> PgResult<Option<i16>>
+);
+
 // Statement-level UPDATE/DELETE events run the same *_upd_check_required
 // entry with NULL slots (trigger.c:6470): ri_FetchConstraintInfo rejects
 // every SQL-creatable trigger before either slot is read.

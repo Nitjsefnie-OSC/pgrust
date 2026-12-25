@@ -263,6 +263,23 @@ impl TriggerHost {
         trigger::ExecARInsertTriggers(mcx, heap, desc.as_ref(), tid, recheck, if moved.is_some() { None } else { capture }, Some(&mut when), conv.as_ref())
     }
 
+    fn when_on_insert(&self) -> bool {
+        let row = |t: &types_trigger::Trigger<'_>| TRIGGER_FOR_ROW(t.tgtype) && TRIGGER_FOR_INSERT(t.tgtype) && t.tgqual.is_some();
+        self.after && self.desc.as_ref().is_some_and(|d| d.triggers.iter().any(row))
+    }
+
+    /// Whether a row's own INSERT calls anything of the user's: a BEFORE ROW trigger, an AFTER ROW trigger's WHEN.
+    pub(crate) fn calls_at_insert(&self) -> bool {
+        self.before.is_some() || self.when_on_insert()
+    }
+
+    /// The triggers whose events an inserted row queues, if its place is all they ask for now: none is captured for a
+    /// transition table (rows_later.rs).
+    pub(crate) fn insert_events(&self) -> Option<Option<Rc<TriggerDesc<'static>>>> {
+        let captures = self.stmt.as_ref().is_some_and(|s| s.borrow().captures());
+        (!captures && !self.calls_at_insert()).then(|| self.desc.clone().filter(|d| self.after && d.trig_insert_after_row))
+    }
+
     pub fn reads_rows(&self) -> bool {
         self.after || self.before.is_some()
     }

@@ -20,6 +20,7 @@ use types_snapshot::SnapshotData;
 use types_storage::lock::{NoLock, RowExclusiveLock};
 use types_tuple::ItemPointerData;
 
+use crate::ops::modifytable::rows_later::HeldRows;
 use crate::ops::modifytable::index_maint::{IndexMaint, IndexRecipe};
 use crate::ops::modifytable::trigger::{Bound, StmtOf, TriggerHost};
 use crate::ops::modifytable::trigger_stmt::{MergeOps, StmtTriggers};
@@ -75,6 +76,8 @@ pub struct WriteHost {
     heap: Option<Relation<'static>>,
     parked: Option<Weak<RelationData<'static>>>,
     maint: IndexMaint,
+    /// This execution's rows held back (rows_later.rs), from its first on.
+    bulk: Option<Rc<RefCell<HeldRows>>>,
     slot: Option<SlotData<'static>>,
     cid: CommandId,
     recheck_pos: ScanPos,
@@ -270,7 +273,7 @@ fn tm_error(what: &'static str, r: TM_Result, tmfd: &TM_FailureData, cid: Comman
 
 impl WriteHost {
     pub fn new(plan: &WritePlan) -> WriteHost {
-        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
+        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), bulk: None, slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
     }
 
     /// H-f: THIS statement's MERGE subcommands (`fireBSTriggers`' set; a view's per-action INSTEAD OF hosts).
@@ -565,14 +568,14 @@ impl WriteHost {
     }
 
     /// Whether the rows' index entries may wait for the statement's end (index_later.rs): `defer`'s rule over a heap, and no
-    /// call of the row's own write (a BEFORE ROW trigger, a CHECK) that could look for the rows before it.
+    /// call of the row's own write (a BEFORE ROW trigger, an AFTER ROW trigger's WHEN, a CHECK) that could look for the rows before it.
     fn hold_entries(&self, heap: &Relation<'_>) -> bool {
         self.recipe.defer
             && self.recipe.conflict == Conflict::None
             && !self.moved_in
             && !self.routed
             && heap_rel(heap)
-            && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
+            && !self.triggers.as_ref().is_some_and(|t| t.calls_at_insert())
             && !heap.rd_att.constr.as_deref().is_some_and(|c| c.num_check > 0 || c.relchecks > 0)
     }
 
@@ -661,6 +664,7 @@ impl WriteHost {
         let closed = self.oc.take().map_or(Ok(()), execindexing::ExecCloseIndices);
         self.oc_scratch.reset_exec();
         closed?;
+        self.bulk = None;
         self.maint.unbind()?;
         self.parked = park(self.heap.take())?;
         self.moved = false;
@@ -725,6 +729,12 @@ impl WriteHost {
         let fresh = !self.maint.is_open();
         if !self.maint.open(self.scratch.mcx(), heap)? {
             return Ok(false);
+        }
+        if fresh && op == WriteOp::Insert && !self.sys.on {
+            let events = self.triggers.as_ref().map_or(Some(None), TriggerHost::insert_events);
+            if let (Some(entries), Some(events)) = (self.maint.holders(), events) {
+                self.bulk = HeldRows::file(heap, self.cid, entries, events)?;
+            }
         }
         if fresh && self.recipe.cmd == Cmd::Update {
             // H-a (D235): the indexUnchanged hints over ExecGetAllUpdatedCols (the stored generated columns an UPDATE
@@ -1027,6 +1037,14 @@ impl WriteHost {
                 if !self.routed || self.triggers.as_ref().is_some_and(|t| t.before_insert_row()) {
                     self.partition.check(self.scratch.mcx(), self.oc_scratch.exec_mcx(), mcx, heap, &self.values[..n], &self.nulls[..n], self.modified, false, self.root.as_ref())?;
                 }
+                if let Some(rows) = self.bulk.as_ref() {
+                    let mut rows = rows.borrow_mut();
+                    let placed = rows.push(heap, &self.values[..n], &self.nulls[..n])?;
+                    self.maint.insert(mcx, heap, placed.as_ref(), values, isnull, false, false)?;
+                    rows.settle(heap)?;
+                    drop(rows);
+                    return self.row_end(mcx, heap, n, Outcome::Done);
+                }
                 let tid = if tableam_vocab::TableAm::of(heap) == Some(tableam_vocab::TableAm::Heap) {
                     let mut tup = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
                     heapam::heap_insert(heap, tup.as_tuple_mut(), self.cid, 0, None)?;
@@ -1040,7 +1058,7 @@ impl WriteHost {
                 self.inserted = tid;
                 // PGRCSERVE M1: a deferred row has no position yet; its entries come once its AM places it (the drain)
                 if !self.defer || types_tuple::itemptr::ItemPointerIsValid(&tid) {
-                    self.maint.insert(mcx, heap, &tid, values, isnull, false, false)?;
+                    self.maint.insert(mcx, heap, Some(&tid), values, isnull, false, false)?;
                 }
                 if self.defer {
                     crate::ops::modifytable::trigger_stmt::drain_placed(self.oc_scratch.exec_mcx(), heap)?;
@@ -1087,7 +1105,7 @@ impl WriteHost {
                 };
                 let indexed = o == Outcome::Done && update_indexes != TU_UpdateIndexes::TU_None;
                 if indexed {
-                    self.maint.insert(mcx, heap, &new_tid, values, isnull, update_indexes == TU_UpdateIndexes::TU_Summarizing, true)?;
+                    self.maint.insert(mcx, heap, Some(&new_tid), values, isnull, update_indexes == TU_UpdateIndexes::TU_Summarizing, true)?;
                 }
                 if o == Outcome::Done {
                     if let Some(t) = self.triggers.as_mut() {

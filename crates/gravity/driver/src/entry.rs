@@ -1351,8 +1351,9 @@ impl Entry {
         }
         let gate = || exec.node.owner_refuses(Some(slot));
         let region = crate::section::own_all(merge, ctx, &exec.node.spill, Some(slot), &[partial], &files[..nf], site, pbits, &mut [], &gate, exec.node.owner_give_floor())?;
-        let dst = exec.node.slot_region(slot);
-        crate::section::owned_header(dst, region)
+        crate::section::owned_header(exec.node.slot_region(slot), region)?;
+        exec.node.give_folded(slot);
+        Ok(())
     }
 
     /// C10 2b (D3582): the width-1 arm's batched road, when producer `p`'s slot takes it (`mem::batch::fold_for`): the

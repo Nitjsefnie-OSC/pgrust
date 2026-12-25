@@ -672,6 +672,20 @@ impl Merge for HashAggPartial {
         }
     }
 
+    /// A phase-1 table's chain of `part`, block by block (`BLOCK_STAGGER` short of 32 KiB each); nothing while a dense form
+    /// may miss its domain, which folds every partition again (D597).
+    fn folded_blocks(&self, part: u32, partials: &[Partial<'_>], give: &mut dyn FnMut(*const u8, usize)) {
+        if self.plain.is_some() {
+            return;
+        }
+        // bounded("small-fixed: one partial per worker, at most SLOTS (256); a partial's chain of the partition, given by blocks")
+        for t in partials.iter().filter_map(|p| T1::of(p.bytes)) {
+            for b in t.chain(part) {
+                give(b.ptr, b.recs * t.layout.size() as usize);
+            }
+        }
+    }
+
     fn finish_owners(&self, leader: &mut [u8], width: u16, owner_bytes: u32) -> Result<()> {
         if leader.len() < OWNED_HDR {
             return Err(Error::Unsupported(UNSUPPORTED_SCRATCH));

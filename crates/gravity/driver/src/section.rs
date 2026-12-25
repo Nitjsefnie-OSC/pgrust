@@ -606,6 +606,10 @@ fn fire_small_open(partials: &[Partial<'_>]) {
     }
 }
 
+/// The least record bytes an owner phase gives back partition by partition (`Merge::folded_blocks`): a call to the kernel a
+/// 32 KiB block, which a small fold's memory is not worth.
+pub(crate) const FOLD_GIVES_MIN: usize = 32 << 20;
+
 fn cut_zeroed(len: usize, two_round: bool) -> usize {
     if two_round { len } else { crate::node::ZERO_PREFIX.min(len) }
 }
@@ -818,6 +822,15 @@ fn own_all_lent(step: &mut cancelpoll::Step, merge: &dyn Merge, ctx: *mut gravit
     // the partition's records (or `KEPT_SAVE_FREE`): a partition that overflows the region then folds again from that state
     // in the grown one, and the partitions before it are not folded again. `round1` folds from partition `from` on; its
     // error carries the partition it stopped at (`1 << pbits`: the round's end).
+    // a large one-round fold gives each partition's phase-1 records back as it is folded, so the owner's runs grow into the
+    // room they leave: only where no partition can overflow its table and so none is folded twice (a table space of four
+    // times the largest partition's records, half of it slots at most half full, and no spare cut from a partial's region)
+    let gives = held >= FOLD_GIVES_MIN && !two_round && !bounded && kept.is_none() && spare_len == 0 && region.len >= ask && {
+        bufs.parts.resize(1 << pbits, 0); // alloc: Cold
+        let most = |b: &OwnBufs| b.parts.iter().copied().max().unwrap_or(0) as usize;
+        let space = region.len.saturating_sub(raw::owner_top(region).table_off as usize);
+        merge.part_record_bytes(partials, files, pbits, &mut bufs.parts) && space >= 4 * most(&bufs)
+    };
     let save_end = kept.and_then(|k| k.end);
     let round1 = |step: &mut cancelpoll::Step, region: crate::sink::Region, from: u32, bufs: &mut OwnBufs| -> core::result::Result<(), (u32, Error)> {
         let mut flush = || flush_round2(merge, spill, slot, region);
@@ -831,6 +844,9 @@ fn own_all_lent(step: &mut cancelpoll::Step, merge: &dyn Merge, ctx: *mut gravit
                 bufs.saved = part;
             }
             merge.own_partition(region, part, pbits, partials, files, site, cancel, 1, &mut flush).map_err(|e| (part, e))?;
+            if gives {
+                merge.folded_blocks(part, partials, &mut |p, n| crate::mem::region::give_pages_inside(p, n));
+            }
         }
         let _end = cancelpoll::step("section own_all: the round's end");
         merge.end_round(region, &mut flush).map_err(|e| (1u32 << pbits, e))

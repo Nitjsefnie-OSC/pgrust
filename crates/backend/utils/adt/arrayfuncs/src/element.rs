@@ -935,7 +935,10 @@ fn array_set_element_impl<'mcx>(
         if n_subscripts != 1 {
             return Err(wrong_subscripts());
         }
-        if indx[0] < 0 || indx[0] >= arraytyplen / elmlen {
+        // CVE-2026-116321: the last byte of a "name" stays zero.
+        let isname = elmlen == 1 && arraytyplen == types_core::NAMEDATALEN;
+        let numelems = if isname { arraytyplen - 1 } else { arraytyplen / elmlen };
+        if indx[0] < 0 || indx[0] >= numelems {
             return Err(subscript_out_of_range());
         }
         if isnull {
@@ -948,6 +951,11 @@ fn array_set_element_impl<'mcx>(
         out.extend_from_slice(&array[..arraytyplen as usize]);
         let pos = indx[0] as usize * elmlen as usize;
         array_cast_and_set(data_value, elmlen, elmbyval, elmalign, &mut out[pos..]);
+        // An element assignment must not leave the name invalidly encoded.
+        if isname {
+            let len = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+            mbutils::pg_verifymbstr(&out[..len], false)?;
+        }
         return Ok(out);
     }
 

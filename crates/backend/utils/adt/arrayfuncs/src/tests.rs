@@ -2735,3 +2735,16 @@ fn element_append_past_max_alloc_size_is_a_flat_size_error() {
     assert_eq!(err.message(), "array size exceeds the maximum allowed (1073741823)");
     assert_eq!(err.sqlstate(), ::types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED);
 }
+
+#[test]
+fn name_element_assignment_keeps_last_byte() {
+    let ctx = MemoryContext::new("t");
+    let name = [0u8; 64];
+    let set = |i: i32| {
+        crate::element::array_set_element(
+            ctx.mcx(), &name, &[i], Datum::from_i32(b'a' as i32), false, 64, 1, true, b'c',
+        )
+    };
+    assert_eq!(set(62).unwrap()[62], b'a');
+    assert_eq!(set(63).unwrap_err().message(), "array subscript out of range");
+}

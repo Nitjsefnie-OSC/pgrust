@@ -1675,6 +1675,7 @@ dependencies = [
  "guc_tables",
  "hashfn",
  "lsyscache",
+ "mbutils",
  "mcx",
  "numutils",
  "pg_string",

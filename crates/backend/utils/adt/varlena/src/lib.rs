@@ -306,8 +306,13 @@ pub fn bttext_pattern_cmp(t1: &[u8], t2: &[u8]) -> i32 {
     varstrfastcmp_c(t1, t2)
 }
 
-pub fn btvarstrequalimage(collid: Oid) -> PgResult<bool> {
+/// False for bpchar_ops, whose equal values can differ in trailing spaces; the catalog still
+/// names this function for it.
+pub fn btvarstrequalimage(opcintype: Oid, collid: Oid) -> PgResult<bool> {
     check_collation_set(collid)?;
+    if opcintype == types_core::catalog::BPCHAROID {
+        return Ok(false);
+    }
     collation_is_deterministic(collid)
 }
 

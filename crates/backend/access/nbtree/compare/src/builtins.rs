@@ -54,10 +54,10 @@ pub fn fc_btoidvectorcmp(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) ->
     Ok(Datum::from_i32(crate::btoidvectorcmp(a, a_values, b, b_values)))
 }
 
-// btequalimage (nbtutils.c): unconditionally true for these opclasses.
+// btequalimage (datum.c): true except for bpchar_pattern_ops, whose equal values can differ in
+// trailing spaces; the catalog still names this function for it.
 pub fn fc_btequalimage(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    let _ = fcinfo;
-    Ok(Datum::from_bool(true))
+    Ok(Datum::from_bool(fcinfo.arg_oid(0) != ::types_core::catalog::BPCHAROID))
 }
 
 const fn b(foid: Oid, name: &'static str, func: PGFunction) -> FmgrBuiltin {

@@ -63,7 +63,6 @@ use ::bufmgr::{
 };
 
 const INVALID_BTREE_LEVEL: u32 = InvalidBlockNumber;
-const INTERVAL_BTREE_FAM_OID: Oid = 1982;
 const Anum_pg_index_indcheckxmin: i32 = 12;
 const OPAQUE_MAXALIGN: usize = 16;
 // heaptoast.h:68: TOAST_INDEX_TARGET = MaxHeapTupleSize / 16 (510), the cut nbtree::itup's index_form_tuple compresses
@@ -242,27 +241,10 @@ fn bt_index_check_callback<'mcx>(
         )));
     }
     if allequalimage && !bt_allequalimage(indrel)? {
-        // upstream 12c32bbc8582 (18.5): amcheck: Fix missing allequalimage
-        // corruption report. The interval-opfamily scan only decides whether
-        // to add the hint; the corruption error must fire for every opclass.
-        let mut has_interval_ops = false;
-        for i in 0..indrel.indnkeyatts() as usize {
-            if indrel.rd_opfamily[i] == INTERVAL_BTREE_FAM_OID {
-                has_interval_ops = true;
-                break;
-            }
-        }
-        let mut err = PgError::error(format!(
+        return Err(index_corrupted(format!(
             "index \"{}\" metapage incorrectly indicates that deduplication is safe",
             indrel.name()
-        ))
-        .with_sqlstate(ERRCODE_INDEX_CORRUPTED);
-        if has_interval_ops {
-            err = err.with_hint(
-                "This is known of \"interval\" indexes last built on a version predating 2023-11.",
-            );
-        }
-        return Err(Box::new(err));
+        )));
     }
 
     bt_check_every_level(

@@ -541,6 +541,7 @@ pub fn fc_btvarstrequalimage(
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
     Ok(Datum::from_bool(crate::btvarstrequalimage(
+        fcinfo.arg_oid(0),
         fcinfo.get_collation(),
     )?))
 }

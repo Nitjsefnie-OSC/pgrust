@@ -1861,11 +1861,11 @@ pub extern "C-unwind" fn int8lcm(e__: *mut ErrSlot, a0__: i64, a1__: i64) -> Ret
 }
 
 pub extern "C-unwind" fn btvarstrequalimage(e__: *mut ErrSlot, coll__: u32, a0__: i64) -> Ret {
-    unsafe { ok((match varlena::btvarstrequalimage(coll__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) } as i64)) }
+    unsafe { ok((match varlena::btvarstrequalimage((a0__ as u32), coll__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) } as i64)) }
 }
 
 pub extern "C-unwind" fn btequalimage(e__: *mut ErrSlot, a0__: i64) -> Ret {
-    unsafe { ok((true as i64)) }
+    unsafe { ok((((a0__ as u32) != types_core::catalog::BPCHAROID) as i64)) }
 }
 
 pub extern "C-unwind" fn xid8toxid(e__: *mut ErrSlot, a0__: i64) -> Ret {

@@ -82,7 +82,8 @@ fn text_cmp_family_c_collation() {
     assert_eq!(text_larger(b"a", b"b", C).unwrap(), b"b");
     assert_eq!(text_larger(b"a", b"a", C).unwrap(), b"a");
     assert_eq!(text_smaller(b"a", b"b", C).unwrap(), b"a");
-    assert!(btvarstrequalimage(C).unwrap());
+    assert!(btvarstrequalimage(types_core::catalog::TEXTOID, C).unwrap());
+    assert!(!btvarstrequalimage(types_core::catalog::BPCHAROID, C).unwrap());
 }
 
 #[test]

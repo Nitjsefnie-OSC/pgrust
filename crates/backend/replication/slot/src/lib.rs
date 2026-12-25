@@ -652,13 +652,17 @@ pub fn ReplicationSlotRelease() -> PgResult<()> {
         SetMyReplicationSlot(None);
     }
 
-    lw(lwlock::main_lock(procarray::PROC_ARRAY_LOCK), LW_EXCLUSIVE)?;
+    // The checkpointer and startup process release slots they invalidate and are
+    // not in the proc array: their pgxactoff names another process's flags.
     let proc = lmgr_proc::GetPGProcByNumber(g::MyProcNumber());
-    let flags = proc.statusFlags.load(Relaxed) & !PROC_IN_LOGICAL_DECODING;
-    proc.statusFlags.store(flags, Relaxed);
-    lmgr_proc::ProcGlobal().statusFlags[proc.pgxactoff.load(Relaxed) as usize]
-        .store(flags, Relaxed);
-    LWLockRelease(lwlock::main_lock(procarray::PROC_ARRAY_LOCK))?;
+    if proc.statusFlags.load(Relaxed) & PROC_IN_LOGICAL_DECODING != 0 {
+        lw(lwlock::main_lock(procarray::PROC_ARRAY_LOCK), LW_EXCLUSIVE)?;
+        let flags = proc.statusFlags.load(Relaxed) & !PROC_IN_LOGICAL_DECODING;
+        proc.statusFlags.store(flags, Relaxed);
+        lmgr_proc::ProcGlobal().statusFlags[proc.pgxactoff.load(Relaxed) as usize]
+            .store(flags, Relaxed);
+        LWLockRelease(lwlock::main_lock(procarray::PROC_ARRAY_LOCK))?;
+    }
 
     if let Some((slotname, is_logical)) = walsender_log {
         let _ = ereport(walsender_slot_log_level())

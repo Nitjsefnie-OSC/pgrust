@@ -154,7 +154,9 @@ fn find_usable_index_for_replica_identity_full(
     let idxlist = relcache::indexlist::RelationGetIndexList(mcx, localrel.rd_id)?;
     for &idxoid in idxlist.iter() {
         let idxrel = indexam::index_open(mcx, idxoid, types_rel::AccessShareLock)?;
-        let usable = is_index_usable_for_replica_identity_full(&idxrel, attrmap)?;
+        // A failed CREATE INDEX CONCURRENTLY leaves an index that misses rows.
+        let usable = idxrel.rd_index.as_ref().expect("index form").indisvalid
+            && is_index_usable_for_replica_identity_full(&idxrel, attrmap)?;
         indexam::index_close(idxrel, types_rel::AccessShareLock)?;
 
         if usable {

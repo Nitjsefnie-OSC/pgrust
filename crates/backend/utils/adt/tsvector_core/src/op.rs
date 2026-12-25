@@ -176,6 +176,15 @@ pub fn tsvector_delete_by_indices<'mcx>(
         let e = v.entry(i);
         b.push_raw(v.lexeme(e), v.posblock(e))?;
     }
+    // CVE-2026-116315: a reordered input can need more padding than it had.
+    if b.strlen() > MAXSTRPOS {
+        return Err(PgError::error(format!(
+            "string is too long for tsvector ({} bytes, max {MAXSTRPOS} bytes)",
+            b.strlen()
+        ))
+        .with_sqlstate(ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+        .into());
+    }
     b.finish(mcx)
 }
 

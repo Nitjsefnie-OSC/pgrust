@@ -72,7 +72,7 @@ pub fn starts_raise(o: &Op<'_>) -> bool {
         Op::Limit { count: Bound::All, offset, .. } => matches!(offset, Bound::Const(_) | Bound::All),
         // and a merge join over the Sort as its outer: ExecMergeJoin fetches its outer first at its first call
         Op::Join(crate::join::JoinDesc::Merge { .. }) => true,
-        _ => matches!(o, Op::Project(_) | Op::Filter(_) | Op::Limit { count: Bound::Const(1..), .. } | Op::FirstOfRun(_)),
+        _ => matches!(o, Op::Project(_) | Op::Filter(_) | Op::Limit { count: Bound::Const(1..), .. } | Op::FirstOfRun(_) | Op::Running(_)),
     }
 }
 

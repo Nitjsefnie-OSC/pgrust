@@ -281,6 +281,10 @@ fn body(p: &PipelineNode<'_>, out: &mut dyn Write) -> fmt::Result {
                 }
             }
             Op::Window(d) => d.dump(out)?,
+            Op::Running(r) => {
+                r.win.dump(out)?;
+                write!(out, " running over={}", crate::ops::TIE_SOURCES[r.part.over as usize].name)?;
+            }
             Op::SetOp(d) => d.dump(out)?,
             Op::SubPlan(d) => {
                 d.dump(out)?;

@@ -54,6 +54,7 @@ pub const ROADS_DEFAULT_ON: &[&str] = &[
     self_spool::ROAD_KEEP_SEMI,
     self_spool::ROAD_KEEP_MATERIAL,
     self_spool::ROAD_KEY_EQ,
+    ops::window::running::ROAD,
 ];
 pub mod admit;
 pub mod catalog;

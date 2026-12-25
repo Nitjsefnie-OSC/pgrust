@@ -18,6 +18,8 @@ use crate::graph::{Col, Order, OrderKey};
 use crate::ops::shared::sort::{column_kind, dump_eq_keys};
 use crate::ops::shared::sort::{keys_layout, EqKey};
 use crate::walk::{Builder, Open};
+pub mod running;
+
 use crate::ops::shared::window::{Exclude, FrameBound, FrameCursor, FrameMode, CURSOR_FRAME, CURSOR_PARTITION, CURSOR_PEERS, CURSOR_ROW};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +298,7 @@ fn source_of<'p>(b: &Builder<'p, '_>, open: &Open<'p>, at: usize, c: i16) -> Opt
             Op::Sort(s) => nth(s.tlist, c)?,
             Op::Filter(_) => continue,
             // a WindowAgg's row is its input row, then its functions' columns
-            Op::Window(w) if c >= 1 && c as usize <= w.natts as usize => continue,
+            Op::Window(w) | Op::Running(running::RunningDesc { win: w, .. }) if c >= 1 && c as usize <= w.natts as usize => continue,
             _ => return None,
         };
         let mut e = e;
@@ -849,7 +851,18 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
             return Err(Refusal::shape(k, id, if all.is_known() { "a WindowAgg over an input not in its partition and order keys' order" } else { "a WindowAgg over an input with no known order" }));
         }
     }
-    // V4R-C: the partition buffer always (PG's tuplestore): lowerv4's window end stores each row with its functions'
+    // no buffer where the functions need the last row alone
+    if let Some(part) = running::part(b, w, &open, &funcs, &functions, raised || empty) {
+        let tlist = rewrite(b, w, &funcs, natts, &plan.targetlist, k, id)?;
+        let site = open.desc.driving_site.max(0);
+        open.desc.parallel = gravity_program::Parallel::Ineligible { site, reason: gravity_program::Reason::SortedSource };
+        let win = WindowDesc { winref: w.winref, partition, order, frame, functions, natts: natts as u16, run_condition: &w.runCondition, top: w.topWindow, tlist: &plan.targetlist, plan: w, volatile_args: false, volatile_proj: false, whole: false, arms_capped: false, capped: None };
+        open.push(Op::Running(running::RunningDesc { win, part }));
+        ops::project(&mut open, tlist);
+        b.graph.note(k);
+        return Ok(open);
+    }
+    // V4R-C: else the partition buffer (PG's tuplestore): lowerv4's window end stores each row with its functions'
     // argument cells, the window object (hosts v4/m10.rs) reads the rows by position
     let layout = keys_layout(b.arena, partition.iter().map(|x| x.kind));
     // the functions' argument and FILTER SubPlans that raise nothing and call nothing VOLATILE, evaluated per input row by

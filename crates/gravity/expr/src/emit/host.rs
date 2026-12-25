@@ -183,6 +183,15 @@ pub fn leaf(call: &Call) -> Option<Leaf> {
     }
 }
 
+/// Whether the site's leaf is an equality of texts (`leaf_ne`: their inequality), so that `text_in` answers for a list of them.
+pub fn leaf_eq(call: &Call) -> bool {
+    leaf(call).is_some_and(|l| l.addr == text_eq as *const () as usize) || leaf_ne(call)
+}
+
+pub fn leaf_ne(call: &Call) -> bool {
+    leaf(call).is_some_and(|l| l.addr == text_ne as *const () as usize)
+}
+
 /// The payload of a varlena that lies whole at `p` (a 4-byte uncompressed or a short header); `None`: compressed or external.
 /// # Safety — `p` is a live varlena image, live while the slice is read.
 #[inline(always)]
@@ -220,6 +229,25 @@ gravity_abi::host! {
     /// # Safety — as `text_eq`.
     pub unsafe fn text_ne(a: u64, b: u64, out: u64) -> u64 {
         bytes_eq(a, b, out, true)
+    }
+}
+
+gravity_abi::host! {
+    /// Whether text `x` is one of the `n` texts at `list` (0 or 1 in `out`), a miss as `leaf`'s.
+    /// # Safety — `x` and the `n` words at `list` are non-null text datums; `out` a live word.
+    pub unsafe fn text_in(x: u64, list: *const u64, n: u64, out: u64) -> u64 {
+        let Some(x) = payload(x as *const u8) else { return STATUS_NULL as u64 };
+        let mut found = false;
+        // bounded("small-fixed: the elements of a constant list, at most MAX_LIST")
+        for i in 0..n as usize {
+            let Some(y) = payload(*list.add(i) as *const u8) else { return STATUS_NULL as u64 };
+            found = x == y;
+            if found {
+                break;
+            }
+        }
+        *(out as *mut i64) = found as i64;
+        STATUS_OK as u64
     }
 }
 

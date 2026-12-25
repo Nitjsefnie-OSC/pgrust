@@ -171,7 +171,43 @@ pub struct Em<'e, 'b, 'mcx> {
     /// D3930: `has_host` per node, once (0 not asked yet, 1 no, 2 yes): each call asks it of its operands, so asked afresh a
     /// left-deep chain's walk was quadratic in its depth.
     host_memo: PgVec<'e, core::cell::Cell<u8>>,
+    /// The numerics kept while their one integer column holds its value (`kept`): node, slot's site, column.
+    keeps: PgVec<'e, (NodeId, SiteId, (Source, i16))>,
 }
+
+/// The numerics worth keeping between rows: an argument of a call by value (it reads the image at once, so the kept image
+/// itself is handed to it) made by two numeric steps or more of constants and one integer column, `n * 0.01` rounded, say.
+/// The slot lies behind the first step's arguments (`host::KEEP_WORDS`).
+fn keeps<'e>(p: &Program<'_>, m: mcx::Mcx<'e>) -> PgVec<'e, (NodeId, SiteId, (Source, i16))> {
+    /// Whether `id` is made of such steps: their count, the first one's site and the column in `seen`.
+    fn steps(p: &Program<'_>, id: NodeId, cast: bool, seen: &mut (usize, Option<SiteId>, Option<(Source, i16)>)) -> bool {
+        crate::stack_check();
+        match &p.nodes[id.0 as usize] {
+            ExprNode::Const(_) | ExprNode::Imm(_) => true,
+            ExprNode::Var(v) => cast && v.attno > 0 && *seen.2.get_or_insert((v.src, v.attno)) == (v.src, v.attno),
+            ExprNode::MinMax(m) => p.sites[m.cmp.0 as usize].funcid == NUMERIC_CMP && walk_kids(p, id).into_iter().all(|k| steps(p, k, false, seen)),
+            ExprNode::Func(n) | ExprNode::Op(n) => {
+                let call = &p.sites[n.site.0 as usize];
+                seen.0 += 1;
+                seen.1.get_or_insert(n.site);
+                host::numeric_step(call) && walk_kids(p, id).into_iter().all(|k| steps(p, k, host::int_to_numeric(call), seen))
+            }
+            _ => false,
+        }
+    }
+    let mut out = PgVec::new_in(m);
+    for call in p.sites.iter().filter(|c| matches!(c.how, How::Shim { byref: false, .. })) {
+        for &id in &p.kids[call.args.start as usize..call.args.start as usize + call.args.len as usize] {
+            let mut seen = (0, None, None);
+            if let (true, (2.., Some(site), Some(col))) = (steps(p, id, false, &mut seen), seen) {
+                out.push_in((id, site, col));
+            }
+        }
+    }
+    out
+}
+
+const NUMERIC_CMP: u32 = 1769;
 
 impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
     pub fn new(p: &'e Program<'mcx>, b: &'e mut FunctionBuilder<'b>, row: &'e RowRefs<'e>, plan: &'e Plan<'e>, pc: PerCodePlan<'e>, root: NodeId) -> Self {
@@ -181,7 +217,7 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         let word_at = super::prim::datetime::word_node(p, root);
         let width = host::cell_width(p);
         let host_memo = mcx::vec_elem_in(row.scratch, core::cell::Cell::new(0), p.nodes.len());
-        Em { p, b, row, plan, pc, casetest: None, domainval: None, vars: PgVec::new_in(row.scratch), depth: 0, root, word_at, t, f, zero, word_of: None, width, host_memo }
+        Em { p, b, row, plan, pc, casetest: None, domainval: None, vars: PgVec::new_in(row.scratch), depth: 0, root, word_at, t, f, zero, word_of: None, width, host_memo, keeps: keeps(p, row.scratch) }
     }
 
     /// Site `site`'s cell in `cells` (`host::cell_size` of the program's width apart).
@@ -412,6 +448,12 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         }
         if self.p.islands.iter().any(|i| i.root == id) {
             return self.island(id);
+        }
+        if let Some(i) = self.keeps.iter().position(|k| k.0 == id) {
+            let k = self.keeps.swap_remove(i);
+            let r = self.kept(k);
+            self.keeps.push_in(k);
+            return r;
         }
         match &self.p.nodes[id.0 as usize] {
             ExprNode::Var(v) => self.var(v.src, v.attno),
@@ -822,6 +864,44 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         self.b.br(l_join, &[e]);
         self.b.switch_to(l_join);
         Ok(self.b.block_params(l_join)[0])
+    }
+
+    /// Node `id` of `keeps`: its value for the column's value of the row before, else computed and kept (never a NULL, nor
+    /// a value that raised).
+    fn kept(&mut self, (id, site, (src, attno)): (NodeId, SiteId, (Source, i16))) -> Result<Lowered, EmitError> {
+        fires::fire("expr.numeric.kept"); // a cached program does not re-emit
+        let Some(cells) = self.row.cells else { return Err(EmitError::NoCells) };
+        let x = self.var(src, attno)?;
+        let at = (site.0 as usize * self.cell_stride()) as i32 + CELL_ARGS + self.p.sites[site.0 as usize].nargs as i32 * 8;
+        let slot = self.b.ptr_add(cells, self.zero, 1, at);
+        let key = self.b.load(Type::I64, slot, 0);
+        let set = self.b.load(Type::I64, slot, 8);
+        let (same, set) = (self.b.icmp(IntCond::Eq, key, x.value), self.b.icmp(IntCond::Ne, set, self.zero));
+        let hit = self.and(same, set);
+        let hit = self.and(hit, x.valid);
+        let hit = self.go_fresh(hit, x.err);
+        let image = self.b.ptr_add(slot, self.zero, 1, 16);
+        let image = self.b.conv(ConvOp::PtrToInt, Type::I64, image);
+        let l_do = self.b.create_block(&[]);
+        let l_keep = self.b.create_block(&[]);
+        let l_join = self.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+        let (t, z) = (self.t, self.zero);
+        self.b.cond_br(hit, (l_join, &[image, t, z]), (l_do, &[]));
+        self.b.switch_to(l_do);
+        self.depth += 1;
+        let l = self.node(id)?;
+        self.depth -= 1;
+        let go = self.go_fresh(l.valid, l.err);
+        let go = self.and(go, x.valid);
+        self.b.cond_br(go, (l_keep, &[]), (l_join, &[l.value, l.valid, l.err]));
+        self.b.switch_to(l_keep);
+        let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
+        let h = self.b.declare_host_once("gravity_expr::keep", &[Type::Ptr, Type::I64, Type::I64], None, host::keep as *const () as usize, quiet);
+        self.b.call_host(h, &[slot, x.value, l.value], None);
+        self.b.br(l_join, &[l.value, l.valid, l.err]);
+        self.b.switch_to(l_join);
+        let ps = self.b.block_params(l_join);
+        Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
     }
 
     /// The site over evaluated arguments: tier A in line, tier B / C through the cell.

@@ -2937,6 +2937,45 @@ fn leaf_hosts_match_the_incumbent() {
     assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
 
+/// A numeric kept while its integer column holds its value (`kept`), and an integer compared with a numeric without its own
+/// (fuse.rs `int_cmp`): both operand orders of the six compares over bounds of one column (one of them raises at 0, one is
+/// too long to keep), and over numerics of every kind, through the four evaluators.
+#[test]
+fn integers_against_numerics_match_the_incumbent() {
+    let num = |s: &str| -> Word { Some(Box::leak(adt_numeric::io::numeric_in_bytes(s.as_bytes(), -1, None).unwrap().unwrap().as_bytes().to_vec().into_boxed_slice()).as_ptr() as u64) };
+    fn step<'m>(m: Mcx<'m>, f: Oid, args: &[Node<'m>]) -> Node<'m> {
+        funcexpr(m, f, NUMERICOID, 0, args)
+    }
+    let ns = [Some(150i64), Some(150), Some(0), Some(0), None, Some(150), Some(151), Some(i64::MAX), Some(i64::MAX), Some(-150), Some(7), Some(7)];
+    let bounds: Vec<Vec<Word>> = ns.iter().flat_map(|n| [1i64, 2, 0, -2, 15000].map(|r| vec![Some(r as u64), n.map(|n| n as u64)])).collect();
+    let ints = [0i64, 1, -1, 12, 13, -12, 9999, 10000, 99_999_999, 9_999_999_999_999_999, i64::MAX, i64::MIN];
+    let nums = ["0", "0.0", "1", "-1", "0.5", "-0.5", "12.0001", "-12.0001", "12.00", "0.00000001", "10000", "99999999", "9999999999999999", "9999999999999999.5", "9223372036854775807", "-9223372036854775808", "1e30", "-1e30", "NaN", "Infinity", "-Infinity"];
+    let mut pairs: Vec<Vec<Word>> = nums.iter().flat_map(|s| ints.map(|i| vec![Some(i as u64), num(s)])).collect();
+    pairs.extend([vec![None, num("1")], vec![Some(1), None]]);
+    let mut cases = Vec::new();
+    for f in 1718..=1723 {
+        for flip in [false, true] {
+            let pair = move |a, b| if flip { [b, a] } else { [a, b] };
+            cases.push(tc(leak(format!("{f} {flip} column")), &[INT8OID, NUMERICOID], &pairs, BOOLOID, move |m| opexpr(m, f, BOOLOID, 0, &pair(step(m, 1781, &[scan_var(m, 1, INT8OID)]), scan_var(m, 2, NUMERICOID)))));
+            for bound in 0..3 {
+                cases.push(tc(leak(format!("{f} {flip} bound {bound}")), &[INT8OID, INT8OID], &bounds, BOOLOID, move |m| {
+                    let n = step(m, 1781, &[scan_var(m, 2, INT8OID)]);
+                    let b = match bound {
+                        0 => minmax_of(m, NUMERICOID, false, &[numeric_const(m, 1, 0), step(m, 1711, &[step(m, 1726, &[n, numeric_const(m, 1, 2)])])]),
+                        1 => step(m, 1727, &[numeric_const(m, 150, 0), n]),
+                        _ => step(m, 1726, &[step(m, 1727, &[n, numeric_const(m, 7, 0)]), konst(m, NUMERICOID, -1, false, num("1.000000000000000000000000000000000000000001").map(Datum::from_u64))]),
+                    };
+                    opexpr(m, f, BOOLOID, 0, &pair(step(m, 1781, &[scan_var(m, 1, INT8OID)]), b))
+                }));
+            }
+        }
+    }
+    fires::set(true);
+    check_cases("an integer against a numeric", &cases);
+    let fired = fires::drain();
+    assert!(fired.contains("expr.numeric.kept") && fired.contains("expr.numeric.intcmp"), "the kept value and the integer compare were not emitted: {fired}");
+}
+
 /// The sqlstate in the status word (lane one-refuser): a raising row's mask names the incumbent's
 /// sqlstate and message, byte for byte, through every evaluator.
 #[test]

@@ -4776,7 +4776,7 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
             mcx,
             Node::mk_list(mcx, parse.targetList.clone_in(mcx)?)?,
         )?;
-        add_source_nulling(mcx, copy, parse.mergeTargetRelation, joinrti)?;
+        add_source_nulling(mcx, copy, &types_nodes::Bitmapset::make_singleton(mcx, parse.mergeTargetRelation)?, joinrti)?;
         parse.targetList = copy.as_list().expect("List").clone_in(mcx)?;
     }
 
@@ -4785,14 +4785,12 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
     // join's nulling bit; the copies leave the in-join condition untouched
     // (C prepjointree.c:325-357).
     if matches!(jointype, JoinType::JOIN_LEFT | JoinType::JOIN_FULL) {
-        let sourcerti = match source.node_tag() {
-            NodeTag::T_RangeTblRef => source.as_range_tbl_ref().expect("RangeTblRef").rtindex,
-            NodeTag::T_JoinExpr => source.as_join_expr().expect("JoinExpr").rtindex,
-            other => panic!("unrecognized source node type: {other:?}"),
-        };
+        // a source that is a join: Vars of the relations below it too (PostgreSQL b9a7d9b)
+        let mut sourcerelids = types_nodes::Bitmapset::empty();
+        get_relids_in_jointree(mcx, source, &mut sourcerelids)?;
         let null_source = |node: Node<'mcx>| -> PgResult<Node<'mcx>> {
             let copy = copyfuncs::copy_object(mcx, node)?;
-            add_source_nulling(mcx, copy, sourcerti, joinrti)?;
+            add_source_nulling(mcx, copy, &sourcerelids, joinrti)?;
             Ok(copy)
         };
         if let Some(jc) = parse.mergeJoinCondition {
@@ -4880,21 +4878,21 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
 fn add_source_nulling<'mcx>(
     mcx: Mcx<'mcx>,
     node: Node<'mcx>,
-    source_rti: i32,
+    source: &types_nodes::Bitmapset<'mcx>,
     join_rti: i32,
 ) -> PgResult<()> {
-    struct W<'x> {
+    struct W<'x, 's> {
         mcx: Mcx<'x>,
-        source_rti: i32,
+        source: &'s types_nodes::Bitmapset<'x>,
         join_rti: i32,
         sublevels_up: u32,
     }
-    impl<'mcx> nodes_core::NodeWalker<'mcx> for W<'mcx> {
+    impl<'mcx> nodes_core::NodeWalker<'mcx> for W<'mcx, '_> {
         fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
             match node.node_tag() {
                 NodeTag::T_Var => {
                     let v = node.as_var().expect("Var");
-                    if v.varlevelsup == self.sublevels_up && v.varno == self.source_rti {
+                    if v.varlevelsup == self.sublevels_up && self.source.is_member(v.varno) {
                         let (mcx, jrti) = (self.mcx, self.join_rti);
                         // SAFETY: exclusive fresh copy (caller contract).
                         unsafe {
@@ -4926,7 +4924,7 @@ fn add_source_nulling<'mcx>(
             Ok(r)
         }
     }
-    let mut w = W { mcx, source_rti, join_rti, sublevels_up: 0 };
+    let mut w = W { mcx, source, join_rti, sublevels_up: 0 };
     use nodes_core::NodeWalker;
     w.visit(node)?;
     Ok(())

@@ -27,6 +27,7 @@ xact = { path = "../../../access/transam/xact" }
 transam_xlog = { path = "../../../access/transam/transam_xlog" }
 heapam_xlog = { path = "../../../access/heap/heapam_xlog" }
 lmgr = { path = "../../../storage/lmgr/lmgr" }
+lwlock = { path = "../../../storage/lmgr/lwlock" }
 standby = { path = "../../../storage/ipc/standby" }
 slot = { path = "../../slot" }
 reorderbuffer = { path = "../reorderbuffer" }

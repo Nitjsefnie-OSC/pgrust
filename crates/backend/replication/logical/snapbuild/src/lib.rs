@@ -295,6 +295,23 @@ impl SnapBuild {
 
         let snap = self.build_snapshot();
 
+        // A commit record is decoded before its backend has updated CLOG, and
+        // an MVCC reader would hint such a transaction's rows as aborted: wait
+        // until those in the snapshot have left the procarray.
+        if !transam_xlog::RecoveryInProgress() {
+            let running = procarray::GetRunningTransactionData(|running| {
+                let xids = running.xids[..running.xcnt].to_vec();
+                lwlock::LWLockRelease(lwlock::main_lock(procarray::PROC_ARRAY_LOCK))?;
+                lwlock::LWLockRelease(lwlock::main_lock(procarray::XID_GEN_LOCK))?;
+                Ok(xids)
+            })?;
+            for xid in running {
+                if snap.xip.binary_search(&xid).is_ok() {
+                    lmgr::XactLockTableWait(xid, None, None, types_storage::lock::XLTW_Oper::None)?;
+                }
+            }
+        }
+
         // snap->xmin is alive (logical xmin mechanism), but always double-check
         // that the horizon is enforced before adopting it. ProcArrayLock is
         // held shared around the read (snapbuild.c:478).

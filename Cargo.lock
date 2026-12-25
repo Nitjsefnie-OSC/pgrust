@@ -20066,6 +20066,7 @@ dependencies = [
  "init_small",
  "libc",
  "lmgr",
+ "lwlock",
  "mcx",
  "procarray",
  "reorderbuffer",

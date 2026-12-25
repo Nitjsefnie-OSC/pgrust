@@ -582,6 +582,10 @@ fn collect_required_summaries<'m>(
         }
     }
 
+    // Merged in LSN order: an older summary's limit block applied late would
+    // drop the blocks a newer summary marked.
+    required_wslist.sort_by_key(|ws| ws.start_lsn);
+
     Ok(required_wslist)
 }
 

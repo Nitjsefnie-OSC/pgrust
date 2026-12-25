@@ -478,8 +478,8 @@ fn coverage_walks_history_back_to_earliest_range_timeline_only() {
     ];
     let required =
         collect_required_summaries(cx.mcx(), &history, &all, 3, 0x3800000, 2, 0x2000028).unwrap();
-    let mut tlis: Vec<TimeLineID> = required.iter().map(|w| w.tli).collect();
-    tlis.sort_unstable();
+    // Oldest first, although the history is walked newest first.
+    let tlis: Vec<TimeLineID> = required.iter().map(|w| w.tli).collect();
     assert_eq!(tlis, vec![2, 3]);
 }
 

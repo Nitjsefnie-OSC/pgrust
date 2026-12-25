@@ -38,6 +38,7 @@ tablecmds_seams = { path = "../tablecmds_seams" }
 foreigncmds_seams = { path = "../foreigncmds_seams" }
 snapmgr = { path = "../../utils/time/snapmgr" }
 tuplesort = { path = "../../utils/sort/tuplesort" }
+pg_locale = { path = "../../utils/adt/pg_locale" }
 statistics = { path = "../../statistics/statistics" }
 bufmgr_seams = { path = "../../storage/buffer/bufmgr_seams" }
 read_stream = { path = "../../storage/aio/read_stream" }

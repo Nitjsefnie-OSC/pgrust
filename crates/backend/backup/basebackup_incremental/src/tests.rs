@@ -393,6 +393,17 @@ fn prepare_rejects_final_range_ending_after_backup_start() {
 }
 
 #[test]
+fn prepare_rejects_final_range_ending_after_switch_point() {
+    let history = [tle(2, 0x3000000, InvalidXLogRecPtr), tle(1, 0, 0x3000000)];
+    let ib = ib_with_ranges(&[BackupWalRange { tli: 1, start_lsn: 0x1000, end_lsn: 0x4000000 }]);
+    let mut bs = backup_state(2, 0x5000000);
+    assert_eq!(
+        errmsg_of(ib.validate_wal_ranges(&history, &mut bs)),
+        "manifest requires WAL from final timeline 1 ending at 0/4000000, but this server switched timelines at 0/3000000"
+    );
+}
+
+#[test]
 fn prepare_rejects_nonfinal_range_with_wrong_end() {
     let history = [tle(2, 0x2000000, InvalidXLogRecPtr), tle(1, 0, 0x2000000)];
     let ib = ib_with_ranges(&[

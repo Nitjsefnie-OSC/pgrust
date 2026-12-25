@@ -466,6 +466,20 @@ impl IncrementalBackupInfo {
             }
 
             if range.tli == latest_wal_range_tli {
+                // WAL past the switch point of a now historic timeline holds
+                // changes outside this server's history.
+                if tle.end != InvalidXLogRecPtr && range.end_lsn > tle.end {
+                    ereport(ERROR)
+                        .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
+                        .errmsg(format!(
+                            "manifest requires WAL from final timeline {} ending at {}, but this server switched timelines at {}",
+                            range.tli,
+                            lsn_fmt(range.end_lsn),
+                            lsn_fmt(tle.end)
+                        ))
+                        .finish(loc("PrepareForIncrementalBackup"))?;
+                    unreachable!();
+                }
                 if range.end_lsn > backup_state.startpoint {
                     ereport(ERROR)
                         .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)

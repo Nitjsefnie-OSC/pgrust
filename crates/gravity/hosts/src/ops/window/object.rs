@@ -189,6 +189,8 @@ pub(crate) struct Rt {
     pub(crate) fns: crate::ops::window::funcs::Funcs,
     pub(crate) aggs: crate::ops::window::aggs::Aggs,
     pub(crate) status: Status,
+    /// Every function is an aggregate over the whole partition with a by-value result: worked out at its first row.
+    pub(crate) stands: bool,
     /// The row last answered, its answer and (once asked) its run condition's.
     pub(crate) last: Option<(u64, i64, Option<i64>)>,
     /// A row's function results and calls' results (reset at each row).
@@ -227,6 +229,7 @@ impl WinObj {
         defer.with_vec(|v| v.extend_from_slice(&spec.lazy_cells)); // alloc: Exec charged spec.lazy_cells.owner()
         let store = Rc::new(RefCell::new(crate::ops::window::store::Store::new(cols, defer, rcx.new_child_wholesale("gravity window rows")))); // alloc: Exec
         let ended = spec.pull.is_none();
+        let stands = f.whole && spec.funcs.iter().all(|w| w.winagg) && aggs.stand();
         let rt = Rt {
             spec,
             store: store.clone(),
@@ -239,6 +242,7 @@ impl WinObj {
             fns,
             aggs,
             status: Status::Run,
+            stands,
             last: None,
             row_cx: rcx.new_child_wholesale("gravity window row"),
             lazy,

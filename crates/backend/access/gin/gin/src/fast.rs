@@ -715,9 +715,6 @@ pub fn ginInsertCleanup<'s>(
 
         process_pending_page(op_ctx.mcx(), rel, state, &mut accum, &mut ka, buffer, FirstOffsetNumber)?;
 
-        // ginfast.c:895 vacuum_delay_point(false).
-        crate::vacuum::vacuum_delay_point()?;
-
         // SAFETY: pin + share lock held.
         let opaque = page_opaque(&unsafe { page_ref(buffer) });
         let full_row = opaque.flags & GIN_LIST_FULLROW != 0;
@@ -789,7 +786,7 @@ pub fn ginInsertCleanup<'s>(
             bm::release_buffer::call(buffer)?;
         }
 
-        // ginfast.c:1005 vacuum_delay_point(false) before the next page.
+        // ginfast.c vacuum_delay_point(false) before the next page, no buffer lock held.
         crate::vacuum::vacuum_delay_point()?;
         buffer = bm::read_buffer::call(rel, blkno)?;
         bm::lock_buffer::call(buffer, GIN_SHARE)?;

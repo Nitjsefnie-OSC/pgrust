@@ -308,6 +308,9 @@ fn hashbulkdelete_guts<'mcx>(
 
     'loop_top: loop {
         while cur_bucket <= cur_maxbucket {
+            // here, where no buffer lock is held
+            vacuum_delay_point()?;
+
             let bucket_blkno = page::with_cached_metap(rel, |m| m.bucket_to_blkno(cur_bucket));
             let blkno = bucket_blkno;
 
@@ -484,8 +487,6 @@ pub(crate) fn hashbucketcleanup(
         let mut ndeletable = 0usize;
         let mut retain_pin = false;
         let mut clear_dead_marking = false;
-
-        vacuum_delay_point()?;
 
         // SAFETY: lock held on buf (cleanup on entry, write along the chain).
         let (maxoffno, mut opaque) = {

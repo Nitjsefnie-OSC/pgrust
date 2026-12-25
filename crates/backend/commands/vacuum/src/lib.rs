@@ -2039,6 +2039,11 @@ const WAIT_EVENT_VACUUM_DELAY: u32 = PG_WAIT_TIMEOUT | 7;
 pub fn vacuum_delay_point(is_analyze: bool) -> PgResult<()> {
     use init_small::globals as g;
 
+    // Under a lock (or with interrupts held for another reason) neither sleep nor read the configuration.
+    if g::InterruptHoldoffCount() != 0 || g::QueryCancelHoldoffCount() != 0 || g::CritSectionCount() != 0 {
+        return Ok(());
+    }
+
     postgres_seams::check_for_interrupts::call()?;
 
     if g::InterruptPending() || (!g::VacuumCostActive() && !interrupt::ConfigReloadPending()) {

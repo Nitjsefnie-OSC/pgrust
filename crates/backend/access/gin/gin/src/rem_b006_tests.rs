@@ -689,13 +689,12 @@ fn pending_list_cleanup_delays_and_logs_inside_critical_section() {
     assert_eq!(meta.head, InvalidBlockNumber);
     assert_eq!(net_pins(), 0, "pins leaked");
 
-    // ginfast.c: one vacuum_delay_point after each page's processPendingPage
-    // (895), one per dumped entry (932), one before reading the next page
-    // (1005): page 1 -> 2, page 2 (tail) -> 1 + 5 entries.
+    // ginfast.c: one vacuum_delay_point per dumped entry and one before
+    // reading the next page: page 1 -> 1, page 2 (tail) -> 5 entries.
     assert_eq!(
         delay_points() - dp0,
-        2 + 1 + 5,
-        "ginInsertCleanup must reach vacuum_delay_point between pages and entries (ginfast.c:895/932/1005)"
+        1 + 5,
+        "ginInsertCleanup must reach vacuum_delay_point between pages and entries"
     );
 }
 

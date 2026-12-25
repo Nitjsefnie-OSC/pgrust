@@ -1962,8 +1962,6 @@ fn acquire_sample_rows<'mcx>(
         if !tableam::table_scan_analyze_next_block(mcx, &mut scan, &mut || Ok(buf))? {
             break;
         }
-        // analyze.c:1256: vacuum_delay_point(true) per sampled block.
-        commands_vacuum::vacuum_delay_point(true)?;
         while tableam::table_scan_analyze_next_tuple(
             mcx,
             &mut scan,
@@ -1995,6 +1993,8 @@ fn acquire_sample_rows<'mcx>(
 
         blksdone += 1;
         pgstat_progress_update_param(PROGRESS_ANALYZE_BLOCKS_DONE, blksdone);
+        // vacuum_delay_point(true) per sampled block, with the block's lock released.
+        commands_vacuum::vacuum_delay_point(true)?;
     }
     stream.end()?;
     drop(slot);

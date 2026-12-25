@@ -143,8 +143,8 @@ pub fn pipeline_kind_scope(program: &gravity_program::Program, p: usize) -> meml
     memledger::with_kind(pipeline_kind(program, p))
 }
 
-/// The least touched bytes of a dropped pool reservation whose pages go back to the OS at once.
-const GIVE_NOW_MIN: usize = 32 << 20;
+/// The least touched bytes of a pool region whose pages go back to the OS at once when they end (`RegionBuf::give_now`).
+const GIVE_NOW_MIN: usize = 8 << 20;
 
 impl Drop for RegionBuf {
     fn drop(&mut self) {
@@ -159,8 +159,8 @@ impl Drop for RegionBuf {
                 crate::mem::resident::unregister(self.res);
                 // a finished step's large reservation: the steps after it grow inside reservations of their own, laid
                 // before it ended, so its pages would stay beside theirs until the pool's decay
-                if self.is_reserved() && self.len + self.committed >= GIVE_NOW_MIN {
-                    dontneed(self.ptr.as_ptr(), self.len + self.committed);
+                if self.is_reserved() {
+                    self.give_now(0, self.len + self.committed);
                 }
                 drop(core::mem::replace(&mut self.charge, memledger::Charge::NONE));
                 // SAFETY: the pool block or span `pool_alloc` / `pool_reserved` took, given back once by its only owner
@@ -510,6 +510,26 @@ impl RegionBuf {
         unsafe { pagepool::give_pages(self.ptr, at, len) }
     }
 
+    /// The pages of `[at, at + len)` of a pool region back to the OS now, from `GIVE_NOW_MIN` on: their contents are dead
+    /// and what comes next grows elsewhere, so in the pool they would stay beside it until the purger's pass.
+    fn give_now(&self, at: usize, len: usize) {
+        if self.pool && len >= GIVE_NOW_MIN {
+            // SAFETY: `[at, at + len)` lies inside this region's block (the callers' ranges)
+            dontneed(unsafe { self.ptr.as_ptr().add(at) }, len);
+        }
+    }
+
+    /// A parked region about to drop to make room for a fresh one (`RegionDepot::make_way`): its pages go first.
+    /// Its drop gives a reservation's.
+    pub(crate) fn make_way(mut self) {
+        if core::mem::take(&mut self.dead) {
+            self.pool_live_on(0, self.len);
+        }
+        if !self.is_reserved() {
+            self.give_now(0, self.len);
+        }
+    }
+
     /// pppress card 13 (3): `pool_dead`, its bytes off the region's charge: the charge moves by what the pool's in-use
     /// count moved, so the region's account stays the pool's count for it (its residency entry with it).
     fn pool_dead_off(&mut self, at: usize, len: usize) {
@@ -724,6 +744,7 @@ impl RegionBuf {
         }
         if self.pool {
             // pppress card 13 (3): off its charge as they leave the pool's in-use count
+            self.give_now(self.len, c);
             self.pool_dead_off(self.len, c);
         } else {
             // SAFETY: `committed` bytes past `len`, inside this allocation of `reserve` bytes; the caller proved them dead
@@ -754,6 +775,7 @@ impl RegionBuf {
         if self.is_reserved() && self.len > keep && !self.held.is_charged() && self.held.resize_pool(keep as u64) {
             if self.pool {
                 // pppress card 13 (3): off its charge as they leave the pool's in-use count
+                self.give_now(keep, self.len - keep);
                 self.pool_dead_off(keep, self.len - keep);
             } else {
                 // SAFETY: `[ptr + keep, ptr + len)` is inside this allocation; the caller proved its contents dead
@@ -785,6 +807,7 @@ impl RegionBuf {
         if self.committed != 0 {
             if self.pool {
                 // pppress card 13 (3): off its charge as they leave the pool's in-use count
+                self.give_now(self.len, self.committed);
                 self.pool_dead_off(self.len, self.committed);
             } else {
                 // SAFETY: `committed` bytes past `len`, inside this allocation of `reserve` bytes; their contents are dead.

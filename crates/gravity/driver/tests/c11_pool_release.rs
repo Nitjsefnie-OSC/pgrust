@@ -158,6 +158,30 @@ fn a_pool_reservation_charges_its_ask_not_the_span_it_took() {
     assert_eq!(pagepool::stats().dead, d3, "its dead runs live in the pool again at the drop");
 }
 
+/// The resident pages of `[p, p + len)` (/proc/self/pagemap's present bit).
+fn resident_pages(p: usize, len: usize) -> usize {
+    use std::os::unix::fs::FileExt;
+    let mut b = vec![0u8; len / 4096 * 8];
+    std::fs::File::open("/proc/self/pagemap").unwrap().read_exact_at(&mut b, (p / 4096 * 8) as u64).unwrap();
+    b.chunks(8).filter(|e| e[7] & 0x80 != 0).count()
+}
+
+/// A parked region that makes way for a fresh one leaves the process with its drop: warm in the pool, its pages stayed
+/// beside the fresh region's until the purger's pass.
+#[test]
+fn a_region_that_makes_way_gives_its_pages_back() {
+    let _one = on();
+    REGIONS.clear();
+    let r = written();
+    let at = r.as_ptr() as usize;
+    REGIONS.put(r);
+    assert_eq!(resident_pages(at, BYTES), BYTES / 4096, "parked, it keeps its pages");
+    let next = REGIONS.take(2 * BYTES, None).expect("a fresh region");
+    let left = resident_pages(at, BYTES);
+    assert!(left <= 2 * SUPER / 4096, "{left} pages stayed");
+    drop(next);
+}
+
 /// The resident read for the R1 witness: a base plus the pool's claimed bytes (what it holds from the OS).
 fn resident_now() -> Option<usize> {
     Some((1 << 30) + pagepool::stats().claimed)

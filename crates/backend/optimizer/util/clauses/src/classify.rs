@@ -1564,21 +1564,33 @@ pub fn expression_has_grouping_conflict<'mcx>(
     expr: Node<'mcx>,
     get_eqop: &mut dyn FnMut(&types_nodes::primnodes::Var<'mcx>) -> PgResult<Oid>,
 ) -> PgResult<bool> {
-    let mut w = GroupingConflictWalker { get_eqop };
+    let mut w = GroupingConflictWalker { get_eqop, case_var: None };
     NodeWalker::visit(&mut w, expr)
 }
 
 struct GroupingConflictWalker<'a, 'mcx> {
     get_eqop: &'a mut dyn FnMut(&types_nodes::primnodes::Var<'mcx>) -> PgResult<Oid>,
+    /// The Var node the CaseTestExprs of the simple CASE being walked stand for.
+    case_var: Option<Node<'mcx>>,
 }
 
 impl<'a, 'mcx> GroupingConflictWalker<'a, 'mcx> {
+    fn visit_with_case_var(&mut self, node: Node<'mcx>, case_var: Option<Node<'mcx>>) -> PgResult<bool> {
+        let outer = core::mem::replace(&mut self.case_var, case_var);
+        let conflict = self.visit(node);
+        self.case_var = outer;
+        conflict
+    }
+
     // grouping_check_operand (clauses.c): a direct grouping-column operand is
     // fully handled here (not recursed into); anything else walks normally.
     fn check_operand(&mut self, arg: Node<'mcx>, opno: Oid, inputcollid: Oid) -> PgResult<bool> {
         let mut node = arg;
         while let Some(r) = node.as_relabel_type() {
             node = r.arg;
+        }
+        if let (NodeTag::T_CaseTestExpr, Some(var)) = (node.node_tag(), self.case_var) {
+            node = var;
         }
         if let Some(var) = node.as_var() {
             let grouping_eqop = (self.get_eqop)(var)?;
@@ -1645,36 +1657,22 @@ impl<'a, 'mcx> NodeWalker<'mcx> for GroupingConflictWalker<'a, 'mcx> {
             return Ok(false);
         } else if let Some(cexpr) = node.as_case_expr() {
             if let Some(cexpr_arg) = cexpr.arg {
-                // A simple CASE compares the arg under every WHEN's
-                // inputcollid; the WHEN operators are always the type-default
-                // "=", so only a collation conflict is possible on the arg.
+                // Each WHEN of a simple CASE uses the arg through a
+                // CaseTestExpr: a Var arg is checked as each one uses it (after
+                // a relabel its "=" may be another type's). Any other arg is a
+                // non-operand, its CaseTestExprs nothing.
                 let mut arg = cexpr_arg;
                 while let Some(r) = arg.as_relabel_type() {
                     arg = r.arg;
                 }
-                if let Some(var) = arg.as_var() {
-                    if (self.get_eqop)(var)? != types_core::InvalidOid
-                        && var.varcollid != types_core::InvalidOid
-                        && !lsyscache::get_collation_isdeterministic(var.varcollid)?
-                    {
-                        for cw_node in &cexpr.args {
-                            let cw = cw_node.as_case_when().expect("CaseWhen cell");
-                            let collid = cw.expr.map_or(
-                                types_core::InvalidOid,
-                                crate::walker::node_funcs::expr_input_collation,
-                            );
-                            if collid != types_core::InvalidOid && collid != var.varcollid {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                } else if self.visit(cexpr_arg)? {
+                let case_var = arg.as_var().map(|_| arg);
+                if case_var.is_none() && self.visit(arg)? {
                     return Ok(true);
                 }
                 for cw_node in &cexpr.args {
                     let cw = cw_node.as_case_when().expect("CaseWhen cell");
                     if let Some(e) = cw.expr {
-                        if self.visit(e)? {
+                        if self.visit_with_case_var(e, case_var)? {
                             return Ok(true);
                         }
                     }
@@ -1689,6 +1687,26 @@ impl<'a, 'mcx> NodeWalker<'mcx> for GroupingConflictWalker<'a, 'mcx> {
                     None => Ok(false),
                 };
             }
+        } else if node.node_tag() == NodeTag::T_CaseTestExpr {
+            return self.case_var.map_or(Ok(false), |var| self.visit(var));
+        } else if let Some(ac) = node.as_array_coerce_expr() {
+            // the elemexpr's CaseTestExpr is an array element
+            return Ok(self.visit(ac.arg)?
+                || match ac.elemexpr {
+                    Some(e) => self.visit_with_case_var(e, None)?,
+                    None => false,
+                });
+        } else if let Some(ctor) = node.as_json_constructor_expr() {
+            for arg in ctor.args.iter().chain(ctor.func) {
+                if self.visit(arg)? {
+                    return Ok(true);
+                }
+            }
+            // the coercion's CaseTestExpr is the JSON result
+            return match ctor.coercion {
+                Some(c) => self.visit_with_case_var(c, None),
+                None => Ok(false),
+            };
         }
         expression_tree_walker(node, self)
     }

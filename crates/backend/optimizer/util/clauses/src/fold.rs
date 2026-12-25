@@ -1220,9 +1220,37 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                 },
             )?))
         }
+        NodeTag::T_JsonConstructorExpr => {
+            let ctor = node.as_json_constructor_expr().unwrap();
+            let args = mutate_list(cx.mcx, &ctor.args, &mut |n| ece_mutator(n, cx))?;
+            let func = ctor.func.map(|f| ece_mutator(f, cx)).transpose()?.flatten();
+            // The coercion's CaseTestExpr is the constructor's result, never an outer CASE's value.
+            let save_case_val = cx.case_val.replace(None);
+            let coercion = ctor.coercion.map(|c| ece_mutator(c, cx)).transpose();
+            cx.case_val.set(save_case_val);
+            let coercion = coercion?.flatten();
+            if args.is_none() && func.is_none() && coercion.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(Node::mk(
+                cx.mcx,
+                types_nodes::JsonConstructorExpr {
+                    r#type: ctor.r#type,
+                    args: match args {
+                        Some(a) => a,
+                        None => ctor.args.clone_in(cx.mcx)?,
+                    },
+                    func: func.or(ctor.func),
+                    coercion: coercion.or(ctor.coercion),
+                    returning: ctor.returning,
+                    absent_on_null: ctor.absent_on_null,
+                    unique: ctor.unique,
+                    location: ctor.location,
+                },
+            )?))
+        }
         // C default ece_generic_processing over the remaining SQL/JSON nodes.
-        NodeTag::T_JsonConstructorExpr
-        | NodeTag::T_JsonIsPredicate
+        NodeTag::T_JsonIsPredicate
         | NodeTag::T_JsonExpr
         | NodeTag::T_JsonBehavior => {
             expression_tree_mutator(cx.mcx, node, &mut |n| ece_mutator(n, cx))

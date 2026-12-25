@@ -1420,3 +1420,53 @@ fn find_nonnullable_saop_below_top_level_requires_nonempty_array() {
     assert!(find_nonnullable_rels(mcx, Some(not_one)).unwrap().is_member(3));
     assert!(mbms_is_member(3, ATT1_KEY, &find_nonnullable_vars(mcx, Some(not_one)).unwrap()));
 }
+
+// PostgreSQL dd7c135: a simple CASE's WHEN compares its arg as the WHEN's operator does, not by the grouping equality.
+#[test]
+fn a_simple_case_checks_its_arg_as_each_when_uses_it() {
+    use types_nodes::primnodes::{CaseExpr, CaseTestExpr, CaseWhen};
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    syscache_seams::lookup_pg_amop_members_by_operator::set(|mcx, opno| {
+        let mut v = mcx::PgVec::new_in(mcx);
+        if matches!(opno, 98 | 90001) {
+            v.push(syscache_seams::PgAmopMemberShape { amopfamily: opno, amoplefttype: 25, amoprighttype: 25, amopstrategy: 3, amopmethod: 403 });
+        }
+        Ok(v)
+    });
+    syscache_seams::lookup_pg_amop_by_operator::set(|opno, _, opfamily| {
+        let shape = syscache_seams::PgAmopShape { amopstrategy: 3, amopsortfamily: 0, amoplefttype: 25, amoprighttype: 25 };
+        Ok((opno == opfamily).then_some(shape))
+    });
+    let test = Node::mk(mcx, CaseTestExpr { typeId: 25, ..Default::default() }).unwrap();
+    let when = CaseWhen { expr: Some(op_expr(mcx, 98, 67, 16, &[test, test])), result: Some(int4_const(mcx, Some(1))), location: -1 };
+    let case = CaseExpr {
+        casetype: 23,
+        casecollid: 0,
+        arg: Some(Node::mk_var(mcx, 1, 1, 90000, -1, 0, 0).unwrap()),
+        args: NodeList::make1(mcx, Node::mk(mcx, when).unwrap()).unwrap(),
+        defresult: Some(int4_const(mcx, Some(0))),
+        location: -1,
+    };
+    let case = Node::mk(mcx, case).unwrap();
+    // the column groups by operator 90001, the WHEN compares by texteq
+    assert!(expression_has_grouping_conflict(case, &mut |_| Ok(90001)).unwrap());
+    assert!(!expression_has_grouping_conflict(case, &mut |_| Ok(98)).unwrap());
+}
+
+// PostgreSQL 29aef0f: a JSON constructor's coercion reads the constructor's result, not an outer CASE's constant.
+#[test]
+fn a_json_constructors_coercion_keeps_its_placeholder() {
+    use types_nodes::primnodes::{CaseExpr, CaseTestExpr, CaseWhen};
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let test = Node::mk(mcx, CaseTestExpr { typeId: 23, ..Default::default() }).unwrap();
+    let var = Node::mk_var(mcx, 1, 1, 23, -1, 0, 0).unwrap();
+    let ctor = types_nodes::JsonConstructorExpr { args: NodeList::make1(mcx, var).unwrap(), coercion: Some(test), ..Default::default() };
+    let when = CaseWhen { expr: Some(Node::mk(mcx, ctor).unwrap()), result: Some(int4_const(mcx, Some(1))), location: -1 };
+    let case = CaseExpr { casetype: 23, casecollid: 0, arg: Some(int4_const(mcx, Some(7))), args: NodeList::make1(mcx, Node::mk(mcx, when).unwrap()).unwrap(), defresult: Some(int4_const(mcx, Some(0))), location: -1 };
+    let folded = eval_const_expressions(mcx, Node::mk(mcx, case).unwrap()).unwrap();
+    let when = folded.as_case_expr().unwrap().args.nth(0).as_case_when().unwrap();
+    let coercion = when.expr.unwrap().as_json_constructor_expr().unwrap().coercion.unwrap();
+    assert_eq!(coercion.node_tag(), NodeTag::T_CaseTestExpr);
+}

@@ -314,7 +314,8 @@ impl<'m> JspExtractor<'m> {
                     let key_entry = if self.lax {
                         GIN_MAYBE
                     } else if head == NO_ITEM {
-                        GIN_FALSE
+                        // A root scalar is stored in a one-element array, so it is indexed as a key.
+                        GIN_TRUE
                     } else {
                         match self.path_items[head as usize].typ {
                             ItemType::AnyArray | ItemType::IndexArray => GIN_TRUE,
@@ -403,13 +404,13 @@ impl<'m> JspExtractor<'m> {
             ItemType::And | ItemType::Or => {
                 let larg = self.extract_bool_expr(path, &jsp.left_arg(), not)?;
                 let rarg = self.extract_bool_expr(path, &jsp.right_arg(), not)?;
+                // De Morgan under a passed-down NOT.
+                let is_and = not ^ (jsp.typ == ItemType::And);
                 let (Some(l), Some(r)) = (larg, rarg) else {
-                    if jsp.typ == ItemType::Or {
-                        return Ok(None);
-                    }
-                    return Ok(larg.or(rarg));
+                    // An OR needs both arms; an AND may drop one and rely on the recheck.
+                    return Ok(if is_and { larg.or(rarg) } else { None });
                 };
-                let kind = if not ^ (jsp.typ == ItemType::And) {
+                let kind = if is_and {
                     JSP_GIN_AND
                 } else {
                     JSP_GIN_OR
@@ -432,9 +433,10 @@ impl<'m> JspExtractor<'m> {
                 }
                 let left = jsp.left_arg();
                 let right = jsp.right_arg();
-                let (scalar_item, path_item) = if jsp_is_scalar(left.typ) {
+                // A method on a literal ("42".double()) makes it no plain scalar.
+                let (scalar_item, path_item) = if jsp_is_scalar(left.typ) && left.next().is_none() {
                     (left, right)
-                } else if jsp_is_scalar(right.typ) {
+                } else if jsp_is_scalar(right.typ) && right.next().is_none() {
                     (right, left)
                 } else {
                     return Ok(None);

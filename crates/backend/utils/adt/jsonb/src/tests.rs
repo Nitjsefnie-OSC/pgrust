@@ -600,6 +600,18 @@ fn gin_jsonpath_extraction_shapes() {
     assert_eq!(ops[0].kind, JSP_GIN_AND);
     assert_eq!(key_of(entries[1]), b"\x05x");
 
+    let extract = |q: &[u8]| {
+        let image = jp(q);
+        extract_jsp_query(mcx, &image[4..], JsonbJsonpathPredicateStrategyNumber, false).unwrap()
+    };
+    // A root string is indexed as a key, in strict mode too.
+    let (entries, _) = extract(b"strict $ == \"x\"");
+    assert_eq!((entries.len(), key_of(entries[0])), (1, b"\x01x".to_vec()));
+    // !(a && b) is !a || !b: one unsupported arm gives up the whole qual.
+    assert!(extract(b"!(!($.a == 1) && $.b != 1)").0.is_empty());
+    // A method on the literal is not the literal.
+    assert!(extract(b"$.x == \"42\".double()").0.is_empty());
+
     // '$.a != 1' is not extractable: full-scan signal.
     let image = jp(b"$.a != 1");
     let (entries, ops) =

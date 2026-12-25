@@ -38,6 +38,9 @@ pub struct SortKey {
     /// setop_core-0129: an anonymous `record` key whose two equal copies `record_cmp` cannot raise on (`record_eq_tie`), so
     /// the run ties them with no call (lowerv4 face/runs.rs `KFLAG_EQTIE`); false for every other key.
     pub eq_tie: bool,
+    /// A text key of a window's PARTITION BY where no reader sees the order among partitions (`Builder::partition`): the
+    /// run orders it by a fingerprint, then by its bytes (lowerv4 rep/keylane.rs `Key::hashed`).
+    pub hashed: bool,
     /// D3374 (e) (record keys E2): an anonymous `record` key whose columns are known only per row (no producer ROW()
     /// every row agrees with, `facts::record::key_row`): `record_cmp` raises on two layouts that meet on an equal prefix,
     /// naming the pair, so the run orders it by PostgreSQL's qsort in arrival order and stops at the first raise (lowerv4
@@ -140,6 +143,9 @@ pub fn dump_keys(keys: &[SortKey], out: &mut dyn Write) -> fmt::Result {
         }
         if key.is_name() {
             write!(out, "#19")?;
+        }
+        if key.hashed {
+            write!(out, "#h")?;
         }
         if let Some((t, f)) = key.no_proc {
             write!(out, "!noproc({t},{f})")?;

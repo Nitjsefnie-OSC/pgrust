@@ -178,6 +178,31 @@ pub fn merge_free_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child
     free && order_free_under(b, parent, child, free)
 }
 
+/// Whether nothing above `child`, a plan child of `parent`, shows the order of its rows: `order_free` (its
+/// `order_free_under`), and where the statement's own result has none, the rows an UPDATE or DELETE writes with no RETURNING
+/// list and no trigger of a user's; through a subquery scan and what `order_free_under` passes on. `unordered`: `parent`'s own.
+pub fn unordered_under<'p>(b: &Builder<'p, '_>, parent: Option<Node<'p>>, child: Node<'p>, unordered: bool, order_free: bool) -> bool {
+    use gravity_program::Cmd;
+    use types_nodes::nodes_enums::CmdType;
+    let Some(p) = parent.filter(|_| !order_free) else { return order_free };
+    if let Some(s) = p.as_subquery_scan() {
+        return unordered && s.subplan.and_then(|c| c.as_plan()).zip(child.as_plan()).is_some_and(|(x, y)| core::ptr::eq(x, y));
+    }
+    let Some(mt) = p.as_modify_table() else { return unordered && order_free_under(b, parent, child, true) };
+    let cmd = match mt.operation {
+        CmdType::CMD_UPDATE => Cmd::Update,
+        CmdType::CMD_DELETE => Cmd::Delete,
+        _ => return false,
+    };
+    let quiet = |rti: i32| {
+        b.stmt.rtable.nth(rti as usize - 1).as_range_tbl_entry().is_some_and(|r| {
+            let t = b.facts.trig_ext(r.relid);
+            t.known && t.user & crate::ops::modifytable::trig_facts::cmd_bits(cmd) == 0
+        })
+    };
+    mt.returningLists.is_nil() && mt.resultRelations.iter().all(quiet)
+}
+
 /// One call with no DISTINCT, ORDER BY or direct argument of its own whose class is `absorb_free`: a count, an exact sum
 /// or average (integer, numeric, money, interval), an integer / tid / byte-identical min or max, a bool or bit fold.
 pub(crate) fn call_order_free(b: &Builder<'_, '_>, r: &Aggref<'_>) -> bool {

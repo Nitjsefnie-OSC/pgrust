@@ -397,7 +397,7 @@ fn table(b: &mut FunctionBuilder<'_>, s: &Shape) -> (Value, StackSlot) {
             let wexact = k.proc != 0 && crate::rep::keylane::word_exact_marked(&crate::rep::keylane::key_tf(&s.cols[k.col as usize].tf, k), k);
             // KFLAG_USER (USEROP): the user's comparator, called on the pairs PostgreSQL's qsort calls it on; KFLAG_TOTAL
             // (TOTAL-ORDER): a builtin comparator that reaches no user code, whose run keeps std's sort (`Key::total`)
-            let hosted = if k.proc != 0 { h::KFLAG_HOSTED } else { 0 } | if eqtie { h::KFLAG_EQTIE } else { 0 } | if wexact { h::KFLAG_WORDEXACT } else { 0 } | if k.user { h::KFLAG_USER } else { 0 } | if k.total { h::KFLAG_TOTAL } else { 0 };
+            let hosted = if k.proc != 0 { h::KFLAG_HOSTED } else { 0 } | if eqtie { h::KFLAG_EQTIE } else { 0 } | if wexact { h::KFLAG_WORDEXACT } else { 0 } | if k.user { h::KFLAG_USER } else { 0 } | if k.total { h::KFLAG_TOTAL } else { 0 } | if k.hashed { h::KFLAG_HASHED } else { 0 };
             w.extend([coll, ext | if bpchar { h::KFLAG_BPCHAR } else { 0 } | hosted]);
         }
         if s.keys.iter().any(|k| k.proc != 0) {

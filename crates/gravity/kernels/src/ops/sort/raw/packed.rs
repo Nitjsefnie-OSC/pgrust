@@ -389,6 +389,36 @@ mod tests {
         }
     }
 
+    /// A hashed text key (`KFLAG_HASHED`) and a word behind it: texts whose words collide, one another's beginning or of the
+    /// same length among them, part by their bytes, equal ones come together ordered by the next key.
+    #[test]
+    fn hashed_texts_of_one_word_part_by_their_bytes() {
+        use crate::host_abi::{KFLAG_HASHED, VAR_TBL, VAR_WIDTH};
+        let texts: [&[u8]; 7] = [b"", b"a", b"b", b"ab\0", b"ab", b"a longer text than eight", b"a longer text than nine"];
+        for desc in [false, true] {
+            let spec = SortSpec::pack(&[(Some((32, VAR_WIDTH)), desc), (None, false)]).unwrap().0;
+            let tbl = [40, 4, 1 | VAR_TBL, 0, spec as u32, (spec >> 32) as u32, 1, 0, 0, 32, 0, KFLAG_HASHED, 0, 0];
+            let rc = unsafe { RowCmp::of(tbl.as_ptr()) };
+            for n in [3usize, 60, 3000] {
+                let mut rows = vec![0u64; 5 * n];
+                for i in 0..n {
+                    let (t, at) = (texts[i * 5 % 7], rows.len());
+                    let word = (i * 5 % 7 % 3) as u64;
+                    rows[5 * i..5 * i + 5].copy_from_slice(&[1, if desc { !word } else { word }, 1, (n - i) as u64, (t.len() + 4) as u64 | ((at - 5 * i - 4) as u64 * 8) << 32]);
+                    let mut image = [&[0u8; 4][..], t].concat();
+                    image.resize(image.len().next_multiple_of(8), 0);
+                    rows.extend(image.chunks(8).map(|c| u64::from_ne_bytes(c.try_into().unwrap())));
+                }
+                let mut got = vec![0u32; n];
+                assert!(unsafe { order_span(&rc, rows.as_ptr() as *const u8, 40, &mut got) });
+                let key = |i: u32| (i as usize * 5 % 7 % 3, texts[i as usize * 5 % 7]);
+                let mut want: Vec<u32> = (0..n as u32).collect();
+                want.sort_by(|&x, &y| if desc { key(y).cmp(&key(x)) } else { key(x).cmp(&key(y)) }.then(y.cmp(&x)));
+                assert!(got == want, "{n} rows, desc {desc}: {got:?}");
+            }
+        }
+    }
+
     /// Words by their leading digits, the ties behind: random ones, few values in front of random bits, values that share
     /// their leading digits in groups of every size, and one far value that hides groups the sample cannot see.
     #[test]

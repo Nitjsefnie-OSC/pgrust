@@ -10,7 +10,7 @@ use gravity_abi::status::CANCELLED;
 use crate::table::emit::{Road, Work};
 
 use super::super::polled::{Poll, Stopped};
-use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, SortSpec, VarShape, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
+use super::super::rowsort::{bytes_cmp, order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, SortSpec, VarShape, CMP_ERR, KFLAG_BPCHAR, KFLAG_HASHED, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
 
 /// The run row comparator of a table: the key words, then a fixed image's bytes or a variable image's tail (the equal-short-key shortcut, the bytes under a bytes-ordered collation, `varstr_cmp` through the collation once per tie).
 #[derive(Clone, Copy)]
@@ -28,6 +28,8 @@ pub struct RowCmp {
     eqtie: u16,
     /// The hosted keys whose words mark themselves whole by their low bit (`KFLAG_WORDEXACT`).
     wexact: u16,
+    /// The text keys whose words are fingerprints (`KFLAG_HASHED`).
+    hashed: u16,
     /// The hosted keys whose comparator is user code (`KFLAG_USER`), and whether any key holds one (past `ROWCMP_KEYS` too).
     user: u16,
     exact: bool,
@@ -696,7 +698,7 @@ impl Head {
 impl RowCmp {
     /// A fixed run's: `nkey` keys, their images in `spec`.
     pub const fn fixed(nkey: usize, spec: SortSpec) -> RowCmp {
-        RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
+        RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, hashed: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
     }
 
     /// # Safety
@@ -713,6 +715,7 @@ impl RowCmp {
                 c.bpchar |= ((f & KFLAG_BPCHAR) as u16) << k;
                 c.eqtie |= ((f & KFLAG_EQTIE != 0) as u16) << k;
                 c.wexact |= ((f & KFLAG_WORDEXACT != 0) as u16) << k;
+                c.hashed |= ((f & KFLAG_HASHED != 0) as u16) << k;
                 c.user |= ((f & KFLAG_USER != 0) as u16) << k;
                 if k >= 4 {
                     c.ext[k - 4] = (f >> KFLAG_SPEC_SHIFT) as u16;
@@ -825,7 +828,7 @@ impl RowCmp {
     /// word is then its first 8 bytes).
     pub(crate) fn bytes_key(&self, k: usize) -> Option<(usize, bool)> {
         let (off, len, desc) = self.key(k);
-        (k < ROWCMP_KEYS && len == VAR_WIDTH as usize && self.coll[k] == 0 && (self.hosted | self.bpchar) >> k & 1 == 0).then_some((off, desc))
+        (k < ROWCMP_KEYS && len == VAR_WIDTH as usize && self.coll[k] == 0 && (self.hosted | self.bpchar | self.hashed) >> k & 1 == 0).then_some((off, desc))
     }
 
     /// `row`'s first sort words, a merge's match by them alone (`runmerge::Cmp::head`): key 0's flags and word, then key
@@ -903,6 +906,9 @@ impl RowCmp {
         if len != VAR_WIDTH as usize {
             return Ordering::Equal; // as `tail`: a WORD_WIDTH entry is laid only with its comparator
         }
+        if f & KFLAG_HASHED != 0 {
+            return bytes_cmp(var_payload(sa), var_payload(sb));
+        }
         var_cmp_as(coll, f & KFLAG_BPCHAR != 0, var_payload(sa), var_payload(sb))
     }
 
@@ -977,6 +983,9 @@ impl RowCmp {
     /// A by-reference key's payloads compared (`tail`'s, a head's): a bpchar's trailing blanks trimmed, then the bytes or the
     /// collation's comparator.
     fn var_cmp(&self, k: usize, x: &[u8], y: &[u8]) -> Ordering {
+        if self.hashed >> k & 1 != 0 {
+            return bytes_cmp(x, y);
+        }
         var_cmp_as(self.coll[k], self.bpchar >> k & 1 != 0, x, y)
     }
 }

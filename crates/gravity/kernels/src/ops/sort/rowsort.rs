@@ -178,6 +178,9 @@ pub const KFLAG_USER: u32 = 32;
 /// array's over builtin elements), so its order is total and its sorts keep std's sort (`Order::Images`). A hosted key
 /// without it orders by PostgreSQL's qsort (`Order::Lenient`), which never panics on an order that is not total.
 pub const KFLAG_TOTAL: u32 = 64;
+/// A text key whose word is its fingerprint's, not its first 8 bytes (`SortKey::hashed`: only equal texts side by side are
+/// wanted): on a tie of the words the whole texts compare, so the order is total whatever the fingerprint.
+pub const KFLAG_HASHED: u32 = 128;
 /// A key at 4 or past: its `SortSpec` entry in `kflags >> KFLAG_SPEC_SHIFT` (a var run's `RowCmp` compares its tail; `cmp_rows` never does).
 pub const KFLAG_SPEC_SHIFT: u32 = 16;
 /// The keys a `RowCmp` holds; a var run's keys past them are read from its table (`RowCmp::cmp_far`, W8-SETOP-WIDEKEYS).
@@ -244,7 +247,7 @@ pub(crate) fn var_cmp_as(coll: u32, bpchar: bool, x: &[u8], y: &[u8]) -> Orderin
 
 /// `x.cmp(y)`, the first 32 bytes by words: texts that tie on their prefix word mostly differ in the next one.
 #[inline(always)]
-fn bytes_cmp(x: &[u8], y: &[u8]) -> Ordering {
+pub(crate) fn bytes_cmp(x: &[u8], y: &[u8]) -> Ordering {
     for (a, b) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0).take(4) {
         if a != b {
             return u64::from_be_bytes(*a).cmp(&u64::from_be_bytes(*b));

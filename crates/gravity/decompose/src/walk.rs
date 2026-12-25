@@ -77,6 +77,11 @@ pub struct Builder<'p, 'f> {
     /// D4568: `order_free`, with a hash join's build input free too unless its chain order is visible
     /// (facts/order.rs `merge_free_under`). Read by the merge mark alone (ops/scan `map_seq_scan`).
     pub merge_free: bool,
+    /// Nothing above the node whose mapping runs shows its rows' order (facts/order.rs `unordered_under`).
+    pub unordered: bool,
+    /// The node whose mapping runs is the input of a WindowAgg that is `unordered`: the window's partition columns, whose
+    /// Sort may bring equal keys together in any order (`SortKey::hashed`).
+    pub partition: &'p [i16],
     /// D3373 (E-1): the recursive unions (bit = CTE plan id) whose seed another union's `readers` reads through as far as
     /// their reader reads: each must pull its seed (ops/setop.rs `map_recursive_union`, else refused by D2212's name).
     pub seed_pulls: u64,
@@ -110,7 +115,7 @@ impl<'p, 'f> Builder<'p, 'f> {
     }
 
     pub fn new_in(arena: ArenaRef, stmt: &'p PlannedStmt<'p>, facts: &'f dyn Facts, mcx: mcx::Mcx<'f>) -> Builder<'p, 'f> {
-        Builder { arena, mcx, stmt, facts, graph: PipelineGraph::new(arena), limit: None, absorb: None, chain: None, keyed_material: None, words: 0, work: ArenaVec::new_in(arena), ctes: ArenaVec::new_in(arena), closers: ArenaVec::new_in(arena), mapping: None, alloc: None, carry: None, parents: None, demand: None, #[cfg(debug_assertions)] demand_log: crate::facts::demand::census::new_log(arena), ahead_licensed: ArenaVec::new_in(arena), order_free: false, merge_free: false, seed_pulls: 0, nested_spans: ArenaVec::new_in(arena), write_set: -1, fill_quals: ArenaVec::new_in(arena) }
+        Builder { arena, mcx, stmt, facts, graph: PipelineGraph::new(arena), limit: None, absorb: None, chain: None, keyed_material: None, words: 0, work: ArenaVec::new_in(arena), ctes: ArenaVec::new_in(arena), closers: ArenaVec::new_in(arena), mapping: None, alloc: None, carry: None, parents: None, demand: None, #[cfg(debug_assertions)] demand_log: crate::facts::demand::census::new_log(arena), ahead_licensed: ArenaVec::new_in(arena), order_free: false, merge_free: false, unordered: false, partition: &[], seed_pulls: 0, nested_spans: ArenaVec::new_in(arena), write_set: -1, fill_quals: ArenaVec::new_in(arena) }
     }
 
     pub fn run(mut self) -> Result<PipelineGraph<'p>, Refusal> {
@@ -168,14 +173,18 @@ impl<'p, 'f> Builder<'p, 'f> {
         }
         let free = crate::facts::order::order_free_under(self, self.mapping, node, self.order_free);
         let mfree = crate::facts::order::merge_free_under(self, self.mapping, node, self.merge_free, free);
+        let unordered = crate::facts::order::unordered_under(self, self.mapping, node, self.unordered, free);
+        let partition = self.mapping.filter(|_| self.unordered).and_then(|p| p.as_window_agg()).map_or(&[][..], |w| w.partColIdx);
         let node = crate::normalize::node(self, node)?;
         let saved = core::mem::replace(&mut self.order_free, free);
+        let above = (core::mem::replace(&mut self.unordered, unordered), core::mem::replace(&mut self.partition, partition));
         let msaved = core::mem::replace(&mut self.merge_free, mfree);
         let parent = self.mapping.replace(node);
         let open = self.map_node(node);
         self.mapping = parent;
         self.order_free = saved;
         self.merge_free = msaved;
+        (self.unordered, self.partition) = above;
         open
     }
 

@@ -108,7 +108,7 @@ use crate::ops::shared::record_row::RecordRow;
 use crate::walk::{Builder, STMT_NODE};
 
 /// Bumped by every rule change: normalize's output is what the content key hashes, so the rule set is part of the key.
-pub const NORMALIZE_VERSION: u32 = 15;
+pub const NORMALIZE_VERSION: u32 = 16;
 
 /// One plan node in canonical form, before the builder maps it (`Builder::plan`). Without a node allocator (plain
 /// `decompose`) nothing is rewritten. The new node keeps the old one's `plan_node_id`; PG's `PlannedStmt` is untouched,

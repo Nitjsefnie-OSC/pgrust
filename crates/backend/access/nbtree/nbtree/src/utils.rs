@@ -2395,6 +2395,7 @@ pub fn bt_mkscankey_into(rel: &Relation<'_>, itup: Option<ITup>, key: &mut BtSca
     // its untruncated prefix; the remaining entries stay initialized for the
     // utility arms.
     key.set_keysz((indnkeyatts as usize).min(tupnatts as usize));
+    key.resolve_words(tupdesc);
     Ok(())
 }
 

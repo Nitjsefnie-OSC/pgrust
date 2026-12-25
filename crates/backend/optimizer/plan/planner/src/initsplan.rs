@@ -1482,7 +1482,7 @@ fn mark_rels_nulled_by_join<'mcx>(
 }
 
 // make_outerjoininfo (initsplan.c).
-fn make_outerjoininfo<'mcx>(
+pub(crate) fn make_outerjoininfo<'mcx>(
     run: &mut PlannerRun<'mcx>,
     left_rels: &types_pathnodes::Relids<'mcx>,
     right_rels: &types_pathnodes::Relids<'mcx>,
@@ -1546,7 +1546,10 @@ fn make_outerjoininfo<'mcx>(
     let strict_bms = clauses::find_nonnullable_rels(mcx, clause)?;
     let mut strict_relids: types_pathnodes::Relids<'mcx> = crate::relnode::relids_empty();
     for x in strict_bms.iter() {
-        strict_relids = relids_add_member(mcx, &strict_relids, x as u32);
+        // It looks inside PlaceHolderVars: a rel referenced only laterally there is no rel of the clause.
+        if relids_is_member(x, &clause_relids) {
+            strict_relids = relids_add_member(mcx, &strict_relids, x as u32);
+        }
     }
 
     let lhs_strict = relids_overlap(&strict_relids, left_rels);

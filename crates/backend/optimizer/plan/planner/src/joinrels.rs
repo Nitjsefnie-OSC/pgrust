@@ -580,7 +580,7 @@ fn full_join_unsupported() -> Box<types_error::PgError> {
 }
 
 // join_is_legal (joinrels.c): None = illegal.
-fn join_is_legal<'mcx>(
+pub(crate) fn join_is_legal<'mcx>(
     run: &mut PlannerRun<'mcx>,
     rel1: RelId,
     rel2: RelId,
@@ -743,9 +743,30 @@ fn join_is_legal<'mcx>(
                         more = true;
                     }
                 }
+                // An input rel that laterally references any of these cannot
+                // supply them a parameter either (a sub-joinlist's as a whole).
+                for &irel in run.root.initial_rels.iter() {
+                    let irel = run.root.rel(irel);
+                    if relids_overlap(&irel.lateral_relids, &join_plus_rhs)
+                        && !relids_is_subset(&irel.relids, &join_plus_rhs)
+                    {
+                        join_plus_rhs = relids_union(mcx, &join_plus_rhs, &irel.relids);
+                        more = true;
+                    }
+                }
             }
             if relids_overlap(&join_plus_rhs, &join_lateral_rels) {
                 return Ok(None);
+            }
+            // A laterally needed outer join's output must come from strictly
+            // outside: not when a rel that forms it ends in this join's tree.
+            for sj in run.root.join_info_list.iter() {
+                if relids_is_member(sj.ojrelid as i32, &join_lateral_rels)
+                    && (relids_overlap(&join_plus_rhs, &sj.min_lefthand)
+                        || relids_overlap(&join_plus_rhs, &sj.min_righthand))
+                {
+                    return Ok(None);
+                }
             }
         }
     }

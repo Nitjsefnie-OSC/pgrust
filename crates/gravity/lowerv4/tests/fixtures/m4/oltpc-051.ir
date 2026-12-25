@@ -309,7 +309,7 @@
     (block b35 ((v207 i64) (v208 bool) (v209 i64))
       (v217 (ixor v199 v201))
       (v218 (iand v208 v217))
-      (v219 (ptr_add v200 v203 1 80))
+      (v219 (ptr_add v200 v203 1 128))
       (v223 (icmp eq v209 v203))
       (v224 (iand v218 v223))
       (condbr v224 (b36) (b37 v203 v202 v203)))

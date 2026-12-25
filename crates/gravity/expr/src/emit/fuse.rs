@@ -4,13 +4,14 @@
 //! constant's span (`interval_cmp_value`), an infinite end as the word's end; a raising row (both ends the same
 //! infinity, the difference overflowing) takes the subtraction site's cell road, which names PostgreSQL's error. The
 //! fused cast: `extract(unit FROM ts | date)::int2 | int4 | int8` as the integer field itself, a row the cast raises on
-//! taking the two sites' cell road.
+//! taking the two sites' cell road. A bigint, integer or smallint cast to numeric for a compare with a numeric is
+//! compared as the integer (`int_cmp`).
 
-use gravity_ir::{ConvOp, IntBinOp, IntCond, IntOvfOp, Type, Value};
+use gravity_ir::{ConvOp, HostFlags, IntBinOp, IntCond, IntOvfOp, StateMask, Type, Value};
 
 use super::prim::datetime::{self, DtForm};
 use super::scalar::Em;
-use super::{EmitError, Lowered};
+use super::{host, EmitError, Lowered};
 use crate::nodes::{ExprNode, NodeId, SiteId};
 
 const NUMERIC_CMP: [(u32, IntCond); 6] = [(1718, IntCond::Eq), (1719, IntCond::Ne), (1720, IntCond::Sgt), (1721, IntCond::Sge), (1722, IntCond::Slt), (1723, IntCond::Sle)];
@@ -63,6 +64,11 @@ pub(super) fn fused(em: &mut Em<'_, '_, '_>, site: SiteId) -> Result<Option<Lowe
                 return extract_cmp(em, form, ts, c, k).map(Some);
             }
         }
+        for (x, c, first) in [(k0, c, true), (k1, flip(c), false)] {
+            if let Some((cast, int)) = int_form(em, x) {
+                return int_cmp(em, site, cast, int, if first { k1 } else { k0 }, c, first).map(Some);
+            }
+        }
     }
     if let Some(&(_, c)) = INTERVAL_CMP.iter().find(|(o, _)| *o == call.funcid) {
         for (x, k, c) in [(k0, k1, c), (k1, k0, flip(c))] {
@@ -85,6 +91,51 @@ fn extract_form(em: &Em<'_, '_, '_>, id: NodeId) -> Option<(DtForm, NodeId, Site
     }
     let form = datetime::form_of(em.p, call, name, true)?;
     Some((form, em.p.kids[call.args.start as usize + 1], n.site))
+}
+
+/// An integer's cast to numeric: its site and the integer.
+fn int_form(em: &Em<'_, '_, '_>, id: NodeId) -> Option<(SiteId, NodeId)> {
+    let (ExprNode::Func(n) | ExprNode::Op(n)) = &em.p.nodes[id.0 as usize] else { return None };
+    let call = &em.p.sites[n.site.0 as usize];
+    host::int_to_numeric(call).then(|| (n.site, em.p.kids[call.args.start as usize]))
+}
+
+/// `cast(int) ⋈ num` (`first`: the integer is the left operand) by `host::int_numeric_cmp`; a row it leaves takes the two
+/// sites' cell road.
+fn int_cmp(em: &mut Em<'_, '_, '_>, site: SiteId, cast: SiteId, int: NodeId, num: NodeId, c: IntCond, first: bool) -> Result<Lowered, EmitError> {
+    fires::fire("expr.numeric.intcmp"); // the integer compared without its numeric (a cached program does not re-emit)
+    let (x, y) = if first {
+        let x = em.node(int)?;
+        (x, em.after(x.err, num)?)
+    } else {
+        let y = em.node(num)?;
+        (em.after(y.err, int)?, y)
+    };
+    let err = if first { em.first(x.err, y.err) } else { em.first(y.err, x.err) };
+    let valid = em.and(x.valid, y.valid);
+    let l_do = em.b.create_block(&[]);
+    let l_miss = em.b.create_block(&[]);
+    let l_join = em.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+    let (z, f, t) = (em.zero, em.f, em.t);
+    let go = em.go_fresh(valid, err);
+    em.b.cond_br(go, (l_do, &[]), (l_join, &[z, f, err]));
+    em.b.switch_to(l_do);
+    let tmp = em.b.declare_stack_slot(8, 8);
+    let out = em.b.stack_addr(tmp);
+    let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
+    let h = em.b.declare_host_once("gravity_expr::int_numeric_cmp", &[Type::I64, Type::I64, Type::Ptr], Some(Type::I64), host::int_numeric_cmp as *const () as usize, quiet);
+    let status = em.b.call_host(h, &[x.value, y.value, out], Some(Type::I64)).unwrap();
+    let hit = em.b.icmp(IntCond::Eq, status, z);
+    let sign = em.b.load(Type::I64, out, 0);
+    let value = cmp_word(em, c, sign, 0);
+    em.b.cond_br(hit, (l_join, &[value, t, z]), (l_miss, &[]));
+    em.b.switch_to(l_miss);
+    let n = em.call(cast, &[x], false)?;
+    let r = em.call(site, &if first { [n, y] } else { [y, n] }, false)?;
+    em.b.br(l_join, &[r.value, r.valid, r.err]);
+    em.b.switch_to(l_join);
+    let ps = em.b.block_params(l_join);
+    Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
 }
 
 /// The result width of PostgreSQL's numeric to integer casts.

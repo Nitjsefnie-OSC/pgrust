@@ -849,6 +849,26 @@ pub fn numeric_float8_exact(payload: &[u8]) -> Option<f64> {
     if num.is_special() { None } else { crate::float_cast::float8_exact(num) }
 }
 
+/// How a payload at an even address compares with `v`; `None`: a special value, a payload shorter than its header, or an
+/// integer part of more than four digit groups (16 decimal digits).
+#[inline]
+pub fn numeric_cmp_int64(payload: &[u8], v: i64) -> Option<core::cmp::Ordering> {
+    let head = u16::from_ne_bytes([*payload.first()?, *payload.get(1)?]);
+    if payload.len() < 4 && head & 0x8000 == 0 {
+        return None;
+    }
+    let num = Num::from_payload(payload);
+    let (digits, weight) = (num.digits(), num.weight());
+    if num.is_special() || weight > 3 {
+        return None;
+    }
+    let whole = (weight + 1).max(0) as usize;
+    let int = (0..whole).fold(0i64, |a, i| a * crate::NBASE as i64 + digits.get(i).map_or(0, |&d| d as i64));
+    let rest = digits.iter().skip(whole).any(|&d| d != 0) as i64;
+    let sign = if num.sign() == crate::NUMERIC_NEG { -1 } else { 1 };
+    Some((sign * int).cmp(&v).then((sign * rest).cmp(&0)))
+}
+
 pub fn numeric_float4(num: Num<'_>) -> PgResult<f32> {
     if num.is_special() {
         return Ok(if num.is_pinf() {

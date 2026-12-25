@@ -81,20 +81,21 @@ fn install_seams() {
             })
         });
         syscache_seams::lookup_pg_type_typcache_shape::set(|typid| {
-            Ok(matches!(typid, INT4OID | OIDOID | TIMEOID).then(|| {
+            Ok(matches!(typid, INT4OID | OIDOID | TIMEOID | NUMERICOID).then(|| {
                 let mut name = types_tuple::NameData::default();
-                name.namestrcpy(match typid { INT4OID => "int4", OIDOID => "oid", _ => "time" });
-                let (typlen, typalign) = if typid == TIMEOID { (8, b'd') } else { (4, b'i') };
-                syscache_seams::PgTypeTypcacheShape { typname: name, typlen, typbyval: true, typalign: typalign as i8, typstorage: b'p' as i8, typtype: b'b' as i8, typisdefined: true, typrelid: 0, typsubscript: 0, typelem: 0, typarray: 0, typcollation: 0 }
+                name.namestrcpy(match typid { INT4OID => "int4", OIDOID => "oid", NUMERICOID => "numeric", _ => "time" });
+                let (typlen, typalign) = match typid { TIMEOID => (8, b'd'), NUMERICOID => (-1, b'i'), _ => (4, b'i') };
+                syscache_seams::PgTypeTypcacheShape { typname: name, typlen, typbyval: typlen > 0, typalign: typalign as i8, typstorage: if typlen > 0 { b'p' } else { b'm' } as i8, typtype: b'b' as i8, typisdefined: true, typrelid: 0, typsubscript: 0, typelem: 0, typarray: 0, typcollation: 0 }
             }))
         });
         syscache_seams::syscache_hash_value_typeoid::set(|typid| Ok(typid.wrapping_mul(0x9e3779b1)));
-        // btree int4_ops (opclass 1978, family 1976, `<` 97, cmp 351) time_ops (1996 / 1996, `<` 1110, cmp 1107) and oid_ops (1981 / 1989, `<` 609, cmp 356)
+        // btree int4_ops (opclass 1978, family 1976, `<` 97, cmp 351) time_ops (1996 / 1996, `<` 1110, cmp 1107), oid_ops (1981 / 1989, `<` 609, cmp 356) and numeric_ops (3125 / 1988, `<` 1754, cmp 1769)
         syscache_seams::lookup_pg_opclass_shape::set(|opclass| {
             Ok(match opclass {
                 1978 => Some(syscache_seams::PgOpclassShape { opcmethod: types_core::BTREE_AM_OID, opcfamily: 1976, opcintype: INT4OID, opckeytype: types_core::InvalidOid }),
                 1996 => Some(syscache_seams::PgOpclassShape { opcmethod: types_core::BTREE_AM_OID, opcfamily: 1996, opcintype: TIMEOID, opckeytype: types_core::InvalidOid }),
                 1981 => Some(syscache_seams::PgOpclassShape { opcmethod: types_core::BTREE_AM_OID, opcfamily: 1989, opcintype: OIDOID, opckeytype: types_core::InvalidOid }),
+                3125 => Some(syscache_seams::PgOpclassShape { opcmethod: types_core::BTREE_AM_OID, opcfamily: 1988, opcintype: NUMERICOID, opckeytype: types_core::InvalidOid }),
                 _ => None,
             })
         });
@@ -103,19 +104,21 @@ fn install_seams() {
                 (97, 1976) => Some(syscache_seams::PgAmopShape { amopstrategy: 1, amopsortfamily: 0, amoplefttype: INT4OID, amoprighttype: INT4OID }),
                 (1110, 1996) => Some(syscache_seams::PgAmopShape { amopstrategy: 1, amopsortfamily: 0, amoplefttype: TIMEOID, amoprighttype: TIMEOID }),
                 (609, 1989) => Some(syscache_seams::PgAmopShape { amopstrategy: 1, amopsortfamily: 0, amoplefttype: OIDOID, amoprighttype: OIDOID }),
+                (1754, 1988) => Some(syscache_seams::PgAmopShape { amopstrategy: 1, amopsortfamily: 0, amoplefttype: NUMERICOID, amoprighttype: NUMERICOID }),
                 _ => None,
             })
         });
-        syscache_seams::lookup_pg_amproc::set(|opfamily, _l, _r, procnum| Ok(match (opfamily, procnum) { (1976, 1) => 351, (1996, 1) => 1107, (1989, 1) => 356, _ => 0 }));
+        syscache_seams::lookup_pg_amproc::set(|opfamily, _l, _r, procnum| Ok(match (opfamily, procnum) { (1976, 1) => 351, (1996, 1) => 1107, (1989, 1) => 356, (1988, 1) => 1769, _ => 0 }));
         syscache_seams::lookup_pg_operator_shape::set(|opno| {
             Ok(match opno {
                 97 => Some(syscache_seams::PgOperatorShape { oprnamespace: 11, oprleft: INT4OID, oprright: INT4OID, oprresult: BOOLOID, oprcom: 521, oprnegate: 525, oprcode: 66, oprrest: 0, oprjoin: 0, oprcanmerge: false, oprcanhash: false }),
                 1110 => Some(syscache_seams::PgOperatorShape { oprnamespace: 11, oprleft: TIMEOID, oprright: TIMEOID, oprresult: BOOLOID, oprcom: 1112, oprnegate: 1113, oprcode: 1102, oprrest: 0, oprjoin: 0, oprcanmerge: false, oprcanhash: false }),
                 609 => Some(syscache_seams::PgOperatorShape { oprnamespace: 11, oprleft: OIDOID, oprright: OIDOID, oprresult: BOOLOID, oprcom: 610, oprnegate: 612, oprcode: 716, oprrest: 0, oprjoin: 0, oprcanmerge: false, oprcanhash: false }),
+                1754 => Some(syscache_seams::PgOperatorShape { oprnamespace: 11, oprleft: NUMERICOID, oprright: NUMERICOID, oprresult: BOOLOID, oprcom: 1756, oprnegate: 1757, oprcode: 1722, oprrest: 0, oprjoin: 0, oprcanmerge: false, oprcanhash: false }),
                 _ => None,
             })
         });
-        indexcmds_seams::get_default_opclass::set(|type_id, am_id| Ok(match (type_id, am_id) { (INT4OID, types_core::BTREE_AM_OID) => 1978, (TIMEOID, types_core::BTREE_AM_OID) => 1996, (OIDOID, types_core::BTREE_AM_OID) => 1981, _ => 0 }));
+        indexcmds_seams::get_default_opclass::set(|type_id, am_id| Ok(match (type_id, am_id) { (INT4OID, types_core::BTREE_AM_OID) => 1978, (TIMEOID, types_core::BTREE_AM_OID) => 1996, (OIDOID, types_core::BTREE_AM_OID) => 1981, (NUMERICOID, types_core::BTREE_AM_OID) => 3125, _ => 0 }));
         let _ = mbutils::SetDatabaseEncoding(wchar::PG_UTF8);
         mbutils::init_seams();
         fmgr_core::init_seams();
@@ -2827,6 +2830,11 @@ fn ts_rows() -> Vec<Vec<Word>> {
 const PART_UNITS: [&str; 15] = ["microseconds", "minute", "hour", "day", "month", "quarter", "year", "dow", "isodow", "doy", "decade", "century", "millennium", "MINUTE", "week"];
 const TRUNC_UNITS: [&str; 11] = ["microseconds", "milliseconds", "second", "minute", "hour", "day", "month", "quarter", "year", "Hour", "week"];
 
+/// `[a, b]`, or `[b, a]`.
+fn swapped<T>(flip: bool, a: T, b: T) -> [T; 2] {
+    if flip { [b, a] } else { [a, b] }
+}
+
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
@@ -2935,6 +2943,44 @@ fn leaf_hosts_match_the_incumbent() {
         }
     }
     assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// A numeric kept while its integer column holds its value (`kept`), and an integer compared with a numeric without its own
+/// (fuse.rs `int_cmp`): both operand orders of the six compares over bounds of one column (one of them raises at 0, one is
+/// too long to keep), and over numerics of every kind, through the four evaluators.
+#[test]
+fn integers_against_numerics_match_the_incumbent() {
+    let num = |s: &str| -> Word { Some(Box::leak(adt_numeric::io::numeric_in_bytes(s.as_bytes(), -1, None).unwrap().unwrap().as_bytes().to_vec().into_boxed_slice()).as_ptr() as u64) };
+    fn step<'m>(m: Mcx<'m>, f: Oid, args: &[Node<'m>]) -> Node<'m> {
+        funcexpr(m, f, NUMERICOID, 0, args)
+    }
+    let ns = [Some(150i64), Some(150), Some(0), Some(0), None, Some(150), Some(151), Some(i64::MAX), Some(i64::MAX), Some(-150), Some(7), Some(7)];
+    let bounds: Vec<Vec<Word>> = ns.iter().flat_map(|n| [1i64, 2, 0, -2, 15000].map(|r| vec![Some(r as u64), n.map(|n| n as u64)])).collect();
+    let ints = [0i64, 1, -1, 12, 13, -12, 9999, 10000, 99_999_999, 9_999_999_999_999_999, i64::MAX, i64::MIN];
+    let nums = ["0", "0.0", "1", "-1", "0.5", "-0.5", "12.0001", "-12.0001", "12.00", "0.00000001", "10000", "99999999", "9999999999999999", "9999999999999999.5", "9223372036854775807", "-9223372036854775808", "1e30", "-1e30", "NaN", "Infinity", "-Infinity"];
+    let mut pairs: Vec<Vec<Word>> = nums.iter().flat_map(|s| ints.map(|i| vec![Some(i as u64), num(s)])).collect();
+    pairs.extend([vec![None, num("1")], vec![Some(1), None]]);
+    let mut cases = Vec::new();
+    for f in 1718..=1723 {
+        for flip in [false, true] {
+            cases.push(tc(leak(format!("{f} {flip} column")), &[INT8OID, NUMERICOID], &pairs, BOOLOID, move |m| opexpr(m, f, BOOLOID, 0, &swapped(flip, step(m, 1781, &[scan_var(m, 1, INT8OID)]), scan_var(m, 2, NUMERICOID)))));
+            for bound in 0..3 {
+                cases.push(tc(leak(format!("{f} {flip} bound {bound}")), &[INT8OID, INT8OID], &bounds, BOOLOID, move |m| {
+                    let n = step(m, 1781, &[scan_var(m, 2, INT8OID)]);
+                    let b = match bound {
+                        0 => minmax_of(m, NUMERICOID, false, &[numeric_const(m, 1, 0), step(m, 1711, &[step(m, 1726, &[n, numeric_const(m, 1, 2)])])]),
+                        1 => step(m, 1727, &[numeric_const(m, 150, 0), n]),
+                        _ => step(m, 1726, &[step(m, 1727, &[n, numeric_const(m, 7, 0)]), konst(m, NUMERICOID, -1, false, num("1.000000000000000000000000000000000000000001").map(Datum::from_u64))]),
+                    };
+                    opexpr(m, f, BOOLOID, 0, &swapped(flip, step(m, 1781, &[scan_var(m, 1, INT8OID)]), b))
+                }));
+            }
+        }
+    }
+    fires::set(true);
+    check_cases("an integer against a numeric", &cases);
+    let fired = fires::drain();
+    assert!(fired.contains("expr.numeric.kept") && fired.contains("expr.numeric.intcmp"), "the kept value and the integer compare were not emitted: {fired}");
 }
 
 /// The sqlstate in the status word (lane one-refuser): a raising row's mask names the incumbent's

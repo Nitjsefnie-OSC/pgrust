@@ -933,6 +933,9 @@ fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompos
 /// of more than one row) until a reader reads past them, where PostgreSQL raises it. The licence is `grows`'s (the
 /// plan's effects: no VOLATILE call, no lock or write; never in the plan-order run). Pulled one row per miss, the
 /// 100,000 groups of a grouped CTE cost a driver call each (`Pull::One`); `grows` refuses the plan for its group.
+/// A window step (`effects::window_still`) over its buffer counts as one of those steps: the buffer's fill runs whole at
+/// the first pull or ahead by the window object's own budget (window/lower.rs `grows`), whatever this one is, and an error
+/// of the fill or of a window function is held as any other.
 fn batches(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<Licence> {
     use crate::graph::EndKind;
     use gravity_decompose::effects::{licence, Departure, Effects};
@@ -948,6 +951,7 @@ fn batches(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<Licence> {
         && p.ops.iter().all(|op| match op {
             Op::Filter(n) | Op::Gate(n) => still(*n),
             Op::Project(l) => l.iter().all(still),
+            Op::Window(w) => crate::effects::window_still(w, &still),
             _ => false,
         });
     let finals = || fed(gx, k).into_iter().filter(|&q| q != k).all(|q| gx.group_at(q).is_none_or(|g| g.aggs.iter().all(|a| crate::effects::builtin_plain_agg(a.node))));

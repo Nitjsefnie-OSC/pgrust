@@ -21,6 +21,9 @@ use types_nodes::primnodes::{Aggref, SubscriptingRef, AGGKIND_NORMAL};
 use types_nodes::{Node, NodeTag};
 use mcx::{CollectIn, GrowIn, PgVec};
 
+/// `anyarray`'s pg_type OID.
+const ANYARRAYOID: u32 = 2277;
+
 use crate::graph::Gx;
 use crate::admit::refusal::ShapeWhy;
 
@@ -1277,7 +1280,6 @@ pub(crate) fn window_calls(op: &Op<'_>, calls: &dyn Fn(Node<'_>) -> bool) -> boo
 pub(crate) fn window_quiet(d: &gravity_decompose::ops::window::WindowDesc<'_>, q: &dyn Fn(Node<'_>) -> bool) -> bool {
     use gravity_decompose::ops::window::{WinFn, WinFnKind as K};
     use gravity_decompose::catalog::typefacts::{row_of, FIRST_NORMAL_OID};
-    const ANYARRAYOID: u32 = 2277;
     let no_offset = d.plan.startOffset.is_none() && d.plan.endOffset.is_none();
     let scalar = |k: &gravity_decompose::ops::shared::sort::EqKey, coll: Option<&u32>| {
         k.typid != ANYARRAYOID && !gravity_decompose::catalog::anonymous_record(k.typid) && k.opno < FIRST_NORMAL_OID
@@ -1295,6 +1297,18 @@ pub(crate) fn window_quiet(d: &gravity_decompose::ops::window::WindowDesc<'_>, q
         _ => false,
     };
     no_offset && keys && d.run_condition.iter().all(q) && d.functions.iter().all(quiet_fn)
+}
+
+/// ops/ctescan/lower.rs `batches`: window `d` runs initdb's code alone, whatever it may raise: no VOLATILE argument or
+/// projection, no frame offset, partition and order keys of builtin scalar or array types under initdb operators (a
+/// record's reaches each column's own), windowfuncs.c's functions and builtin aggregates, which `still` passes with their
+/// arguments and FILTERs, and a run condition it passes.
+pub(crate) fn window_still(d: &gravity_decompose::ops::window::WindowDesc<'_>, still: &dyn Fn(Node<'_>) -> bool) -> bool {
+    use gravity_decompose::catalog::typefacts::row_of;
+    let key = |k: &gravity_decompose::ops::shared::sort::EqKey| k.typid != ANYARRAYOID && !gravity_decompose::catalog::anonymous_record(k.typid) && k.opno < FIRST_NORMAL_OID && k.typid < FIRST_NORMAL_OID && row_of(k.typid).is_some();
+    let func = |f: &gravity_decompose::ops::window::WinFn<'_>| f.kind != gravity_decompose::ops::window::WinFnKind::Other && f.func.winfnoid < FIRST_NORMAL_OID && still(f.node);
+    let calm = !d.volatile_args && !d.volatile_proj && d.plan.startOffset.is_none() && d.plan.endOffset.is_none();
+    calm && d.partition.iter().chain(d.order.iter()).all(key) && d.functions.iter().all(func) && d.run_condition.iter().all(still)
 }
 
 /// aggtrans T6c: the pipeline feeding pipeline `k`'s Breaker when it ends in a Sort PostgreSQL runs incrementally (presorted
@@ -2440,5 +2454,13 @@ mod tests {
         assert!(!quiet(win(rank, WinFnKind::RowNumber, fine, None, 1070, (2287, 0))), "a record[] key: array_eq over record_eq");
         assert!(!quiet(win(rank, WinFnKind::RowNumber, fine, None, 98, (25, 0))), "a text key under no collation: texteq raises");
         assert!(quiet(win(rank, WinFnKind::RowNumber, fine, None, 98, (25, 100))), "a text key under its collation");
+        // what `ctescan::batches` asks: initdb's code alone, a raise allowed
+        let still = |d: WindowDesc<'static>| super::window_still(&d, &q);
+        assert!(still(win(lag, WinFnKind::Lag, fine, None, 96, (23, 0))) && still(win(sum, WinFnKind::Aggregate, fine, None, 98, (25, 0))), "lag and sum(numeric) may raise, and call no user code");
+        assert!(!still(win(rank, WinFnKind::RowNumber, fine, Some(fine), 96, (23, 0))), "a frame offset");
+        assert!(!still(win(rank, WinFnKind::RowNumber, fine, None, 16602, (23, 0))), "a user partition =");
+        assert!(!still(win(rank, WinFnKind::RowNumber, loud, None, 96, (23, 0))), "a run condition the caller rejects");
+        assert!(!still(win(rank, WinFnKind::Other, fine, None, 96, (23, 0))), "a window function outside windowfuncs.c");
+        assert!(!still(win(rank, WinFnKind::RowNumber, fine, None, 2988, (2249, 0))) && !still(win(rank, WinFnKind::RowNumber, fine, None, 1070, (2287, 0))), "a record's and a record[]'s key reach each column's own =");
     }
 }

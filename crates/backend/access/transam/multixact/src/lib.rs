@@ -741,8 +741,19 @@ pub fn MultiXactIdCreateFromMembers(members: &mut [MultiXactMember]) -> PgResult
     header[0..4].copy_from_slice(&multi.to_ne_bytes());
     header[4..8].copy_from_slice(&offset.to_ne_bytes());
     header[8..12].copy_from_slice(&(members.len() as i32).to_ne_bytes());
+    // A checkpoint between the record and the SLRU update would lose the multixact in a crash,
+    // though data pages may already refer to it.
+    // MyProc is unset only in unit harnesses.
+    let my_proc = lmgr_proc::MyProc().map(lmgr_proc::GetPGProcByNumber);
+    if let Some(proc) = my_proc {
+        debug_assert_eq!(proc.delayChkptFlags.load(Relaxed) & DELAY_CHKPT_START, 0);
+        proc.delayChkptFlags.fetch_or(DELAY_CHKPT_START, Relaxed);
+    }
     let res =
         write_create_wal(&header, members).and_then(|_| RecordNewMultiXact(multi, offset, members));
+    if let Some(proc) = my_proc {
+        proc.delayChkptFlags.fetch_and(!DELAY_CHKPT_START, Relaxed);
+    }
 
     globals::EndCriticalSection();
     res?;

@@ -13,6 +13,7 @@ pub use crate::ops::sort::raw::{sort_cut_res, sort_cut_res_var, table_bytes, tak
 pub use crate::dict::strategies::front_light::{front_light_bind, front_light_flush, LightWords, LD_NONE, LD_WAYS, LW_ALLOC, LW_BYTES, LW_CAP, LW_CNT, LW_N, LW_NO_PART, LW_PART, LW_TOUCHED, LW_WAYS};
 pub use crate::ops::sort::raw::{BitsOrderWord, BytesOrderWord, NetOrderWord, NumOrderWord, SortFinish, SortHeapStep, SortStreamRearm, SortStreamRecycle, SpanCut, SpanSeen, SpoolLive, SpoolPoint, SPAN_DISTINCT};
 pub use crate::ops::sort::raw::cosplit::{sort_cosplit_begin, sort_cosplit_next, sort_cosplit_total, SORT_MODE_SLICES};
+pub use crate::ops::sort::raw::packed::order_span;
 pub use crate::ops::sort::raw::place::sort_grow;
 pub use crate::ops::sort::runs::{describe, sort_full_res, sort_full_res_var, sort_last_res, sort_last_res_var, sort_open_res, sort_open_res_top, sort_open_res_var, sort_open_res_var_top, RESIDENT_MAX, RUN_CUT, RUN_KEYLANE, RUN_ORDERED, RUN_SEALED};
 pub use crate::ops::sort::runs::{RUN_HELD, RUN_HELD_AT};

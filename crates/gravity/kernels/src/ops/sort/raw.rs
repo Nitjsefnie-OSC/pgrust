@@ -1,5 +1,6 @@
 //! sort's raw half (rule R6: the family's new unsafe code lives here).
 pub(crate) mod cosplit;
+pub(crate) mod packed;
 pub(crate) mod place;
 pub(crate) mod rowsort;
 pub(crate) mod runmerge;
@@ -578,7 +579,7 @@ crate::contract::host! {
             return CANCELLED;
         }
         let (nkey, spec) = (nkey as usize, SortSpec(spec));
-        guard!(ERROR, cut(ctx, run as *mut SortRun, nkey, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, n, flags & !(CUT_EXACT | CUT_LENIENT), out))
+        guard!(ERROR, cut(ctx, run as *mut SortRun, &RowCmp::fixed(nkey / 2, spec), None, n, flags & !(CUT_EXACT | CUT_LENIENT), out))
     }
 }
 
@@ -603,7 +604,7 @@ crate::contract::host! {
                     Order::Lenient => CUT_LENIENT,
                     Order::Images => 0,
                 };
-                cut(ctx, run as *mut SortRun, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & !(CUT_EXACT | CUT_LENIENT) | mode, out)
+                cut(ctx, run as *mut SortRun, &cmp, Some(v), n, flags & !(CUT_EXACT | CUT_LENIENT) | mode, out)
             };
             if CMP_ERR.with(|c| c.get()) { cmp_failed("a sort compare failed") } else { st }
         })
@@ -611,8 +612,10 @@ crate::contract::host! {
 }
 
 /// # Safety — `ctx` is bound; `run` is a live sort run (the host entries' contracts).
-unsafe fn cut(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, var: Option<VarShape>, n: u64, flags: u64, out: *mut u64) -> i64 {
+unsafe fn cut(ctx: *mut Ctx, run: *mut SortRun, rc: &RowCmp, var: Option<VarShape>, n: u64, flags: u64, out: *mut u64) -> i64 {
     let (len, rb, base) = ((*run).len as usize, (*run).row_bytes as usize, (*run).row(0) as *mut u8);
+    let nkey = rc.keys();
+    let cmp: &dyn Fn(*const u8, *const u8) -> Ordering = &|a, b| rc.cmp(a, b);
     let exact = flags & CUT_EXACT != 0;
     let order = if exact { Order::Exact } else if flags & CUT_LENIENT != 0 { Order::Lenient } else { Order::Images };
     let idx = if order == Order::Images && (n as usize) < len && n > 0 && nkey > 0 && (*run).pad[2] & (RUN_ORDERED | RUN_KEYLANE) == 0 {
@@ -632,7 +635,7 @@ unsafe fn cut(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const
             Err(Stopped) => return CANCELLED,
         }
     } else {
-        match index(ctx, run, nkey, cmp, order, Road::Seal) {
+        match index(ctx, run, nkey, cmp, Some(rc), order, Road::Seal) {
             Ok(idx) => idx,
             Err(e) => return e,
         }

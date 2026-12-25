@@ -38,6 +38,14 @@ pub struct RunMerge {
     pub reader: u64,
 }
 
+/// A sort emit's reading of its table, the last of the merge's fixed bytes (`fixed_bytes`): made at the emit's first row
+/// (`lay` leaves `tbl` 0) and read at every later one of the same table.
+pub(crate) struct EmitCmp {
+    pub(crate) tbl: u64,
+    pub(crate) var: Option<super::rowsort::VarShape>,
+    pub(crate) cmp: super::rowsort::RowCmp,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct RunCur {
@@ -56,7 +64,7 @@ pub type Cmp<'a> = &'a dyn Fn(*const u8, *const u8) -> core::cmp::Ordering;
 
 /// The merge's fixed bytes over `nruns` runs: the header, the cursors, the tree.
 pub fn fixed_bytes(nruns: usize) -> usize {
-    core::mem::size_of::<RunMerge>() + nruns * core::mem::size_of::<RunCur>() + ((nruns * 4 + 7) & !7)
+    core::mem::size_of::<RunMerge>() + nruns * core::mem::size_of::<RunCur>() + ((nruns * 4 + 7) & !7) + core::mem::size_of::<EmitCmp>()
 }
 
 /// A var sort emit's stash over a `usable`-byte region merging `nruns` runs (host_abi `begin_in`): the hold word, a run

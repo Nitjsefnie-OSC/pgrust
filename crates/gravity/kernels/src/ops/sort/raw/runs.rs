@@ -12,14 +12,15 @@ use gravity_abi::Ctx;
 
 use crate::ops::sort::cut::{CUT_EXACT, CUT_LENIENT, CUT_NATURAL};
 use crate::ops::sort::entries::{RunShape, DESCRIBED};
-use crate::ops::sort::polled::{Poll, Stopped, SORT_RUN};
+use crate::ops::sort::polled::{Poll, Stopped};
 use crate::ops::sort::rowsort::{polled_scratch, small_on, sort_by_order, sort_by_order_polled, Order, SMALL_SORT_ROWS};
-use crate::host_abi::{full_var_by, last_big, open_big, want_begin, bare, cmp_failed, cmp_rows, hosted_procs, permute_rows, permute_small, tbl_shape, var_alloc, var_shape, Head, RowCmp, SortSpec, CMP_ERR, SEALED, SORT_TBL_HDR};
+use crate::host_abi::{full_var_by, last_big, open_big, want_begin, bare, cmp_failed, hosted_procs, permute_rows, permute_small, tbl_shape, var_alloc, var_shape, Head, RowCmp, SortSpec, CMP_ERR, SEALED, SORT_TBL_HDR};
 use crate::table::emit::{Road, Work};
 use gravity_fn::arena::{Kind, OpArena, Owner};
 use crate::util::spill;
 
 use super::super::runs::{RUN_CUT, RUN_HEAP, RUN_KEYLANE, RUN_ORDERED};
+use super::packed;
 
 /// `RunShape::compact`'s prefetch distance in rows (a row's copies at half of it, once the row's own line came).
 const GATHER_AHEAD: usize = 16;
@@ -66,7 +67,7 @@ crate::contract::host! {
             uncut(run);
             if (*ctx).claim.is_section_end() {
                 let (nkey, spec) = (nkey as usize, SortSpec(spec));
-                let st = match cut_top(run, n, &mut |n, out| super::cut(ctx, run, nkey, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, n, flags & CUT_NATURAL, out)) {
+                let st = match cut_top(run, n, &mut |n, out| super::cut(ctx, run, &RowCmp::fixed(nkey / 2, spec), None, n, flags & CUT_NATURAL, out)) {
                     0 => match resident_top(ctx, n) {
                         Err(e) => e,
                         Ok(true) => seal(ctx, run, nkey, spec),
@@ -107,7 +108,7 @@ crate::contract::host! {
                 Order::Images => 0,
             };
             CMP_ERR.with(|c| c.set(false));
-            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | mode, out));
+            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, &cmp, Some(v), n, flags & CUT_NATURAL | mode, out));
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort compare failed") as *mut u8;
             }
@@ -204,7 +205,7 @@ unsafe fn put_at(ctx: *mut Ctx, run: *mut SortRun, region: i64) -> i64 {
     st.min(0)
 }
 
-/// The run's rows in key order: kept as they are (`RUN_ORDERED`), by key 0's radix (`RUN_KEYLANE`), else compared. D4373:
+/// The run's rows in key order: kept as they are (`RUN_ORDERED`), else by their packed words (packed.rs). D4373:
 /// permuted through a copy in the grant's room, else in place (`permute_rows`), its index a block of the grant; 0, or a status below zero.
 unsafe fn order(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec, road: Road) -> i64 {
     order_by(ctx, run, nkey, spec, road, small_on())
@@ -212,18 +213,18 @@ unsafe fn order(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec, r
 
 /// `order` with the small road (`small_index`, then the rows permuted on the stack: `permute_small`) on or off.
 unsafe fn order_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec, road: Road, small: bool) -> i64 {
-    let cmp = |a: *const u8, b: *const u8| cmp_rows(nkey / 2, spec, a, b);
+    let rc = RowCmp::fixed(nkey / 2, spec);
     let pending = || !ctx.is_null() && cancel_pending(ctx);
     if small && small_len(run) {
         let mut at = [0u32; SMALL_SORT_ROWS];
-        if let Some(n) = small_index(run, nkey, &cmp, Order::Images, &mut at) {
+        if let Some(n) = small_index(run, nkey, &|a, b| rc.cmp(a, b), Some(&rc), Order::Images, &mut at) {
             if !permute_small(run, &at[..n], None) && permute_rows(ctx, run, &|j| at[j] as usize, None, &pending) {
                 return CANCELLED;
             }
             return 0;
         }
     }
-    let idx = match index(ctx, run, nkey, &cmp, Order::Images, road) {
+    let idx = match index(ctx, run, nkey, &|a, b| rc.cmp(a, b), Some(&rc), Order::Images, road) {
         Ok(Some(idx)) => idx,
         Ok(None) => return 0,
         Err(e) => return e,
@@ -235,14 +236,14 @@ unsafe fn order_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec
 }
 
 /// The rows' key order as indexes; `None` when they stand as they are (`RUN_ORDERED`, no key, under two rows). `order`
-/// (`RowCmp::order`): `Exact` (USEROP, `RowCmp::exact`) is PostgreSQL's qsort over the rows in arrival order
-/// (`sort_exact`), never key 0's radix; `Lenient` (TOTAL-ORDER: a key ordered through fmgr) compares by PostgreSQL's qsort
-/// wherever std's sort would, so an order that is not total never panics.
+/// (`RowCmp::order`): `Images`, the packed words' order of `rc`'s keys (packed.rs; the compare's without an `rc`);
+/// `Exact` (USEROP, `RowCmp::exact`) is PostgreSQL's qsort over the rows in arrival order (`sort_exact`); `Lenient`
+/// (TOTAL-ORDER: a key ordered through fmgr) compares by PostgreSQL's qsort wherever std's sort would, so an order that is
+/// not total never panics.
 /// D4373 (b): the index is a block of the statement's grant (`Work`; the allocator's under the memory policy's floor):
 /// `Err` when the grant refuses it. D4411: the order is a polled step (`sort_by_order_polled`, its scratch a block of the
-/// grant too; key 0's radix ticks per pass and per `SORT_RUN` rows): `Err(CANCELLED)` when the statement's abort is pending.
-pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, road: Road) -> Result<Option<Work<u32>>, i64> {
-    let exact = order == Order::Exact;
+/// grant too; the packed order's passes tick per `POLL_BATCH` rows): `Err(CANCELLED)` when the statement's abort is pending.
+pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, rc: Option<&RowCmp>, order: Order, road: Road) -> Result<Option<Work<u32>>, i64> {
     let (bits, n, rb) = ((*run).pad[2], (*run).len as usize, (*run).row_bytes as usize);
     // a heap top's run holding PostgreSQL's bounded heap (an exact top's, or ROW-TOPN's: lowerv4 topk_rows.rs `heap_key`):
     // `sort_bounded_heap`'s order (cut.rs), its heap taken whatever the run holds
@@ -258,40 +259,19 @@ pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &
     let row = |i: u32| base.add(i as usize * rb);
     let pending = || !ctx.is_null() && cancel_pending(ctx);
     let mut poll = Poll::new(&pending);
-    if exact || bits & RUN_KEYLANE == 0 {
+    let Some(rc) = rc.filter(|_| order == Order::Images) else {
         let mut idx = Work::from_fn_on(ctx, n, |i| i as u32, road)?;
         let mut scratch = Work::<u32>::block_on(ctx, polled_scratch(n, order), road)?;
         sort_by_order_polled(&mut poll, &mut idx, &mut scratch, order, &|a, b| cmp(row(a), row(b))).map_err(stopped)?;
         return Ok(Some(idx));
-    }
-    let key = |i: u32| (row(i) as *const [u64; 2]).read_unaligned();
-    // LEDGER2 step 5: the radix pass's two arrays are the allocator's road (`Work::scratch`: from `ARENA_SCRATCH_MIN` bytes
-    // on, a scratch arena under the slot's owner)
-    let mut a = Work::scratch(ctx, n, |i| ((key(i as u32)[0] as u128) << 64 | key(i as u32)[1] as u128, i as u32), false).expect("an infallible scratch");
-    let (and, or) = a.iter().fold((u128::MAX, 0u128), |(x, y), e| (x & e.0, y | e.0));
-    let mut b = Work::scratch(ctx, n, |i| a[i], false).expect("an infallible scratch");
-    for sh in (0..128).step_by(8).filter(|sh| (and ^ or) >> sh & 0xff != 0) {
-        let mut at = [0usize; 257];
-        for part in a.chunks(SORT_RUN) {
-            poll.tick().map_err(stopped)?;
-            part.iter().for_each(|e| at[(e.0 >> sh & 0xff) as usize + 1] += 1);
-        }
-        (0..256).for_each(|d| at[d + 1] += at[d]);
-        for part in a.chunks(SORT_RUN) {
-            poll.tick().map_err(stopped)?;
-            for &e in part {
-                let d = (e.0 >> sh & 0xff) as usize;
-                (b[at[d]], at[d]) = (e, at[d] + 1);
-            }
-        }
-        core::mem::swap(&mut a, &mut b);
-    }
-    // a tie on key 0's words: its image tail and the later keys decide (the radix's spare buffer is the polled sort's scratch)
-    for t in a.chunk_by_mut(|x, y| x.0 == y.0).filter(|t| t.len() > 1) {
-        let scratch = &mut b[..polled_scratch(t.len(), order)];
-        sort_by_order_polled(&mut poll, t, scratch, order, &|x, y| cmp(row(x.1), row(y.1))).map_err(stopped)?;
-    }
-    Ok(Some(Work::from_fn_on(ctx, n, |i| a[i].1, road)?))
+    };
+    // LEDGER2 step 5: the packed words are the allocator's road (`Work::scratch`: from `ARENA_SCRATCH_MIN` bytes on, a
+    // scratch arena under the slot's owner)
+    let mut a = Work::scratch(ctx, n, packed::unordered, false).expect("an infallible scratch");
+    let mut b = Work::scratch(ctx, packed::spare(n), |_| 0u128, false).expect("an infallible scratch");
+    packed::pack_order(rc, base, rb, &mut a, &mut b, &mut poll).map_err(stopped)?;
+    drop(b);
+    Ok(Some(Work::from_fn_on(ctx, n, |i| a[i] as u32, road)?))
 }
 
 /// D4411: a polled step's stop is the host entry's `CANCELLED`.
@@ -306,11 +286,10 @@ unsafe fn small_len(run: *const SortRun) -> bool {
 
 /// The small road's `index` (`small_on`): a keyed run of 2 to `SMALL_SORT_ROWS` rows, neither kept as it stands
 /// (`RUN_ORDERED`) nor a heap top's (`RUN_HEAP`), ordered into `at` (row `j` of the order is row `at[j]`) on the stack: no
-/// grant block, no poll. The order is `index`'s: `sort_by_order` is the sort `sort_by_order_polled` runs, and key 0's
-/// radix is stable, so its order is the sort of the `(pair, row)` words. `None`: the run is `index`'s. Out of line: its
-/// stack arrays stay off its callers' frames.
+/// grant block, no poll. The order is `index`'s: the packed words' (packed.rs), or `sort_by_order`, the sort
+/// `sort_by_order_polled` runs. `None`: the run is `index`'s. Out of line: its stack arrays stay off its callers' frames.
 #[inline(never)]
-unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, at: &mut [u32; SMALL_SORT_ROWS]) -> Option<usize> {
+unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, rc: Option<&RowCmp>, order: Order, at: &mut [u32; SMALL_SORT_ROWS]) -> Option<usize> {
     let (bits, n, rb) = ((*run).pad[2], (*run).len as usize, (*run).row_bytes as usize);
     if bits & (RUN_HEAP | RUN_ORDERED) != 0 || nkey == 0 || n < 2 || n > SMALL_SORT_ROWS {
         return None;
@@ -318,23 +297,23 @@ unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *c
     let base = (*run).row(0);
     let row = |i: u32| base.add(i as usize * rb);
     let at = &mut at[..n];
-    if order == Order::Exact || bits & RUN_KEYLANE == 0 {
+    let Some(rc) = rc.filter(|_| order == Order::Images) else {
         at.iter_mut().enumerate().for_each(|(i, x)| *x = i as u32);
         sort_by_order(at, order, &|a, b| cmp(row(a), row(b)));
         return Some(n);
-    }
-    let mut words = [core::mem::MaybeUninit::<(u128, u32)>::uninit(); SMALL_SORT_ROWS];
-    for (i, w) in words[..n].iter_mut().enumerate() {
-        let k = (row(i as u32) as *const [u64; 2]).read_unaligned();
-        w.write(((k[0] as u128) << 64 | k[1] as u128, i as u32));
-    }
+    };
+    let mut words = [core::mem::MaybeUninit::<u128>::uninit(); SMALL_SORT_ROWS];
+    words[..n].iter_mut().enumerate().for_each(|(i, w)| {
+        w.write(packed::unordered(i));
+    });
     // SAFETY: the first `n` words are written above
-    let words = core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut (u128, u32), n);
-    words.sort_unstable();
-    for t in words.chunk_by_mut(|x, y| x.0 == y.0).filter(|t| t.len() > 1) {
-        sort_by_order(t, order, &|x, y| cmp(row(x.1), row(y.1)));
-    }
-    at.iter_mut().zip(words.iter()).for_each(|(x, w)| *x = w.1);
+    let words = core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u128, n);
+    let mut spare = [core::mem::MaybeUninit::<u128>::uninit(); SMALL_SORT_ROWS];
+    // SAFETY: plain words the radix writes before it reads them
+    let spare = core::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u128, packed::spare(n));
+    // never stopped: no poll on the small road
+    let _ = packed::pack_order(rc, base, rb, words, spare, &mut Poll::new(&|| false));
+    at.iter_mut().zip(words.iter()).for_each(|(x, w)| *x = *w as u32);
     Some(n)
 }
 
@@ -342,8 +321,8 @@ unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *c
 #[inline(never)]
 unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [u32; SMALL_SORT_ROWS]) -> Option<usize> {
     let (bits, n) = ((*run).pad[2], (*run).len as usize);
-    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() {
-        return small_index(run, nkey, &|a, b| rc.cmp(a, b), rc.order(), at);
+    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || (rc.total() && packed::leads((*run).row(0), (*run).row_bytes as usize, n)) {
+        return small_index(run, nkey, &|a, b| rc.cmp(a, b), Some(rc), rc.order(), at);
     }
     if n > SMALL_SORT_ROWS {
         return None;
@@ -370,12 +349,12 @@ unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [
 /// `Err(CANCELLED)` when the statement's abort is pending, the heads' bytes given back.
 unsafe fn index_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, rc: &RowCmp, road: Road) -> Result<Option<Work<u32>>, i64> {
     let (bits, n) = ((*run).pad[2], (*run).len as usize);
-    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() {
-        return index(ctx, run, nkey, &|a, b| rc.cmp(a, b), rc.order(), road);
+    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || (rc.total() && packed::leads((*run).row(0), (*run).row_bytes as usize, n)) {
+        return index(ctx, run, nkey, &|a, b| rc.cmp(a, b), Some(rc), rc.order(), road);
     }
     let heads = gravity_abi::ctx::arena_alloc(ctx, n * core::mem::size_of::<Head>()) as *mut Head;
     if heads.is_null() {
-        return index(ctx, run, nkey, &|a, b| rc.cmp(a, b), rc.order(), road);
+        return index(ctx, run, nkey, &|a, b| rc.cmp(a, b), Some(rc), rc.order(), road);
     }
     let (base, rb, top) = ((*run).row(0), (*run).row_bytes as usize, (*run).var_top());
     let row = |i: u32| base.add(i as usize * rb);
@@ -824,7 +803,7 @@ unsafe fn tbl_words(tbl: *const u32) -> usize {
 #[cfg(test)]
 mod small_road_tests {
     use super::*;
-    use crate::host_abi::{sort_image, KFLAG_BPCHAR, VAR_TBL, VAR_WIDTH};
+    use crate::host_abi::{cmp_rows, sort_image, KFLAG_BPCHAR, VAR_TBL, VAR_WIDTH};
     use crate::ops::sort::rowsort::SMALL_SORT_ROW_BYTES;
     use core::cell::Cell;
 
@@ -1010,10 +989,10 @@ mod small_road_tests {
                         }
                     };
                     CMP_ERR.with(|c| c.set(false));
-                    let full = unsafe { index(core::ptr::null_mut(), run, 4, &cmp, order, Road::Seal) }.ok().flatten().map(|w| w.to_vec());
+                    let full = unsafe { index(core::ptr::null_mut(), run, 4, &cmp, None, order, Road::Seal) }.ok().flatten().map(|w| w.to_vec());
                     let (full_err, full_calls) = (CMP_ERR.with(|c| c.replace(false)), calls.replace(0));
                     let mut at = [0u32; SMALL_SORT_ROWS];
-                    let small = unsafe { small_index(run, 4, &cmp, order, &mut at) }.map(|k| at[..k].to_vec());
+                    let small = unsafe { small_index(run, 4, &cmp, None, order, &mut at) }.map(|k| at[..k].to_vec());
                     let (small_err, small_calls) = (CMP_ERR.with(|c| c.replace(false)), calls.replace(0));
                     match n {
                         0 | 1 => assert_eq!((small, full), (None, None), "{what}"),
@@ -1034,7 +1013,7 @@ mod small_road_tests {
         let mut at = [0u32; SMALL_SORT_ROWS];
         for bits in [RUN_HEAP, RUN_ORDERED] {
             let mut reg = fixed(40, 5, false, false, bits, 5);
-            assert_eq!(unsafe { small_index(reg.as_mut_ptr() as *mut SortRun, 4, &|x, y| cmp_rows(2, spec, x, y), Order::Images, &mut at) }, None, "bits {bits}: index's road");
+            assert_eq!(unsafe { small_index(reg.as_mut_ptr() as *mut SortRun, 4, &|x, y| cmp_rows(2, spec, x, y), None, Order::Images, &mut at) }, None, "bits {bits}: index's road");
         }
         let kept = fixed(40, 5, false, false, RUN_ORDERED, 5);
         let mut reg = kept.clone();

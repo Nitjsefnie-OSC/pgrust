@@ -175,8 +175,8 @@ fn left_right_exact() {
     assert_eq!(text_right(mcx, b"hello", -99).unwrap().data(), b"");
     assert_eq!(text_right(mcx, b"", 3).unwrap().data(), b"");
     assert_eq!(text_right(mcx, b"hello", i32::MAX).unwrap().data(), b"hello");
-    // C: n = -n wraps at INT32_MIN, stays negative, clips to whole string.
-    assert_eq!(text_right(mcx, b"hello", i32::MIN).unwrap().data(), b"hello");
+    assert_eq!(text_right(mcx, b"hello", i32::MIN).unwrap().data(), b"");
+    assert_eq!(text_right(mcx, "日本語".as_bytes(), i32::MIN).unwrap().data(), b"");
     assert_eq!(text_right(mcx, "日本語".as_bytes(), 2).unwrap().data(), "本語".as_bytes());
     assert_eq!(text_right(mcx, "é🐘".as_bytes(), 1).unwrap().data(), "🐘".as_bytes());
     assert_eq!(text_right(mcx, "日本語".as_bytes(), -1).unwrap().data(), "本語".as_bytes());

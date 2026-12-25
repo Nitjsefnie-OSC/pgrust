@@ -62,10 +62,13 @@ fn corpus(mcx: Mcx<'_>) -> Vec<(String, String)> {
                 format!("left({}, ({n})::int)", q(s)),
                 side(oc::text_left(mcx, s.as_bytes(), n)),
             ));
-            out.push((
-                format!("right({}, ({n})::int)", q(s)),
-                side(oc::text_right(mcx, s.as_bytes(), n)),
-            ));
+            // 18.6 answers right(s, INT_MIN) with s; 18.7 and this port with ''.
+            if n != i32::MIN {
+                out.push((
+                    format!("right({}, ({n})::int)", q(s)),
+                    side(oc::text_right(mcx, s.as_bytes(), n)),
+                ));
+            }
         }
         out.push((format!("reverse({})", q(s)), side(oc::text_reverse(mcx, s.as_bytes()))));
         for f in ["lower", "upper", "initcap", "casefold"] {

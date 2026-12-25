@@ -7,7 +7,6 @@
 use crate::ops::sort::polled::{sort_by, Poll, Stopped, SORT_RUN};
 use crate::ops::sort::rowsort::ROWCMP_KEYS;
 use crate::host_abi::RowCmp;
-use super::rowsort::var_payload;
 
 /// The bits a row's index takes at the low end of its word, and the key bits left above them (a key's pair takes 66 at most).
 const INDEX: u32 = 32;
@@ -119,7 +118,7 @@ unsafe fn pack_text(rc: &RowCmp, base: *const u8, rb: usize, k: usize, pass: usi
     if *(row(a[0]) as *const u64).add(2 * k) != 1 {
         return pack_from(rc, base, rb, k + 1, a, b, poll); // NULLs
     }
-    let text = |x: u128| var_payload(row(x).add(at));
+    let text = |x: u128| rc.text(k, row(x).add(at));
     let mut from = 8;
     if pass > 0 {
         let first = text(a[0]);

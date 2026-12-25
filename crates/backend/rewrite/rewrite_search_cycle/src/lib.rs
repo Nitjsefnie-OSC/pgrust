@@ -322,6 +322,14 @@ pub fn rewriteSearchAndCycle<'mcx>(mcx: Mcx<'mcx>, cte_node: Node<'mcx>) -> PgRe
     // SAFETY: Query is !Drop arena data; bitwise-copied once, the source
     // reference is dead after the re-point below.
     let mut newsubquery: Query<'mcx> = unsafe { core::ptr::read(orig_q2) };
+    // The names of the wrapping subquery count on the new columns standing right behind the output columns: resjunk
+    // entries (sort and grouping columns) go behind them, with new resnos (PostgreSQL fba1717).
+    let (mut outputs, mut junk) = (NodeList::nil(), NodeList::nil());
+    for tle in &newsubquery.targetList {
+        let resjunk = tle.as_target_entry().expect("tlist cell").resjunk;
+        if resjunk { &mut junk } else { &mut outputs }.lappend(mcx, tle)?;
+    }
+    newsubquery.targetList = outputs;
     if let Some(sc) = shape.search {
         let var = Node::mk_var(mcx, cte_rtindex, sqc_attno, search_seq_type, -1, InvalidOid, 0)?;
         let resno = (newsubquery.targetList.len() + 1) as AttrNumber;
@@ -351,6 +359,16 @@ pub fn rewriteSearchAndCycle<'mcx>(mcx: Mcx<'mcx>, cte_node: Node<'mcx>) -> PgRe
             mcx,
             Node::mk_target_entry(mcx, var, resno, cc.cycle_path_column, false)?,
         )?;
+    }
+    for tle in &junk {
+        let resno = (newsubquery.targetList.len() + 1) as AttrNumber;
+        // SAFETY: rewriter-owned tree; no derived refs of the entry live across the write.
+        unsafe { tle.with_mut::<TargetEntry, _>(|t| t.resno = resno) }.expect("TargetEntry");
+        newsubquery.targetList.lappend(mcx, tle)?;
+    }
+    // SELECT DISTINCT stays distinct over its own columns alone (PostgreSQL 206714d).
+    if !newsubquery.distinctClause.is_nil() {
+        newsubquery.hasDistinctOn = true;
     }
     let newsubquery_node = Node::mk(mcx, newsubquery)?;
 

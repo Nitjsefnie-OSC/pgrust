@@ -12,7 +12,7 @@ use types_nodes::Node;
 /// keeps its arguments and the ORDER BY's resjunk columns (`sort_cols`), its final sorts them by the ORDER BY (PG 18.6's
 /// process_ordered_aggregate_single / _multi) and folds every row in that order (a user-defined one: D1371).
 pub fn sorted(d: &AggDecl<'_>) -> bool {
-    let all = d.node.as_aggref().is_some_and(|r| r.args.iter().count() >= 1 && r.aggdistinct.iter().count() == r.args.iter().count());
+    let all = d.node.as_aggref().is_some_and(|r| r.args.iter().count() >= 1 && r.aggdistinct.iter().count() >= r.args.iter().count());
     let set = matches!(d.class, Class::OrderedSet(_) | Class::Hypothetical(_));
     let ordered = d.final_ == FinalForm::OrderedFold && d.mods.distinct == 0 && d.mods.order > 0 && d.node.as_aggref().is_some_and(|r| r.args.iter().count() >= 1);
     (d.final_ == FinalForm::Distinct && all || ordered) && !set

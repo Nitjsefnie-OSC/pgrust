@@ -221,7 +221,7 @@ impl AggArena {
             return Ok(());
         }
         let d = self.specs[i].distinct.as_ref().expect("a DISTINCT spec");
-        if d.cols.len() > 1 {
+        if !d.single() {
             return self.fold_multi(k, i, aggno, s, out);
         }
         let ((typlen, byval), key, coll, dedup) = (d.cols[0], d.keys[0], self.specs[i].a.inputcollid, d.dedup());

@@ -73,6 +73,7 @@ impl AggArena {
         }
         let (spec, Slot { aggs, tmp, .. }) = (&mut self.specs[i], &mut self.slots[k]);
         let coll1 = spec.a.inputcollid;
+        let single = spec.distinct.as_ref().is_some_and(Sorted::single);
         let Some(Sorted { cols, keys, ninputs, fed: Some(last), .. }) = spec.distinct.as_mut() else { return Err(shape("a presorted DISTINCT row without its spec (D1596)")) };
         if aggs[i].transfn.fn_strict && (0..*ninputs).any(|c| nulls.add(c).read() != 0) {
             return Ok(()); // EEOP_AGG_STRICT_INPUT_CHECK_ARGS runs first: the row never reaches the DISTINCT check
@@ -83,7 +84,7 @@ impl AggArena {
             _ if last.state != s as usize => last.has = false,
             _ => {}
         }
-        let (n, single) = (keys.len(), cols.len() == 1);
+        let n = keys.len();
         let mut same = last.has;
         // bounded("key-columns: one compare per grouping key of a row; PG polls no deeper (a datum compare is one unit there too), at most MaxTupleAttributeNumber (1664) keys")
         for (c, &(att, _, coll, _)) in keys.iter().enumerate().rev() {

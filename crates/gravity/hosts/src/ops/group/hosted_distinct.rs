@@ -70,10 +70,17 @@ impl Sorted {
             cols.push(gravity_fn::typesem::storage::len_byval(t)?);
         }
         let typ = typ.ok_or_else(|| shape("a hosted sorted aggregate without an input"))?;
-        if cols.len() != a.args.len() || ninputs > cols.len() || (dedup && (keys.len() != cols.len() || ninputs != cols.len())) {
+        // more keys than inputs: `agg(DISTINCT x ORDER BY x USING <, x USING *<)` sorts and compares one input twice
+        if cols.len() != a.args.len() || ninputs > cols.len() || (dedup && (keys.len() < cols.len() || ninputs != cols.len())) {
             return Err(shape("a hosted DISTINCT aggregate whose inputs are not all DISTINCT columns"));
         }
         Ok(Some(Sorted { typ, cols, keys, eqfns, ninputs, fed: None }))
+    }
+
+    /// Whether PostgreSQL's datum sort serves it: one input under one key. An ORDER BY can name its one input under
+    /// several operators (PostgreSQL 744ca40), and every one of them counts.
+    pub(crate) fn single(&self) -> bool {
+        self.cols.len() == 1 && self.keys.len() == 1
     }
 
     /// Whether equal rows are dropped (a DISTINCT); an ORDER BY alone keeps them all.
@@ -104,4 +111,17 @@ fn count_sort_collation(a: &Aggref<'_>, sortop: Oid, coll: Oid) -> PgResult<Oid>
     }
     fires::fire("agg.distinct.bytes"); // shapecheck fire signal: a count(DISTINCT text) run sorted in byte order
     Ok(C_COLLATION_OID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_input_under_two_sort_keys_is_no_datum_sort() {
+        let key = |op: Oid| (1i16, op, 0, false);
+        let of = |keys: Vec<(i16, Oid, Oid, bool)>| Sorted { typ: 2249, cols: vec![(-1, false)], eqfns: vec![2981; keys.len()], keys, ninputs: 1, fed: None };
+        assert!(of(vec![key(2990)]).single());
+        assert!(!of(vec![key(2990), key(3190)]).single(), "record's < then its *<");
+    }
 }

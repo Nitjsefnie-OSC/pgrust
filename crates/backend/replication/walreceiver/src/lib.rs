@@ -248,6 +248,7 @@ fn wal_receiver_main_inner() -> PgResult<()> {
     });
 
     let mut first_stream = true;
+    let mut temp_slot_created = false;
     // upstream 33101632235a (18.6): Fix cascading standby reconnect failure after archive fallback
     let mut upstream_catchup_logged = false;
     let mut upstream_catchup_deadline: TimestampTz = 0;
@@ -324,12 +325,16 @@ fn wal_receiver_main_inner() -> PgResult<()> {
 
         WalRcvFetchTimeLineHistoryFiles(startpointTLI, primaryTLI)?;
 
-        // Create temporary replication slot if requested, and update slot
-        // name in shared memory. (The slot name cannot already be set in
-        // this case; walreceiver.c:355-368.)
+        // Create a temporary replication slot if requested, once per
+        // connection: a timeline switch streams again on the same one.
+        // RequestXLogStreaming() clears the name in shared memory, so it is
+        // stored there each time.
         if is_temp_slot {
-            slotname = format!("pg_walreceiver_{}", with_conn(|c| c.backend_pid()) as i64);
-            with_conn(|c| client::create_slot_physical(c, &slotname, true))?;
+            if !temp_slot_created {
+                slotname = format!("pg_walreceiver_{}", with_conn(|c| c.backend_pid()) as i64);
+                with_conn(|c| client::create_slot_physical(c, &slotname, true))?;
+                temp_slot_created = true;
+            }
             // strlcpy(walrcv->slotname, ..., NAMEDATALEN): the generated name
             // is ASCII and far below NAMEDATALEN, no truncation needed.
             debug_assert!(slotname.len() < NAMEDATALEN);

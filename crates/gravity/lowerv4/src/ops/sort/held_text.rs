@@ -9,11 +9,11 @@ use gravity_decompose::Op;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{ConvOp, IntBinOp, IntCond, Type, Value};
 use gravity_kernels::host_abi::ROWCMP_KEYS;
-use gravity_program::{LifeId, Rep};
+use gravity_program::{Home, LifeId, Rep, Until};
 use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
 use types_nodes::Node;
 
-use crate::cell::CellHome;
+use crate::cell::{CellHome, CellLife};
 use crate::face::runs::{Form, Shape};
 use crate::frame::env::Env;
 use crate::frame::frame::Mechs;
@@ -87,8 +87,16 @@ fn built(gx: &Gx<'_, '_>, k: usize, pos: usize, varno: i32, a: i16) -> Option<(u
 
 /// `held` without the columns whose cell in `row` is not a varlena of its build's record.
 pub(crate) fn in_records(held: &[Held], row: &RowVals<'_>) -> Vec<Held> {
-    let lies = |h: &&Held| row.col(h.col as i16 + 1).is_some_and(|c| c.cell.rep == Rep::VarlenaPtr && c.cell.life.home == CellHome::Record(LifeId(h.build as u16)));
-    held.iter().filter(lies).copied().collect() // alloc: Program
+    // a column a projection handed on says that a breaker's record holds it, not whose: `built` has found that build
+    let lies = |h: &&Held| {
+        let home = |l: CellLife| l.home == CellHome::Record(LifeId(h.build as u16)) || l.until == Until::Life && l.home == CellHome::Lane(Home::Breaker);
+        row.col(h.col as i16 + 1).is_some_and(|c| c.cell.rep == Rep::VarlenaPtr && home(c.cell.life))
+    };
+    let out: Vec<Held> = held.iter().filter(lies).copied().collect(); // alloc: Program
+    if !out.is_empty() {
+        fires::fire("lower.sort.held_text"); // shapecheck fire signal: a sort's row keeps a text by its address
+    }
+    out
 }
 
 /// Whether the non-NULL varlena at `v` may be held: its build did not spill, its header is a plain or a short one.

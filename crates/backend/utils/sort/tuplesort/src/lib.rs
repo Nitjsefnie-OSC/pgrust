@@ -3134,6 +3134,9 @@ impl<'m> TuplesortData<'m> {
         if self.radix_applies(tuples.len()) && self.radix_sort_abbrev(tuples)? {
             return Ok(());
         }
+        if self.sort_values(tuples) {
+            return Ok(());
+        }
         let ctx = ctx!(self);
         if self.have_datum1 || matches!(self.variant, SortVariant::IndexHash { .. }) {
             if self.mksort_applies(tuples.len()) {
@@ -3155,6 +3158,46 @@ impl<'m> TuplesortData<'m> {
         } else {
             qsort_tuple(tuples, |a, b| ctx.comparetup(a, b))
         }
+    }
+
+    /// A by-value datum sort over integers (or finite-order floats): equal keys are the same tuple, so any sort gives C's
+    /// output, and std's compares the words. `false`: another sort, one with a NULL, a NaN or a negative zero, or
+    /// one long enough to want `qsort_tuple`'s interrupt checks.
+    fn sort_values(&self, tuples: &mut [SortTuple]) -> bool {
+        const UNCHECKED_MAX: usize = 1 << 20;
+        let whole = matches!(self.variant, SortVariant::Datum { byref_typlen: 0 }) && self.have_datum1 && self.only_key && self.abbrev.is_none();
+        if !whole || tuples.len() > UNCHECKED_MAX || tuples.iter().any(|t| t.isnull1) {
+            return false;
+        }
+        let desc = self.sort_keys[0].ssup_reverse;
+        macro_rules! by {
+            ($key:expr) => {{
+                let key = $key;
+                if desc {
+                    tuples.sort_unstable_by_key(|t| core::cmp::Reverse(key(t.datum1)));
+                } else {
+                    tuples.sort_unstable_by_key(|t| key(t.datum1));
+                }
+            }};
+        }
+        match self.sort_keys[0].comparator {
+            SortComparator::SignedI64 => by!(|d: Datum| d.as_i64()),
+            SortComparator::Int32 => by!(|d: Datum| d.as_i32()),
+            SortComparator::Int16 => by!(|d: Datum| d.as_i16()),
+            SortComparator::Uint32 => by!(|d: Datum| d.as_u32()),
+            SortComparator::Float64 => {
+                if tuples.iter().any(|t| t.datum1.as_f64().is_nan() || t.datum1.as_f64().to_bits() == 1 << 63) {
+                    return false;
+                }
+                // the bits of any other float order as integers, a negative's below its sign reversed
+                by!(|d: Datum| {
+                    let w = d.as_f64().to_bits() as i64;
+                    w ^ ((w >> 63) as u64 >> 1) as i64
+                })
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn mksort_applies(&self, n: usize) -> bool {

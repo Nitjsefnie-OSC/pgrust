@@ -477,6 +477,53 @@ fn unsigned_and_signed_comparator_arms() {
     }
 }
 
+/// The sort by the words (`sort_values`) gives each comparator's order, both ways, over the floats it leaves to the
+/// comparator (NaN, a negative zero) and over a NULL.
+#[test]
+fn by_value_datums_sort_as_their_comparator_orders_them() {
+    let mut seed = 7u64;
+    let float = |r: u64| Datum::from_f64((r % 2001) as f64 / 7.0 - 140.0);
+    let odd = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE];
+    type Of = fn(u64) -> Datum;
+    let cases: [(SortComparator, Of); 5] = [
+        (SortComparator::Int32, |r| Datum::from_i32(r as i32 % 500 - 250)),
+        (SortComparator::Int16, |r| Datum::from_i16(r as i16)),
+        (SortComparator::SignedI64, |r| Datum::from_i64((r as i64 - (1 << 30)) << 20)),
+        (SortComparator::Uint32, |r| Datum::from_u32(r as u32)),
+        (SortComparator::Float64, float),
+    ];
+    for (cmp, of) in cases {
+        for (reverse, odds, null) in [(false, 0, false), (true, 0, false), (false, 3, false), (true, 6, false), (false, 0, true)] {
+            let mut vals: Vec<Option<Datum>> = (0..3000).map(|_| Some(of(lcg(&mut seed)))).collect();
+            if matches!(cmp, SortComparator::Float64) {
+                vals.extend(odd[6 - odds..].iter().map(|&f| Some(Datum::from_f64(f))));
+            }
+            if null {
+                vals.insert(1000, None);
+            }
+            let key = SortSupport { ssup_collation: 0, ssup_reverse: reverse, ssup_nulls_first: false, ssup_attno: 1, comparator: cmp };
+            let mut ts = Tuplesort::begin_datum_with_key(key, 1024, TUPLESORT_NONE);
+            for v in &vals {
+                ts.putdatum(v.unwrap_or(Datum::null()), v.is_none()).unwrap();
+            }
+            ts.performsort().unwrap();
+            let mut got = Vec::new();
+            while let Some(nd) = ts.getdatum(true).unwrap() {
+                got.push((!nd.isnull).then_some(nd.value));
+            }
+            assert_eq!(got.len(), vals.len());
+            assert_eq!(got.last().unwrap().is_none(), null);
+            let held: Vec<Datum> = got.into_iter().flatten().collect();
+            for w in held.windows(2) {
+                let o = crate::ssup::apply_cmp(cmp, w[0], w[1]);
+                assert!(if reverse { o >= 0 } else { o <= 0 }, "{cmp:?} reverse {reverse} odds {odds}");
+            }
+            let sum = |v: &mut dyn Iterator<Item = u64>| v.fold(0u64, |a, b| a.wrapping_add(b.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)));
+            assert_eq!(sum(&mut held.iter().map(|d| d.as_u64())), sum(&mut vals.iter().flatten().map(|d| d.as_u64())), "the same values");
+        }
+    }
+}
+
 // Miri-scale coverage of every unsafe path: qsort med3-of-9 + partition
 // (n > 40), bounded heap ops, tiebreak minimal_getattr, borrowed-slot store.
 #[test]

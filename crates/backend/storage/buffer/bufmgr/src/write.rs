@@ -192,7 +192,10 @@ pub(crate) mod checksum {
     // `page` must be readable for BLCKSZ bytes.
     pub(crate) unsafe fn page_checksum_raw(page: *const u8, blkno: u32) -> u16 {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the caller's contract, and the CPU has AVX-512F.
+            return unsafe { rows_avx512(page, blkno) };
+        } else if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the caller's contract, and the CPU has AVX2.
             return unsafe { rows_avx2(page, blkno) };
         }
@@ -208,19 +211,29 @@ pub(crate) mod checksum {
         unsafe { rows(page, blkno) }
     }
 
-    // The pd_checksum mask sits outside the lane loop: inside it the loop compiled to one scalar multiply a word.
+    // For 16 lanes a step.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn rows_avx512(page: *const u8, blkno: u32) -> u16 {
+        // SAFETY: the caller's contract.
+        unsafe { rows(page, blkno) }
+    }
+
+    // The pd_checksum mask sits outside the lane loop: inside it the loop compiled to one scalar multiply a word; and the
+    // words are read where they lie: a row taken by value went through the stack.
     #[inline(always)]
     unsafe fn rows(page: *const u8, blkno: u32) -> u16 {
+        // SAFETY: the word lies inside the page (unaligned read: page images are aligned in practice, fixtures may not be).
+        let word = |i: usize| unsafe { page.cast::<u32>().add(i).read_unaligned() };
         let mut sums = CHECKSUM_BASE_OFFSETS;
+        let mut masked = sums[2];
+        comp(&mut masked, word(2) & u32::from_ne_bytes([0, 0, 0xff, 0xff]));
         for row in 0..BLCKSZ / (4 * N_SUMS) {
-            // SAFETY: the row lies inside the page (unaligned read: page images are aligned in practice, fixtures
-            // may not be).
-            let mut words = unsafe { page.add(row * 4 * N_SUMS).cast::<[u32; N_SUMS]>().read_unaligned() };
-            if row == 0 {
-                words[2] &= u32::from_ne_bytes([0, 0, 0xff, 0xff]);
+            for (lane, sum) in sums.iter_mut().enumerate() {
+                comp(sum, word(row * N_SUMS + lane));
             }
-            for (sum, v) in sums.iter_mut().zip(words) {
-                comp(sum, v);
+            if row == 0 {
+                sums[2] = masked;
             }
         }
         for _ in 0..2 {
@@ -271,6 +284,10 @@ pub(crate) mod checksum {
                 unsafe {
                     assert_eq!(page_checksum_raw(buf.as_ptr().add(at), blkno), want);
                     assert_eq!(rows(buf.as_ptr().add(at), blkno), want);
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        assert_eq!(rows_avx2(buf.as_ptr().add(at), blkno), want);
+                    }
                 }
                 let mut page: [u8; BLCKSZ] = buf[at..at + BLCKSZ].try_into().unwrap();
                 page[8..10].fill(0);

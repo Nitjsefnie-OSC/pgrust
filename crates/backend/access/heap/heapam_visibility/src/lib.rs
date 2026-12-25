@@ -995,7 +995,8 @@ pub fn HeapTupleSatisfiesVacuumHorizon(
             if TransactionIdIsCurrentTransactionId(heapam::HeapTupleHeaderGetUpdateXid(tuple)?) {
                 return Ok(HEAPTUPLE_DELETE_IN_PROGRESS);
             }
-            /* deleting subtransaction must have aborted */
+            /* deleting subtransaction must have aborted; rewriteheap relies on the hint to keep the tuple */
+            SetHintBits(tuple, buffer, HEAP_XMAX_INVALID, InvalidTransactionId)?;
             return Ok(HEAPTUPLE_INSERT_IN_PROGRESS);
         } else if TransactionIdIsInProgress(tuple.xmin_raw())? {
             // INSERT_IN_PROGRESS without discerning DELETE: correct from other

@@ -423,6 +423,22 @@ fn equal_row_types_ignores_storage_fields() {
     assert!(!equalRowTypes(&d1, &d2));
 }
 
+// CVE-2026-120142
+#[test]
+fn equal_row_types_compares_dropped_storage() {
+    install_seams();
+    let ctx = MemoryContext::new("t");
+    let mk = |attlen: i16, attalign: i8| {
+        let mut d = two_col_desc(ctx.mcx());
+        *d.attr_mut(0) = dropped_attr(1, attlen, attalign);
+        d
+    };
+    let d1 = mk(8, b'd' as i8);
+    assert!(equalRowTypes(&d1, &mk(8, b'd' as i8)));
+    assert!(!equalRowTypes(&d1, &mk(-1, b'd' as i8)));
+    assert!(!equalRowTypes(&d1, &mk(8, b'i' as i8)));
+}
+
 #[test]
 fn build_desc_from_lists_and_default_bin() {
     install_seams();

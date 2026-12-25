@@ -335,6 +335,8 @@ pub fn equalRowTypes(tupdesc1: &TupleDescData<'_>, tupdesc2: &TupleDescData<'_>)
             || a1.atttypmod != a2.atttypmod
             || a1.attcollation != a2.attcollation
             || a1.attisdropped != a2.attisdropped
+            // a dropped column's atttypid is 0 and says nothing of its width (CVE-2026-120142)
+            || (a1.attisdropped && (a1.attlen != a2.attlen || a1.attalign != a2.attalign))
         {
             return false;
         }

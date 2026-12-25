@@ -1270,7 +1270,8 @@ pub fn init_seams() {
 }
 
 // C equalRowTypes (tupdesc.c): natts + tdtypeid + attname/typid/typmod/
-// collation/isdropped. tdtypeid is always RECORDOID on this path.
+// collation/isdropped, and a dropped column's width and alignment (its typid
+// is 0, CVE-2026-120142). tdtypeid is always RECORDOID on this path.
 fn row_types_equal(a: &types_tuple::TupleDescData<'_>, b: &[types_tuple::FormData_pg_attribute]) -> bool {
     if a.natts as usize != b.len() {
         return false;
@@ -1282,6 +1283,7 @@ fn row_types_equal(a: &types_tuple::TupleDescData<'_>, b: &[types_tuple::FormDat
             || x.atttypmod != y.atttypmod
             || x.attcollation != y.attcollation
             || x.attisdropped != y.attisdropped
+            || (x.attisdropped && (x.attlen != y.attlen || x.attalign != y.attalign))
         {
             return false;
         }

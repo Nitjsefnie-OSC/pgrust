@@ -690,6 +690,12 @@ fn record_typmod_distinguishes_collation_and_dropped() {
     let mut dropped = mk(100, true);
     assign_record_type_typmod(&mut dropped).unwrap();
     assert_ne!(same_a.tdtypmod, dropped.tdtypmod);
+
+    // CVE-2026-120142: another dropped column's width or alignment is another row type.
+    let mut narrow = mk(100, true);
+    narrow.attr_mut(0).attlen = 2;
+    assign_record_type_typmod(&mut narrow).unwrap();
+    assert_ne!(narrow.tdtypmod, dropped.tdtypmod);
 }
 
 // C: cache_record_field_properties composite arm walks the cached tupdesc;

@@ -1445,7 +1445,7 @@ fn ri_fkey_check_column<'mcx>(trigger: &Trigger<'mcx>, fk_rel: &Relation<'mcx>) 
     let plain = info.nkeys == 1
         && !info.hasperiod
         && info.pf_eq_oprs[0] < types_core::FirstNormalObjectId
-        && lsyscache::get_rel_relkind(info.pk_relid)? != RELKIND_PARTITIONED_TABLE;
+        && lsyscache::get_rel_relkind(info.pk_relid)? != RELKIND_PARTITIONED_TABLE as i8;
     Ok(plain.then_some(info.fk_attnums[0]))
 }
 

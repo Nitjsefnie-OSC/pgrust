@@ -50,6 +50,11 @@ pub(crate) fn _hash_next(ctx: &mut HashScanCtx<'_, '_>, dir: ScanDirection) -> P
                 if !_hash_readpage(ctx, buf, dir)? {
                     end_of_scan = true;
                 }
+            } else if ctx.so.hashso_buc_populated && !ctx.so.hashso_buc_split {
+                let buf = _hash_step_to_split_bucket(ctx)?;
+                if !_hash_readpage(ctx, buf, dir)? {
+                    end_of_scan = true;
+                }
             } else {
                 end_of_scan = true;
             }
@@ -69,6 +74,11 @@ pub(crate) fn _hash_next(ctx: &mut HashScanCtx<'_, '_>, dir: ScanDirection) -> P
                 if buf == ctx.so.hashso_bucket_buf || buf == ctx.so.hashso_split_bucket_buf {
                     _hash_dropbuf(buf)?;
                 }
+                if !_hash_readpage(ctx, buf, dir)? {
+                    end_of_scan = true;
+                }
+            } else if ctx.so.hashso_buc_populated && ctx.so.hashso_buc_split {
+                let buf = _hash_step_to_populated_bucket(ctx)?;
                 if !_hash_readpage(ctx, buf, dir)? {
                     end_of_scan = true;
                 }
@@ -107,17 +117,7 @@ fn _hash_readnext(ctx: &mut HashScanCtx<'_, '_>, buf: &mut Buffer) -> PgResult<(
     if blkno != InvalidBlockNumber {
         *buf = _hash_getbuf(ctx.rel, blkno, HASH_READ, LH_OVERFLOW_PAGE)?;
     } else if ctx.so.hashso_buc_populated && !ctx.so.hashso_buc_split {
-        *buf = ctx.so.hashso_split_bucket_buf;
-        debug_assert!(*buf != InvalidBuffer);
-        bm::lock_buffer::call(*buf, bm::BUFFER_LOCK_SHARE)?;
-        if let Some(snap) = ctx.snapshot {
-            predicate_seams::predicate_lock_page::call(
-                ctx.rel,
-                bm::buffer_get_block_number::call(*buf),
-                snap,
-            )?;
-        }
-        ctx.so.hashso_buc_split = true;
+        *buf = _hash_step_to_split_bucket(ctx)?;
     }
     Ok(())
 }
@@ -145,19 +145,40 @@ fn _hash_readprev(ctx: &mut HashScanCtx<'_, '_>, buf: &mut Buffer) -> PgResult<(
             _hash_dropbuf(*buf)?;
         }
     } else if ctx.so.hashso_buc_populated && ctx.so.hashso_buc_split {
-        *buf = ctx.so.hashso_bucket_buf;
-        debug_assert!(*buf != InvalidBuffer);
-        bm::lock_buffer::call(*buf, bm::BUFFER_LOCK_SHARE)?;
-
-        // move to the end of the bucket chain
-        // SAFETY: share lock just acquired.
-        while page_opaque(&unsafe { page_ref(*buf) }).hasho_nextblkno != InvalidBlockNumber {
-            _hash_readnext(ctx, buf)?;
-        }
-
-        ctx.so.hashso_buc_split = false;
+        *buf = _hash_step_to_populated_bucket(ctx)?;
     }
     Ok(())
+}
+
+/// From the end of the bucket being populated to the primary page of the bucket being split, which
+/// is pinned since _hash_first; returned share-locked.
+fn _hash_step_to_split_bucket(ctx: &mut HashScanCtx<'_, '_>) -> PgResult<Buffer> {
+    let buf = ctx.so.hashso_split_bucket_buf;
+    debug_assert!(buf != InvalidBuffer);
+    bm::lock_buffer::call(buf, bm::BUFFER_LOCK_SHARE)?;
+    if let Some(snap) = ctx.snapshot {
+        predicate_seams::predicate_lock_page::call(
+            ctx.rel,
+            bm::buffer_get_block_number::call(buf),
+            snap,
+        )?;
+    }
+    ctx.so.hashso_buc_split = true;
+    Ok(buf)
+}
+
+/// From the start of the bucket being split back to the last page of the bucket being populated,
+/// returned share-locked.
+fn _hash_step_to_populated_bucket(ctx: &mut HashScanCtx<'_, '_>) -> PgResult<Buffer> {
+    let mut buf = ctx.so.hashso_bucket_buf;
+    debug_assert!(buf != InvalidBuffer);
+    bm::lock_buffer::call(buf, bm::BUFFER_LOCK_SHARE)?;
+    // SAFETY: share lock just acquired.
+    while page_opaque(&unsafe { page_ref(buf) }).hasho_nextblkno != InvalidBlockNumber {
+        _hash_readnext(ctx, &mut buf)?;
+    }
+    ctx.so.hashso_buc_split = false;
+    Ok(buf)
 }
 
 /// _hash_first.

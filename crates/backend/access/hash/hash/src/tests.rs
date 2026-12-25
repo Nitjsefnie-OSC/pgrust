@@ -30,7 +30,7 @@ use ::types_tuple::TupleDescData;
 use crate::insert::{_hash_pgaddmultitup, _hash_pgaddtup, _hash_vacuum_one_page};
 use crate::ovfl::{_hash_addovflpage, _hash_freeovflpage};
 use crate::page::{
-    page_mut, page_ref, with_meta_mut, _hash_getbuf, _hash_getbuf_with_condlock_cleanup,
+    page_mut, page_opaque, page_ref, with_meta_mut, write_opaque, _hash_getbuf, _hash_getbuf_with_condlock_cleanup,
     _hash_getbuf_with_strategy, _hash_getinitbuf, _hash_getnewbuf, P_NEW,
 };
 
@@ -836,4 +836,67 @@ fn vacuum_delay_point_reaches_the_seam_without_cost_active() {
         DELAY_POINT_CALLS.load(std::sync::atomic::Ordering::SeqCst),
         before + 1
     );
+}
+
+// _hash_next: a scan that starts while its bucket is being populated by a split reads both buckets, also when the first
+// bucket's last page has a match.
+#[test]
+fn scan_during_a_bucket_split_reads_both_buckets() {
+    use ::types_scan::sdir::{BackwardScanDirection, ForwardScanDirection};
+    install();
+    let cx = MemoryContext::new("t");
+    let idx = index_rel(cx.mcx());
+    build_index(&idx);
+    // Bucket 0 splits into 0 and 2: hash 2 goes to bucket 2, on the first block past the bitmap page.
+    const KEY: u32 = 2;
+    let nbuf = push_page();
+    with_meta_mut(METABUF, |m| {
+        m.hashm_maxbucket = 2;
+        m.hashm_highmask = 3;
+        m.hashm_lowmask = 1;
+        m.hashm_ovflpoint = 2;
+        m.hashm_spares[2] = m.hashm_spares[1];
+    });
+    // SAFETY: fake-pool pages, exclusively used by this test.
+    unsafe {
+        crate::page::_hash_pageinit(&mut page_mut(nbuf));
+        let mut o = page_opaque(&page_ref(BUCKET0_BUF));
+        o.hasho_prevblkno = 2;
+        o.hasho_flag = LH_BUCKET_PAGE | LH_BUCKET_BEING_SPLIT;
+        write_opaque(&mut page_mut(BUCKET0_BUF), &o);
+        o.hasho_bucket = 2;
+        o.hasho_flag = LH_BUCKET_PAGE | LH_BUCKET_BEING_POPULATED;
+        write_opaque(&mut page_mut(nbuf), &o);
+    }
+    add_tuples(BUCKET0_BUF, KEY, 3);
+    // One tuple the split has moved, and one inserted since.
+    let mut moved = hash_itup(KEY, ItemPointerData::new(10, 3));
+    moved.0[6..8].copy_from_slice(&(16u16 | INDEX_MOVED_BY_SPLIT_MASK).to_ne_bytes());
+    let new = hash_itup(KEY, ItemPointerData::new(11, 1));
+    for (i, img) in [moved, new].iter().enumerate() {
+        // SAFETY: as above.
+        unsafe { page_mut(nbuf) }.add_item(&img.0, i as u16 + 1, 0).expect("add_item");
+    }
+
+    let mut key = ::types_scan::scankey::ScanKeyData::empty();
+    key.sk_attno = 1;
+    key.sk_strategy = 1;
+    key.sk_argument = Datum::from_i32(KEY as i32);
+    let forward = [(11, 1), (10, 1), (10, 2), (10, 3)];
+    for dir in [ForwardScanDirection, BackwardScanDirection] {
+        let mut scan = crate::hashbeginscan(cx.mcx(), &idx, 1, 0).unwrap();
+        crate::hashrescan(&mut scan, Some(core::slice::from_ref(&key))).unwrap();
+        let mut got = Vec::new();
+        while crate::hashgettuple(&mut scan, dir).unwrap() {
+            got.push((
+                ::types_tuple::itemptr::ItemPointerGetBlockNumber(&scan.xs_heaptid),
+                scan.xs_heaptid.ip_posid,
+            ));
+        }
+        if dir == BackwardScanDirection {
+            got.reverse();
+        }
+        assert_eq!(got, forward, "{dir:?}");
+        crate::hashendscan(&mut scan).unwrap();
+    }
 }

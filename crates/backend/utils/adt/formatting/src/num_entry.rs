@@ -326,7 +326,14 @@ pub fn int4_to_char<'mcx>(mcx: Mcx<'mcx>, value: i32, fmt: &[u8]) -> PgResult<Va
     } else {
         let mut orgnum: Vec<u8>;
         if num.is_multi() {
-            orgnum = value.wrapping_mul(pow10_as_c_int32(num.multi)).to_string().into_bytes();
+            // C: int4mul(value, dtoi4(pow(10, multi))), both raise 22003.
+            let multi = 10f64.powi(num.multi);
+            let product = if multi < 2147483648.0 { value.checked_mul(multi as i32) } else { None };
+            let value = product.ok_or_else(|| {
+                ::types_error::PgError::error("integer out of range")
+                    .with_sqlstate(::types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+            })?;
+            orgnum = value.to_string().into_bytes();
             num.pre += num.multi;
         } else {
             orgnum = value.to_string().into_bytes();
@@ -615,15 +622,6 @@ pub fn numeric_to_number<'mcx>(
     }
 }
 
-fn pow10_as_c_int32(multi: i32) -> i32 {
-    let m = 10f64.powi(multi);
-    if m >= 2147483648.0 || m < -2147483648.0 || m.is_nan() {
-        i32::MIN
-    } else {
-        m as i32
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -757,9 +755,12 @@ mod tests {
     }
 
     #[test]
-    fn int4_to_char_out_of_range_multiplier_matches_amd64() {
+    fn int4_to_char_v_overflow_is_an_error() {
         let c = ctx();
-        assert_eq!(as_text(&int4_to_char(c.mcx(), 1, b"9V9999999999").unwrap()), " -2147483648");
+        for (value, fmt) in [(1, "9V9999999999"), (3, "9V999999999"), (2000000000, "9999999999V999")] {
+            let err = int4_to_char(c.mcx(), value, fmt.as_bytes()).map(|_| ()).unwrap_err();
+            assert_eq!(err.message(), "integer out of range");
+        }
         assert_eq!(as_text(&int4_to_char(c.mcx(), 1, b"9V999").unwrap()), " 1000");
     }
 

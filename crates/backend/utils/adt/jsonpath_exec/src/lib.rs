@@ -26,7 +26,7 @@ use datum::Datum;
 use mcx::{Mcx, PgVec};
 use stack_depth::check_stack_depth;
 use types_core::catalog::{
-    BOOLOID, DATEOID, DEFAULT_COLLATION_OID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID,
+    BOOLOID, BPCHAROID, DATEOID, DEFAULT_COLLATION_OID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID,
     JSONBOID, JSONOID, NUMERICOID, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID,
     VARCHAROID,
 };
@@ -2674,7 +2674,8 @@ fn json_item_from_datum<'mcx>(
             let img = adt_numeric::float8_numeric(val.as_f64())?;
             Ok(JbV::Numeric(leak_numeric(mcx, &img)?))
         }
-        TEXTOID | VARCHAROID => {
+        // bpchar keeps its padding, as in to_jsonb()
+        TEXTOID | VARCHAROID | BPCHAROID => {
             // Deliberate divergence: C 18.6 jsonpath_exec.c:3062-3067 takes
             // VARDATA_ANY of the raw datum with no PG_DETOAST_DATUM, so a
             // toasted PASSING text yields the toast pointer bytes; detoast.
@@ -2731,6 +2732,14 @@ fn json_item_from_datum<'mcx>(
                 Some(item) => Ok(jbv_from_item(item)),
                 None => Ok(JbV::Binary(payload)),
             }
+        }
+        // transformJsonValueExpr passes every type of the string category as it is: name, extension types (PostgreSQL 23f3c0b)
+        _ if lsyscache::get_type_category_preferred(typid)?.0 == b'S' as i8 => {
+            let (typoutput, _) = lsyscache::getTypeOutputInfo(typid)?;
+            let mut flinfo = fmgr_seams::fmgr_info::call(typoutput)?;
+            let out = types_fmgr::function_call1_coll_in(&mut flinfo, types_core::InvalidOid, mcx, val)?;
+            // SAFETY: output functions return a NUL-terminated cstring in `mcx`.
+            Ok(JbV::String(unsafe { core::ffi::CStr::from_ptr((out.as_usize() as *const u8).cast()) }.to_bytes()))
         }
         _ => Err(Box::new(
             PgError::error(format!(

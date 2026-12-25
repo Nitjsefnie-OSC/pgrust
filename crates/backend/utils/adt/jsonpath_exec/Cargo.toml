@@ -23,8 +23,10 @@ adt_numeric = { path = "../numeric" }
 adt_regexp = { path = "../regexp" }
 adt_timestamp = { path = "../adt_timestamp" }
 datum = { path = "../../../../_support/types/datum" }
+fmgr_seams = { path = "../../fmgr/fmgr_seams" }
 format_type = { path = "../format_type" }
 funcapi = { path = "../../fmgr/funcapi" }
+lsyscache = { path = "../../cache/lsyscache" }
 mcx = { path = "../../../../_support/mcx" }
 postgres_seams = { path = "../../../tcop/postgres_seams" }
 stack_depth = { path = "../../misc/stack_depth" }

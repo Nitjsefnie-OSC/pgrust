@@ -545,6 +545,11 @@ pub enum Step {
         jumpdone: u32,
         out: OutRef,
     },
+    // C's EEOP_JUMP_IF_NULL over &escontext->error_occurred.
+    JumpIfSoftError {
+        jumpdone: u32,
+        escontext: NonNull<::types_fmgr::ErrorSaveNode>,
+    },
     ArrayExprEval {
         state: NonNull<crate::arrayops::ArrayExprState>,
         out: OutRef,

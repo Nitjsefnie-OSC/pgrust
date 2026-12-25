@@ -4709,16 +4709,7 @@ fn init_json_expr<'mcx>(
         .try_reserve(1)
         .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
     state.frames.push(frame);
-    push_step(
-        state,
-        mcx,
-        Step::JsonExprPath {
-            jsestate,
-            frame: frame_ix,
-            out,
-        },
-    )?;
-
+    // A NULL input goes through the path step too: it resets the error/empty flags per row.
     let null_target = state.steps.len() as u32;
     for ix in jumps_return_null.iter() {
         match &mut state.steps[*ix] {
@@ -4732,9 +4723,9 @@ fn init_json_expr<'mcx>(
     push_step(
         state,
         mcx,
-        Step::Const {
-            value: ::datum::Datum::null(),
-            isnull: true,
+        Step::JsonExprPath {
+            jsestate,
+            frame: frame_ix,
             out,
         },
     )?;
@@ -4801,16 +4792,6 @@ fn init_json_expr<'mcx>(
             .is_some_and(|c| c.constisnull)
             && !returning_domain
     };
-    let behavior_needs_finish = |b: &JsonBehavior<'_>| {
-        b.coerce
-            || b.expr.is_some_and(|e| {
-                matches!(
-                    e.node_tag(),
-                    NodeTag::T_CoerceViaIO | NodeTag::T_CoerceToDomain
-                )
-            })
-    };
-
     let mut jumps_to_end: PgVec<'_, usize> = PgVec::new_in(mcx);
     if on_error.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR && !null_const_shortcut(on_error) {
         // SAFETY: live compile-allocated state, sole reference here.
@@ -4849,9 +4830,8 @@ fn init_json_expr<'mcx>(
                 out,
             )?;
         }
-        if behavior_needs_finish(on_error) {
-            push_step(state, mcx, Step::JsonCoercionFinish { jsestate, out })?;
-        }
+        // Any node of a softly evaluated DEFAULT can save an error.
+        push_step(state, mcx, Step::JsonCoercionFinish { jsestate, out })?;
 
         jumps_to_end.push(state.steps.len());
         push_step(state, mcx, Step::Jump { jumpdone: u32::MAX })?;
@@ -4896,7 +4876,7 @@ fn init_json_expr<'mcx>(
                     out,
                 )?;
             }
-            if behavior_needs_finish(on_empty) {
+            if soft {
                 push_step(state, mcx, Step::JsonCoercionFinish { jsestate, out })?;
             }
         }
@@ -4985,7 +4965,12 @@ fn init_coerce_to_domain<'mcx>(
     let typlen = cref.typlen();
     let mut check_slot: Option<NonNull<::datum::NullableDatum>> = None;
     let mut domainval: Option<OutRef> = None;
+    let mut skips: PgVec<'_, usize> = PgVec::new_in(mcx);
     for con in cref.constraints() {
+        if let Some(escontext) = state.escontext {
+            skips.push(state.steps.len());
+            push_step(state, mcx, Step::JumpIfSoftError { jumpdone: u32::MAX, escontext })?;
+        }
         match con.constrainttype {
             typcache::DomConstraintType::NotNull => {
                 push_step(
@@ -5047,6 +5032,13 @@ fn init_coerce_to_domain<'mcx>(
                     },
                 )?;
             }
+        }
+    }
+    let done = state.steps.len() as u32;
+    for ix in skips.iter() {
+        match &mut state.steps[*ix] {
+            Step::JumpIfSoftError { jumpdone, .. } => *jumpdone = done,
+            _ => unreachable!(),
         }
     }
     // execExpr.c:3553 InitDomainConstraintRef(..., CurrentMemoryContext): the
@@ -5918,7 +5910,8 @@ pub(crate) fn ready_expr(state: &mut ExprState<'_>) {
             }
             Step::Jump { jumpdone }
             | Step::JumpIfNotTrue { jumpdone, .. }
-            | Step::JumpIfNotNull { jumpdone, .. } => {
+            | Step::JumpIfNotNull { jumpdone, .. }
+            | Step::JumpIfSoftError { jumpdone, .. } => {
                 assert!((*jumpdone as usize) < len, "case jump target out of range");
             }
             Step::JumpIfNull { jumpdone, .. }
@@ -6049,6 +6042,7 @@ fn for_each_jump_field_mut(step: &mut Step, mut f: impl FnMut(&mut u32)) {
         | Step::JumpIfNotTrue { jumpdone, .. }
         | Step::JumpIfNotNull { jumpdone, .. }
         | Step::JumpIfNull { jumpdone, .. }
+        | Step::JumpIfSoftError { jumpdone, .. }
         | Step::BoolAndStepFirst { jumpdone, .. }
         | Step::BoolAndStep { jumpdone, .. }
         | Step::BoolOrStepFirst { jumpdone, .. }
@@ -7780,6 +7774,7 @@ fn collect_suffix_calls(state: &ExprState<'_>, steps: &[Step]) -> LaneSuffix {
             | Step::JumpIfNotTrue { .. }
             | Step::JumpIfNotNull { .. }
             | Step::JumpIfNull { .. }
+            | Step::JumpIfSoftError { .. }
             | Step::BoolAndStepFirst { .. }
             | Step::BoolAndStep { .. }
             | Step::BoolAndStepLast { .. }

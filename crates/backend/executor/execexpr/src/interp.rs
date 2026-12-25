@@ -1162,6 +1162,14 @@ fn run_program<'mcx>(
                     continue;
                 }
             }
+            Step::JumpIfSoftError { jumpdone, escontext } => {
+                // SAFETY: the owning JsonExprState's node, live for the program.
+                if unsafe { (*escontext.as_ptr()).ctx.error_occurred() } {
+                    // SAFETY: jump targets validated < steps.len() at ready.
+                    sp = unsafe { base.add(*jumpdone as usize) };
+                    continue;
+                }
+            }
             Step::CaseTestVal { slot, out } => {
                 // SAFETY: compile-allocated workspace, live for 'mcx.
                 let nd = unsafe { slot.read() };
@@ -2737,13 +2745,6 @@ fn eval_json_expr_path(
         )
     };
 
-    debug_assert!(!formatted.isnull && !pathspec.isnull);
-    // SAFETY: by-ref jsonb/jsonpath datums written by the sub-expr steps just run.
-    let doc_image = unsafe { varlena_image_4b(mcx, formatted.value) }?;
-    // SAFETY: as above.
-    let path_image = unsafe { varlena_image_4b(mcx, pathspec.value) }?;
-    let doc = &doc_image[::datum::varlena::VARHDRSZ..];
-
     // SAFETY: short-scoped exclusive borrow of the live state.
     unsafe {
         let js = &mut *jsp;
@@ -2757,6 +2758,22 @@ fn eval_json_expr_path(
         };
         js.escontext.ctx = ::types_error::SoftErrorContext::new(false);
     }
+
+    // NULL input: no path evaluation and no behaviors, but a RETURNING domain is still checked.
+    if formatted.isnull || pathspec.isnull {
+        write_out(out, Datum::null(), true);
+        return Ok(if jump_eval_coercion >= 0 {
+            jump_eval_coercion
+        } else {
+            jump_end
+        } as u32);
+    }
+
+    // SAFETY: by-ref jsonb/jsonpath datums written by the sub-expr steps just run.
+    let doc_image = unsafe { varlena_image_4b(mcx, formatted.value) }?;
+    // SAFETY: as above.
+    let path_image = unsafe { varlena_image_4b(mcx, pathspec.value) }?;
+    let doc = &doc_image[::datum::varlena::VARHDRSZ..];
 
     // SAFETY: parallel compile-allocated nvars-long arrays; cells were written
     // by the PASSING arg steps just run.
@@ -2966,6 +2983,12 @@ fn eval_json_coercion(
     // SAFETY: the owning JsonExprState's compile-armed ErrorSaveNode,
     // exclusive during this step.
     let mut esc = st.escontext.map(|p| unsafe { &mut *p.as_ptr() });
+
+    // The DEFAULT failed softly: COERCION_FINISH throws that; coercing could replace it.
+    if esc.as_ref().is_some_and(|n| n.ctx.error_occurred()) {
+        write_out(out, Datum::null(), true);
+        return Ok(());
+    }
 
     if st.exists_coerce {
         let cur = read_out(out);

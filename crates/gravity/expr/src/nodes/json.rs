@@ -266,12 +266,10 @@ struct Path {
 
 fn eval_expr(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
     let doc = eval(p, st, n.formatted, cx)?;
-    if doc.isnull {
-        return Ok(doc);
-    }
-    let path = eval(p, st, n.path, cx)?;
+    let path = if doc.isnull { doc } else { eval(p, st, n.path, cx)? };
+    // NULL input still passes the RETURNING coercion, which checks a domain's constraints.
     if path.isnull {
-        return Ok(path);
+        return returned(p, st, n, NullableDatum::null(), cx);
     }
     let nvars = n.passing.len as usize;
     let vars = cx.region.reserve(nvars * core::mem::size_of::<JsonPathVariable<'_>>()).ok_or_else(no_space)?;
@@ -303,14 +301,19 @@ fn eval_expr(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, cx: &mut Cx<'_
     if out.error {
         return behavior(p, st, n, &n.on_error, true, cx);
     }
-    if let Some(c) = n.json {
-        let v = coerce(st, &c, out.value, if soft { Some(&mut esc) } else { None }, cx.region)?;
-        if soft && esc.ctx.error_occurred() {
-            return behavior(p, st, n, &n.on_error, true, cx);
-        }
-        return Ok(v);
+    returned(p, st, n, out.value, cx)
+}
+
+/// The path's value through the RETURNING coercion, its soft failure to ON ERROR.
+fn returned(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, value: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
+    let Some(c) = n.json else { return Ok(value) };
+    let soft = !n.throw_error;
+    let mut esc = ErrorSaveNode::new(false);
+    let v = coerce(st, &c, value, soft.then_some(&mut esc), cx.region)?;
+    if esc.ctx.error_occurred() {
+        return behavior(p, st, n, &n.on_error, true, cx);
     }
-    Ok(out.value)
+    Ok(v)
 }
 
 /// The ON EMPTY / ON ERROR arm: the behavior's expression (coerced, checked) or NULL.

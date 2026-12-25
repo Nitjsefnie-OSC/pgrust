@@ -497,6 +497,11 @@ fn populate_domain(
             omit_quotes,
         )?;
         debug_assert!(!*isnull || soft_occurred(&escontext));
+        // The base conversion failed softly: the domain's checks could raise on the dummy NULL.
+        if soft_occurred(&escontext) {
+            *isnull = true;
+            return Ok(Datum::null());
+        }
     }
     domain_check_setup(typid)?;
     typcache_seams::domain_check_input::call(
@@ -835,6 +840,10 @@ fn populate_record<'c>(
             escontext.as_deref_mut(),
             false,
         )?;
+        // The tuple is discarded after a soft failure; a later column could raise hard.
+        if soft_occurred(&escontext) {
+            break;
+        }
     }
     Ok(PopulatedRecord::Filled)
 }

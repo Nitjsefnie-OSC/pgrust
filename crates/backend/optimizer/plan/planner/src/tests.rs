@@ -3182,10 +3182,10 @@ mod join {
             let col = |no, at, n| Node::mk_target_entry(mcx, var(no, at), n, None, false).unwrap();
             sub.targetList = NodeList::make2(mcx, col(1, key, 1), col(1, 2, 2)).unwrap();
             sub.jointree = Some(alloc_leak_in(mcx, FromExpr { fromlist: NodeList::make1(mcx, rel(1)).unwrap(), quals: None }).unwrap());
-            sub.limitCount = Some(Node::mk_const(mcx, 20, -1, 0, 8, types_datum::Datum::from_i64(5), false, true).unwrap());
+            sub.limitCount = Some(Node::mk_const(mcx, 20, -1, 0, 8, datum::Datum::from_i64(5), false, true).unwrap());
             let mut w = Node::build::<types_nodes::parsenodes::RangeTblEntry>(mcx).unwrap();
             (w.rtekind, w.subquery, w.eref) = (RTEKind::RTE_SUBQUERY, Some(alloc_leak_in(mcx, sub).unwrap()), names("w"));
-            let null = |v| Node::mk(mcx, NullTest { arg: v, nulltesttype: NullTestType::IS_NULL, argisrow: false, location: -1 }).unwrap();
+            let null = |v| Node::mk(mcx, NullTest { arg: Some(v), nulltesttype: NullTestType::IS_NULL, argisrow: false, location: -1 }).unwrap();
             let or = BoolExpr { boolop: BoolExprType::OR_EXPR, args: NodeList::make2(mcx, null(var(1, 2)), null(var(2, 2))).unwrap(), location: -1 };
             let args = NodeList::make2(mcx, var(1, 1), var(2, 1)).unwrap();
             let eq = OpExpr { opno: INT4EQ_OP, opfuncid: INT4EQ_PROC, opresulttype: 16, opretset: false, opcollid: 0, inputcollid: 0, args, location: -1 };
@@ -3198,15 +3198,15 @@ mod join {
             fn scan<'m>(n: Node<'m>) -> Option<(usize, usize)> {
                 if let Some(s) = n.as_subquery_scan() {
                     let sub = s.subplan.unwrap();
-                    return Some((s.scan.plan.qual.len(), super::plan_of_node(sub).targetlist.len()));
+                    return Some((s.scan.plan.qual.len(), sub.as_plan().unwrap().targetlist.len()));
                 }
-                let p = super::plan_of_node(n);
+                let p = n.as_plan().unwrap();
                 [p.lefttree, p.righttree].into_iter().flatten().find_map(scan)
             }
-            scan(p.planTree.unwrap()).expect("a scan of the subquery")
+            scan(p.planTree.unwrap())
         };
-        assert_eq!(below(1), (1, 3), "the OR on the subquery's own row, over the column it gives now");
-        assert_eq!(below(2), (0, 2), "joined by another column: the rows are not the same");
+        assert_eq!(below(1), Some((1, 3)), "the OR on the subquery's own row, over the column it gives now");
+        assert_eq!(below(2), None, "joined by another column the rows are not the same: a scan without a test, which the plan leaves out");
     }
 
     /// replan.rs: a plan the engine refuses is planned again under other settings, the cheapest admitted one is the

@@ -4,7 +4,7 @@
 //! rows kept as datum items in the slot's bump context, one row per `step` into the cell's out words.
 //! A SQL or PL body runs its statements nested, at the next re-entrancy level (rung 14); a volatile one is served in a
 //! target list only (V4R-295). A RECORD result bare in a target list is PG's TYPEFUNC_RECORD (V4R-319): no expected
-//! row, each datum its own blessed type, a Materialize store read through a copy of the first `setDesc`. The lowering only checks (`FmgrSet::check`); an execution builds its
+//! row, each datum its own blessed type, a Materialize store read through a copy of its own `setDesc`. The lowering only checks (`FmgrSet::check`); an execution builds its
 //! `FmgrSet`s from the plan's own expressions (`Sets`, M5 H-b), so no program holds one.
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
@@ -74,11 +74,11 @@ enum Phase {
 pub struct FmgrSet {
     slot: SlotData<'static>,
     /// The row the query expects (`funcResultDesc`); `None`: a RECORD result in a target list (`TYPEFUNC_RECORD`,
-    /// init_sexpr's "this will work if function doesn't need an expectedDesc"), whose read slot takes the store's
-    /// `setDesc` at its first materialize (`ExecPrepareTuplestoreResult`).
+    /// init_sexpr's "this will work if function doesn't need an expectedDesc"), whose read slot takes the
+    /// `setDesc` of each store it reads (`ExecPrepareTuplestoreResult`).
     desc: Option<Rc<TupleDescData<'static>>>,
-    /// The RECORD read slot has its descriptor (created once per set, as `fcache->funcResultSlot`).
-    record_slot: bool,
+    /// The context of the RECORD read slot's descriptor, a store's own (the next call's rows can have another shape).
+    record_cx: Option<Box<MemoryContext>>,
     flinfo: FmgrInfo,
     fc: Box<LocalFcinfo<FUNC_MAX_ARGS>>,
     rsinfo: Box<ReturnSetInfo>,
@@ -185,7 +185,7 @@ impl FmgrSet {
         let mcx: Mcx<'static> = unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(cx.mcx()) };
         let slot = exectuples::make_tuple_table_slot(mcx, TupleSlotKind::MinimalTuple, desc.clone());
         let phase = Phase::Idle;
-        Ok(Box::new(FmgrSet { slot, desc, record_slot: false, flinfo, fc, rsinfo, store: None, rowcx, cx, _fn_expr: fn_expr, argl, retset, returns_tuple, phase })) // alloc: Exec
+        Ok(Box::new(FmgrSet { slot, desc, record_cx: None, flinfo, fc, rsinfo, store: None, rowcx, cx, _fn_expr: fn_expr, argl, retset, returns_tuple, phase })) // alloc: Exec
     }
 
     /// This open's arguments (a by-reference one copied into `mcx`, the slot's context); a set the reader stopped inside
@@ -297,15 +297,16 @@ impl FmgrSet {
                             tupledesc_match(desc, src.cast::<TupleDescData<'_>>().as_ref())?;
                         }
                     }
-                    // ExecPrepareTuplestoreResult: a RECORD set's read slot is made once, from the first setDesc
-                    None if !self.record_slot => {
+                    // ExecPrepareTuplestoreResult: a RECORD set's read slot is made anew from each setDesc (CVE-2026-120141)
+                    None => {
                         let Some(src) = src else { return Err(setof_record_not_accepted()) };
-                        let smcx: Mcx<'static> = core::mem::transmute::<Mcx<'_>, Mcx<'static>>(self.cx.mcx());
-                        let d = Rc::new(tupdesc::CreateTupleDescCopy(smcx, src.cast::<TupleDescData<'_>>().as_ref())?);
-                        exectuples::exec_set_slot_descriptor(&mut self.slot, smcx, d);
-                        self.record_slot = true;
+                        let cx = Box::new(MemoryContext::new_bump("gravity_fn fmgr record")); // alloc: Exec
+                        let rmcx: Mcx<'static> = core::mem::transmute::<Mcx<'_>, Mcx<'static>>(cx.mcx());
+                        let d = Rc::new(tupdesc::CreateTupleDescCopy(rmcx, src.cast::<TupleDescData<'_>>().as_ref())?);
+                        exectuples::exec_set_slot_descriptor(&mut self.slot, rmcx, d);
+                        // the previous store's descriptor went with the line above, its context goes here
+                        self.record_cx = Some(cx);
                     }
-                    None => {}
                 }
                 store.rescan()?;
                 self.store = Some(store);

@@ -3,7 +3,7 @@ use super::polled::{sort_by, Poll, Stopped, SORT_RUN};
 
 pub use super::raw::rowsort::{cmp_rows, sort_adopt, sort_begin, sort_begin_at, sort_held_end, sort_full, sort_full_var, sort_image, sort_image_raw, sort_last, sort_last_var, sort_next, sort_next_at, sort_open, sort_open_put, sort_open_var, sort_open_var_put, sort_stop, sort_stop_at, sort_total, sort_total_at, spool_begin, spool_full, spool_last, spool_open, spool_view, spool_view_slice, var_shape, RowCmp};
 pub use super::raw::rowsort::{begin_slices, next_slices, slices_area_bytes};
-pub(crate) use super::raw::rowsort::{big_put, full_var_by, hosted_procs, last, last_big, next_in, open_big, permute_rows, permute_small, point_images, put, reader_of, relaid, sort_rows_by, spool_pointed, stash_of, stash_row, tbl_shape, VarPrep, VarPut, Head};
+pub(crate) use super::raw::rowsort::{big_put, full_var_by, hosted_procs, last, last_big, next_in, open_big, permute_rows, permute_small, point_images, put, reader_of, relaid, sort_rows_by, spool_pointed, tbl_shape, VarPrep, VarPut, Head};
 
 // ---- the full sort's entries (rowsort.rs h_rowsort_open / full / last, begin / next / stop) ----
 
@@ -282,23 +282,13 @@ pub(crate) fn order_failed(e: Box<gravity_fn::PgError>) -> Ordering {
     Ordering::Equal
 }
 
-thread_local! {
-    /// (the stash, the fixed record bytes or 0 for a var record, the var length word's offset, the stash's room to the
-    /// region's end: a copy is bounded by it, D1328)
-    pub(crate) static STASH: core::cell::Cell<(*mut u8, usize, usize, usize)> = const { core::cell::Cell::new((core::ptr::null_mut(), 0, 0, 0)) };
-    /// D1327: `stash_big`'s (region stash bytes, big stash address, its bytes, the row stashed in it, the merge region).
-    pub(crate) static BIG: core::cell::Cell<(usize, *mut u8, usize, bool, usize)> = const { core::cell::Cell::new((0, core::ptr::null_mut(), 0, false, 0)) };
-}
-
-/// D3375 N7: this thread's sort state that lives across a compare: `CMP_ERR`, a merge emit's `STASH` / `BIG`, and D1330's
+/// D3375 N7: this thread's sort state that lives across a compare: `CMP_ERR` and D1330's
 /// `WANT` arm with its generation. A SQL / PL comparator's own statements are served (gravity_fn keysem `call` holds no
 /// borrow across the call) and may sort on this thread in turn; the exec entry saves this before a statement runs at a
-/// level and puts it back after (exec admit reentry `run_at`), so a nested sort never hands its flag, its stash or its
+/// level and puts it back after (exec admit reentry `run_at`), so a nested sort never hands its flag or its
 /// arm to the compare loop it ran under (a comparator that caught its body's sort error compares on, as in PostgreSQL).
 pub struct SortThreadState {
     cmp_err: bool,
-    stash: (*mut u8, usize, usize, usize),
-    big: (usize, *mut u8, usize, bool, usize),
     want: (usize, u64, usize),
     want_gen: u64,
 }
@@ -307,8 +297,6 @@ pub struct SortThreadState {
 pub fn save_thread_state() -> SortThreadState {
     SortThreadState {
         cmp_err: CMP_ERR.with(|c| c.get()),
-        stash: STASH.with(|c| c.get()),
-        big: BIG.with(|c| c.get()),
         want: WANT.with(|c| c.get()),
         want_gen: WANT_GEN.with(|c| c.get()),
     }
@@ -317,8 +305,6 @@ pub fn save_thread_state() -> SortThreadState {
 /// D3375 N7: `s` put back (the statement that ran since `save_thread_state` has ended or suspended).
 pub fn restore_thread_state(s: SortThreadState) {
     CMP_ERR.with(|c| c.set(s.cmp_err));
-    STASH.with(|c| c.set(s.stash));
-    BIG.with(|c| c.set(s.big));
     WANT.with(|c| c.set(s.want));
     WANT_GEN.with(|c| c.set(s.want_gen));
 }
@@ -368,7 +354,7 @@ pub fn restore_at(level: usize) {
 impl SortThreadState {
     /// A slot no save has filled (`save_at`'s growth).
     fn idle() -> SortThreadState {
-        SortThreadState { cmp_err: false, stash: (core::ptr::null_mut(), 0, 0, 0), big: (0, core::ptr::null_mut(), 0, false, 0), want: (0, 0, 0), want_gen: 0 }
+        SortThreadState { cmp_err: false, want: (0, 0, 0), want_gen: 0 }
     }
 }
 
@@ -385,58 +371,23 @@ pub const SPOOL_SPILLED_WHAT: &str = "a spool past its share (M8 L5a: the spille
 pub(crate) static SPOOL_EMPTY: [u64; SORTRUN_HDR / 8 + 2] = [0; SORTRUN_HDR / 8 + 2];
 
 #[cfg(test)]
-mod d1328_stash_bound_tests {
-    use super::*;
-
-    /// A var record one byte past the stash's room: a named Bug, the stash and the bytes behind it untouched.
-    #[test]
-    fn stash_row_raises_past_the_room() {
-        let mut region = [0xa5u8; 64];
-        let dst = region.as_mut_ptr();
-        let mut row = [7u8; 48];
-        row[..4].copy_from_slice(&33u32.to_le_bytes());
-        STASH.with(|c| c.set((dst, 0, 0, 32)));
-        let r = unsafe { stash_row(core::ptr::null_mut(), row.as_ptr()) };
-        assert_eq!(r, ERROR);
-        let e = gravity_fn::take_error().map(|e| e.message().to_owned()).unwrap_or_default();
-        assert!(e.contains("Bug: a sort merge's emit stash of 32 bytes under a record of 33"), "{e}");
-        assert!(region.iter().all(|&b| b == 0xa5));
-        // at the room: copied whole
-        row[..4].copy_from_slice(&32u32.to_le_bytes());
-        assert_eq!(unsafe { stash_row(core::ptr::null_mut(), row.as_ptr()) }, HOST_STOP);
-        assert_eq!(&region[..32], &row[..32]);
-        assert!(region[32..].iter().all(|&b| b == 0xa5));
-    }
-}
-
-#[cfg(test)]
 mod d1301_reread_tests {
     use super::*;
 
-    /// D1301: a merge emit read again at its last row (a stop inside that row, no hold word) hands that row again, from the
-    /// stash, or from the big stash when the last row went there (`big_last`, a record wider than the stash: D1327); no
-    /// drain runs, so neither is written before the next row's read.
+    /// D1301: a merge emit read again at its last row (a stop inside that row, no hold word) hands that row again, from
+    /// where it lies in its run's buffer; no merge step runs.
     #[test]
-    fn a_reread_of_the_last_row_hands_the_stash_or_the_big_stash() {
+    fn a_reread_of_the_last_row_hands_it_where_it_lies() {
         const TBL: [u32; 6] = [40, 2, 2, 0, 0, 0];
         let mut region = vec![0u64; 1024]; // alloc: Cold
         let own = region.as_mut_ptr() as *mut u8;
-        let mut big = vec![0u64; 16]; // alloc: Cold
-        big[2] = 77;
         unsafe {
             let m = &mut *(own as *mut runmerge::RunMerge);
-            (m.nruns, m.buf, m.emitted, m.kind, m.region, m.heap_len) = (2, 64, 5, runmerge::RUNMERGE_KIND, 8192, 0);
-            let stash = stash_of(own).add(8);
-            *(stash as *mut u64).add(2) = 42;
+            (m.nruns, m.buf, m.emitted, m.kind, m.region, m.state, m.last) = (2, 64, 5, runmerge::RUNMERGE_KIND, 8192, runmerge::HELD, 4096);
             let row = next_in(core::ptr::null_mut(), own, TBL.as_ptr(), SORT_MODE_MERGE as u64, 4, 0);
-            assert_eq!(row, stash as *const u8, "row 4 again: the stash");
-            assert_eq!(*(row as *const u64).add(2), 42);
-            let m = &mut *(own as *mut runmerge::RunMerge);
-            (m.big_last, m.big_stash) = (1, big.as_mut_ptr() as u64);
-            let row = next_in(core::ptr::null_mut(), own, TBL.as_ptr(), SORT_MODE_MERGE as u64, 4, 0);
-            assert_eq!(row, big.as_ptr() as *const u8, "a big last row again: the big stash");
-            assert_eq!(*(row as *const u64).add(2), 77);
-            assert_eq!((*(own as *const runmerge::RunMerge)).emitted, 5, "no drain ran");
+            assert_eq!(row, own.add(4096) as *const u8);
+            let m = &*(own as *const runmerge::RunMerge);
+            assert_eq!((m.emitted, m.state), (5, runmerge::HELD), "no merge step ran");
         }
     }
 }

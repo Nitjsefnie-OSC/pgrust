@@ -11,7 +11,8 @@ use gravity_abi::program::{SPILL_MERGE_BIG, SPILL_RUN_BASE, SPILL_RUN_CLOSE, SPI
 use gravity_abi::status::{unsupported, ERROR, UNSUPPORTED_SCRATCH};
 use gravity_abi::Ctx;
 
-use crate::host_abi::{cmp_rows, merge_to_one, point_images, tbl_shape, var_shape, RowCmp, CMP_ERR};
+use crate::ops::sort::runmerge::Cmp;
+use crate::host_abi::{merge_to_one, point_images, tbl_shape, var_shape, RowCmp, CMP_ERR};
 use crate::table::fold_entries::bare;
 use crate::util::spill;
 
@@ -93,27 +94,20 @@ pub(crate) unsafe fn lay(ctx: *mut Ctx, own: *mut u8, full: *const u32, stream: 
         return bare("Bug: a merge join's inner run both put and held") as *const u8;
     }
     let Ok(len) = u32::try_from(rows) else { return unsupported(UNSUPPORTED_SCRATCH) as *const u8 };
-    let (rec, nkey, _, spec) = tbl_shape(full);
+    let (rec, ..) = tbl_shape(full);
     let usable = SortRun::region_bytes(own, rec as u32);
     let var = var_shape(full);
     if spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
         return ERROR as *const u8;
     }
-    let merged = match var {
-        Some(v) => {
-            let rc = RowCmp::of(full);
-            CMP_ERR.with(|c| c.set(false));
-            let m = merge_to_one(ctx, own, usable, rec, stream, Some(v.rec_off as u16), &|a, b| rc.cmp(a, b));
-            if CMP_ERR.with(|c| c.get()) {
-                spill(ctx, SPILL_RUN_BASE, 0);
-                return crate::host_abi::cmp_failed("a sort merge compare failed") as *const u8;
-            }
-            m
-        }
-        None => {
-            merge_to_one(ctx, own, usable, rec, stream, None, &|a, b| cmp_rows(nkey / 2, spec, a, b))
-        }
-    };
+    let rc = RowCmp::of(full);
+    CMP_ERR.with(|c| c.set(false));
+    let cmp = Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) };
+    let merged = merge_to_one(ctx, own, usable, rec, stream, var.as_ref().map(|v| v.rec_off as u16), cmp);
+    if CMP_ERR.with(|c| c.get()) {
+        spill(ctx, SPILL_RUN_BASE, 0);
+        return crate::host_abi::cmp_failed("a sort merge compare failed") as *const u8;
+    }
     spill(ctx, SPILL_RUN_BASE, 0);
     let token = match merged {
         Err(e) => return e as *const u8,

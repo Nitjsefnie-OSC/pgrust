@@ -15,7 +15,7 @@ use crate::contract::Host;
 pub(crate) use crate::ops::sort::runmerge;
 pub(crate) use crate::ops::sort::runmerge::MERGING;
 pub(crate) use crate::ops::sort::raw::runmerge::merge_to_one;
-pub(crate) use crate::util::{self, spill, HOST_STOP};
+pub(crate) use crate::util::{self, spill};
 
 /// V4R-16: an entry's `$body` under the one landing pad, `contract::pad`: a panic in the kernel's own code (a bounds
 /// check, an `expect`, a shape assert, a sort's comparator) is parked and the entry returns `$fail`, the value its caller

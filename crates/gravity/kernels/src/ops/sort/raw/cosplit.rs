@@ -60,7 +60,7 @@ unsafe fn outer_slices(ctx: *mut Ctx, tbl: *const u32, k: u64, ctab: *const u64,
         let w = [STREAM_CONSUMED | k, r as u64, *first.add(2 * r), *last.add(2 * r + 1)];
         crate::util::spill(ctx, SPILL_RUN_SLICE, w.as_ptr() as i64)
     };
-    match begin_slices(ctx, area as usize as *mut u8, bytes, tbl, nruns, &open) {
+    match begin_slices(ctx, area as usize as *mut u8, bytes, tbl, nruns, *part_word(ctab, b - 1, 1) - *part_word(ctab, a, 0), &open) {
         SORT_MODE_MERGE => SORT_MODE_SLICES,
         st => st,
     }

@@ -12,7 +12,7 @@ use gravity_abi::status::CANCELLED;
 use crate::util::HOST_STOP;
 use crate::util::flush;
 
-use super::super::runmerge::{fan_in, fixed_bytes, group_len, key_words, min_buf, pass_cut, Cmp, RunCur, RunMerge, MERGING, RUNMERGE_KIND};
+use super::super::runmerge::{fan_in, fixed_bytes, group_len, key_words, min_buf, pass_cut, Cmp, RunCur, RunMerge, HELD, MERGING, RUNMERGE_KIND};
 
 /// The run's buffer at `pos`.
 #[inline(always)]
@@ -30,18 +30,18 @@ unsafe fn spill(ctx: *mut Ctx, op: u32, arg: i64) -> i64 {
 /// # Safety
 /// `own` is the kernel's own region, its table no longer needed.
 pub unsafe fn open(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, key_of: KeyOf) -> Result<bool, i64> {
-    open_by(ctx, own, usable, rec, 0, false, 0, &|a, b| key_of(a).cmp(&key_of(b)))
+    open_by(ctx, own, usable, rec, 0, false, 0, Cmp::of(&|a, b| key_of(a).cmp(&key_of(b))))
 }
 /// `open` over the rows' first `nkey` words (unsigned, lexicographic), the caller-owned protocol
 /// flagged in the header. # Safety — as `open`.
 pub unsafe fn open_words(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16) -> Result<bool, i64> {
-    open_by(ctx, own, usable, rec, nkey, true, 0, &|a, b| cmp_words(nkey as usize, a, b))
+    open_by(ctx, own, usable, rec, nkey, true, 0, Cmp::of(&|a, b| cmp_words(nkey as usize, a, b)))
 }
 /// `open_words` over run stream `stream` (`slot + 1`; 0 the pipeline's own) laid in memory the caller owns (`home`, `usable` bytes): a pipeline that merges one slot's runs while producing another's (lower.md §15.20 — the caller
 /// declares `SPILL_RUN_BASE home` before this and before every `drain_words`, so the fills land in `home`).
 /// # Safety — as `open`, over `home`.
 pub unsafe fn open_words_in(ctx: *mut Ctx, home: *mut u8, usable: usize, rec: usize, nkey: u16, stream: u64) -> Result<bool, i64> {
-    open_by(ctx, home, usable, rec, nkey, true, stream, &|a, b| cmp_words(nkey as usize, a, b))
+    open_by(ctx, home, usable, rec, nkey, true, stream, Cmp::of(&|a, b| cmp_words(nkey as usize, a, b)))
 }
 unsafe fn cmp_words(n: usize, a: *const u8, b: *const u8) -> core::cmp::Ordering {
     for i in 0..n {
@@ -194,12 +194,15 @@ unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16,
     }
     let hdr = core::mem::size_of::<RunMerge>();
     let fixed = fixed_bytes(nruns);
+    if usable < fixed {
+        return Err(unsupported(UNSUPPORTED_SCRATCH));
+    }
     let unit = if var.is_some() { 8 } else { rec };
     let buf = (usable.saturating_sub(fixed) / nruns) / unit * unit;
     core::ptr::write_bytes(own, 0, fixed);
     let m = &mut *(own as *mut RunMerge);
     let vo = var.unwrap_or(0).to_le_bytes();
-    *m = RunMerge { nruns: nruns as u32, rec: rec as u32, buf: buf as u32, heap_len: 0, emitted: 0, _pad: [nkey as u8, (nkey != 0 || own_protocol) as u8, var.is_some() as u8, vo[0], vo[1], (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, based: 0, _pad2: [0; 1], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
+    *m = RunMerge { nruns: nruns as u32, rec: rec as u32, buf: buf as u32, heap_len: 0, emitted: 0, _pad: [nkey as u8, (nkey != 0 || own_protocol) as u8, var.is_some() as u8, vo[0], vo[1], (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, based: 0, state: 0, total: 0, last: 0, reader: 0 };
     let curs = own.add(hdr) as *mut RunCur;
     let tree = own.add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
     for r in 0..nruns {
@@ -207,9 +210,11 @@ unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16,
         if h < 0 {
             return Err(ERROR);
         }
-        *curs.add(r) = RunCur { handle: h as u32, len: 0, pos: 0, cap: buf as u32, off: (fixed + r * buf) as i64, big: 0 };
-        let alive = fill(ctx, own, m, &mut *curs.add(r))?;
+        *curs.add(r) = RunCur { handle: h as u32, len: 0, pos: 0, cap: buf as u32, off: (fixed + r * buf) as i64, big: 0, head: [0; 4] };
+        let c = &mut *curs.add(r);
+        let alive = fill(ctx, own, m, c)?;
         m.heap_len += alive as u32;
+        set_head(own, c, alive, cmp);
         *tree.add(r) = NONE;
     }
     for r in 0..nruns {
@@ -274,12 +279,7 @@ unsafe fn merge_pass(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, at_
             core::ptr::copy_nonoverlapping(row, out.add(olen), n);
             olen += n;
         }
-        c.pos += n as u32;
-        let alive = head_ready(m, own, c) || fill(ctx, own, m, c)?;
-        if !alive {
-            m.heap_len -= 1;
-        }
-        tree_replay(own, curs, tree, k, r as u32, cmp);
+        advance(ctx, own, m, cmp)?;
     }
     write(out, olen)?;
     Ok(idx)
@@ -288,7 +288,7 @@ unsafe fn merge_pass(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, at_
 /// # Safety
 /// `own` holds a merge `open` laid out (or one a suspend left in place).
 pub unsafe fn drain(ctx: *mut Ctx, own: *mut u8, key_of: KeyOf, emit_row: EmitRow) -> i64 {
-    let r = drain_rows(ctx, own, &|a, b| key_of(a).cmp(&key_of(b)), emit_row);
+    let r = drain_rows(ctx, own, Cmp::of(&|a, b| key_of(a).cmp(&key_of(b))), emit_row);
     if r != DONE {
         return r;
     }
@@ -301,10 +301,7 @@ pub unsafe fn drain(ctx: *mut Ctx, own: *mut u8, key_of: KeyOf, emit_row: EmitRo
 /// run is spent, `HOST_STOP` when `emit_row` said stop (the row consumed). # Safety — as `drain`.
 pub unsafe fn drain_words(ctx: *mut Ctx, own: *mut u8, emit_row: EmitRow) -> i64 {
     let nkey = key_words(&*(own as *const RunMerge));
-    drain_rows(ctx, own, &|a, b| cmp_words(nkey, a, b), emit_row)
-}
-pub unsafe fn drain_by(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: EmitRow) -> i64 {
-    drain_rows(ctx, own, cmp, emit_row)
+    drain_rows(ctx, own, Cmp::of(&|a, b| cmp_words(nkey, a, b)), emit_row)
 }
 unsafe fn drain_rows(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: EmitRow) -> i64 {
     let m = &mut *(own as *mut RunMerge);
@@ -321,31 +318,15 @@ unsafe fn drain_rows(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: EmitRo
         if m.emitted & 1023 == 1023 && crate::util::interrupted(ctx) {
             return CANCELLED;
         }
-        let r = *tree as usize;
-        let c = &mut *curs.add(r);
-        let n = rec_len(m, at(own, c, c.pos));
-        if n == 0 && var_off(m).is_some() {
-            return unsupported(UNSUPPORTED_SCRATCH); // D2217: a corrupt run that never advances (merge_pass's guard)
-        }
+        let c = &*curs.add(*tree as usize);
         let f = emit_row(ctx, at(own, c, c.pos));
         if f < 0 {
             return ERROR;
         }
         m.emitted += 1;
-        c.pos += n as u32;
-        // the run's next head, refilled when the buffer is spent; an exhausted run plays as +inf
-        let alive = if head_ready(m, own, c) {
-            true
-        } else {
-            match fill(ctx, own, m, c) {
-                Err(e) => return e,
-                Ok(alive) => alive,
-            }
-        };
-        if !alive {
-            m.heap_len -= 1;
+        if let Err(e) = advance(ctx, own, m, cmp) {
+            return e;
         }
-        tree_replay(own, curs, tree, nruns, r as u32, cmp);
         if f == HOST_STOP {
             if m._pad[1] != 0 {
                 return HOST_STOP;
@@ -358,6 +339,72 @@ unsafe fn drain_rows(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: EmitRo
         (*ctx).resume = gravity_abi::ctx::RESUME_NONE;
     }
     DONE
+}
+/// The next row of an emit's merge where it lies in its run's buffer (null past the last): the row handed out before is
+/// passed first, so a row stays in place until the next call. With `RunMerge::total` known the last row's run is read to
+/// its end at once, which moves nothing (no row lies behind it) and closes it.
+/// # Safety
+/// `own` holds a merge `open_by` / `open_var_in` / `open_slices` laid.
+pub(crate) unsafe fn next(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>) -> Result<*mut u8, i64> {
+    let m = &mut *(own as *mut RunMerge);
+    if m.kind != RUNMERGE_KIND {
+        return Err(unsupported(UNSUPPORTED_SCRATCH));
+    }
+    if m.state & HELD != 0 {
+        m.state &= !HELD;
+        advance(ctx, own, m, cmp)?;
+    }
+    if m.heap_len == 0 {
+        m.active = 0;
+        return Ok(core::ptr::null_mut());
+    }
+    // D2217, as `drain_rows`
+    if m.emitted & 1023 == 1023 && crate::util::interrupted(ctx) {
+        return Err(CANCELLED);
+    }
+    let (curs, tree) = parts(own, m);
+    let c = &*curs.add(*tree as usize);
+    let row = at(own, c, c.pos);
+    m.last = row as i64 - own as i64;
+    m.emitted += 1;
+    if m.emitted == m.total {
+        advance(ctx, own, m, cmp)?;
+        m.active = (m.heap_len != 0) as u8;
+    } else {
+        m.state |= HELD;
+    }
+    Ok(row)
+}
+/// The merge's cursors and its tree.
+unsafe fn parts(own: *mut u8, m: &RunMerge) -> (*mut RunCur, *mut u32) {
+    let curs = own.add(core::mem::size_of::<RunMerge>()) as *mut RunCur;
+    (curs, curs.add(m.nruns as usize) as *mut u32)
+}
+/// Past the winner: its run's next head, refilled when the buffer is spent (an exhausted run plays as +inf), its path
+/// played again.
+#[inline]
+unsafe fn advance(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, cmp: Cmp<'_>) -> Result<(), i64> {
+    let (curs, tree) = parts(own, m);
+    let r = *tree;
+    let c = &mut *curs.add(r as usize);
+    let n = rec_len(m, at(own, c, c.pos));
+    if n == 0 {
+        return Err(unsupported(UNSUPPORTED_SCRATCH)); // D2217: a corrupt run that never advances
+    }
+    c.pos += n as u32;
+    let alive = head_ready(m, own, c) || fill(ctx, own, m, c)?;
+    m.heap_len -= !alive as u32;
+    set_head(own, c, alive, cmp);
+    tree_replay(own, curs, tree, m.nruns as usize, r, cmp);
+    Ok(())
+}
+#[inline]
+unsafe fn set_head(own: *mut u8, c: &mut RunCur, alive: bool, cmp: Cmp<'_>) {
+    c.head = match cmp.head {
+        _ if !alive => [u64::MAX; 4],
+        Some(f) => f(at(own, c, c.pos)),
+        None => [0; 4],
+    };
 }
 /// The head record is whole in the buffer (a variable record's length word first, then its bytes).
 unsafe fn head_ready(m: &RunMerge, own: *mut u8, c: &RunCur) -> bool {
@@ -377,7 +424,7 @@ unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) ->
     let mut need = if tail >= rec { rec.max(rec_len(m, at(own, c, 0))) } else { rec };
     while (c.len as usize) < need {
         if need > c.cap as usize {
-            grow(ctx, own, m, c, need)?;
+            grow(ctx, own, c, need)?;
         }
         // handle | offset (32 bits) | cap (16 bits): a fill reads at most 64 kB, the loop tops the buffer up
         let cap = (c.cap - c.len).min(0xffff) as i64;
@@ -408,7 +455,7 @@ unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) ->
 /// D1327: a run's buffer grown to hold a record of `need` bytes (PG lets one tuple pass work_mem): a buffer drawn past
 /// the region (`SPILL_MERGE_BIG`, held until the statement's end), the unread bytes moved into it.
 #[cold]
-unsafe fn grow(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur, need: usize) -> Result<(), i64> {
+unsafe fn grow(ctx: *mut Ctx, own: *mut u8, c: &mut RunCur, need: usize) -> Result<(), i64> {
     let cap = need.next_power_of_two().max(2 * c.cap as usize);
     if cap > u32::MAX as usize {
         return Err(unsupported(UNSUPPORTED_SCRATCH));
@@ -420,7 +467,6 @@ unsafe fn grow(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur, ne
     }
     core::ptr::copy_nonoverlapping(at(own, c, 0), p, c.len as usize);
     (c.big, c.off, c.cap) = (p as u64, p as i64 - own as i64, cap as u32);
-    m.big_seen = 1;
     Ok(())
 }
 /// D1327: a fill into a big buffer: the fills based at it for the one read, then at the region again.
@@ -441,11 +487,17 @@ const NONE: u32 = u32::MAX;
 #[inline(always)]
 unsafe fn less(own: *mut u8, curs: *mut RunCur, a: u32, b: u32, cmp: Cmp<'_>) -> bool {
     let (ca, cb) = (&*curs.add(a as usize), &*curs.add(b as usize));
+    // bounded("small-fixed: the head's four words")
+    for i in 0..4 {
+        if ca.head[i] != cb.head[i] {
+            return ca.head[i] < cb.head[i];
+        }
+    }
     match (ca.len == 0, cb.len == 0) {
         (true, true) => a < b,
         (true, false) => false,
         (false, true) => true,
-        (false, false) => match cmp(at(own, ca, ca.pos), at(own, cb, cb.pos)) {
+        (false, false) => match (cmp.by)(at(own, ca, ca.pos), at(own, cb, cb.pos)) {
             core::cmp::Ordering::Less => true,
             core::cmp::Ordering::Greater => false,
             core::cmp::Ordering::Equal => a < b,

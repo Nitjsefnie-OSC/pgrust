@@ -27,8 +27,6 @@ mod t_agg_m6_agg_home;
 mod t_agg_merge_runs;
 #[path = "agg_v4_m1.rs"]
 mod t_agg_v4_m1;
-#[path = "core_d1328_stash_room.rs"]
-mod t_core_d1328_stash_room;
 #[path = "core_d1340_table_lane.rs"]
 mod t_core_d1340_table_lane;
 #[path = "core_d1392_image_arena.rs"]

@@ -1,7 +1,7 @@
 //! The row sort's raw half (ops/sort/rowsort.rs keeps the sort spec, the emit table's words and flags, the row
-//! comparator's layout, the hosted comparator's cache and the stash and want state): the sort entries over a worker's
+//! comparator's layout, the hosted comparator's cache and the want state): the sort entries over a worker's
 //! run (open, full, last, adopt, the var and big runs' puts), the run reader (begin, next, total, stop, the spool),
-//! the row and image compares and the stash. Moved unchanged from rowsort.rs (rule R6: the family's unsafe code lives
+//! the row and image compares. Moved unchanged from rowsort.rs (rule R6: the family's unsafe code lives
 //! in raw); rowsort.rs re-exports them under their old paths.
 use crate::host_abi::*;
 use gravity_fn::typesem::keysem::call;
@@ -10,7 +10,7 @@ use gravity_abi::status::CANCELLED;
 use crate::table::emit::{Road, Work};
 
 use super::super::polled::{Poll, Stopped};
-use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, SortSpec, VarShape, BIG, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, STASH, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
+use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, SortSpec, VarShape, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
 
 /// The run row comparator of a table: the key words, then a fixed image's bytes or a variable image's tail (the equal-short-key shortcut, the bytes under a bytes-ordered collation, `varstr_cmp` through the collation once per tie).
 #[derive(Clone, Copy)]
@@ -828,6 +828,30 @@ impl RowCmp {
         (k < ROWCMP_KEYS && len == VAR_WIDTH as usize && self.coll[k] == 0 && (self.hosted | self.bpchar) >> k & 1 == 0).then_some((off, desc))
     }
 
+    /// `row`'s first sort words, a merge's match by them alone (`runmerge::Cmp::head`): key 0's flags and word, then key
+    /// 1's where key 0 is its word, or the next 16 bytes of a text ordered by its bytes. Where they tie, `cmp` decides.
+    /// # Safety
+    /// `row` is a run row of the table.
+    pub(crate) unsafe fn lead(&self, row: *const u8) -> [u64; 4] {
+        let w = row as *const u64;
+        if self.nkey == 0 {
+            return [0; 4];
+        }
+        let (f0, w0) = (*w, *w.add(1));
+        if !self.has_image(0) {
+            return if self.nkey > 1 { [f0, w0, *w.add(2), *w.add(3)] } else { [f0, w0, 0, 0] };
+        }
+        let Some((off, desc)) = self.bytes_key(0).filter(|_| f0 == 1) else { return [f0, w0, 0, 0] };
+        let (b, mut next) = (var_payload(row.add(off)), [0u8; 16]);
+        if b.len() > 8 {
+            let n = b.len().min(24) - 8;
+            next[..n].copy_from_slice(&b[8..8 + n]);
+        }
+        let next = u128::from_be_bytes(next);
+        let next = if desc { !next } else { next };
+        [f0, w0, (next >> 64) as u64, next as u64]
+    }
+
     /// `cmp` from key `k0` on (the keys before it tie: a head's key 0, a packed word's).
     pub(crate) unsafe fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
         for k in k0..self.nkey.min(ROWCMP_KEYS) {
@@ -985,53 +1009,6 @@ pub(super) unsafe fn var_payload(slot: *const u8) -> &'static [u8] {
     let off = (slot.add(4) as *const u32).read_unaligned() as usize;
     core::slice::from_raw_parts(slot.add(off + 4), size - 4)
 }
-fn stash_bytes(row_bytes: usize) -> usize {
-    8 + row_bytes.next_multiple_of(8)
-}
-pub(crate) unsafe fn stash_of(own: *mut u8) -> *mut u8 {
-    let m = &*(own as *const runmerge::RunMerge);
-    let n = m.nruns as usize;
-    own.add(runmerge::fixed_bytes(n) + n * m.buf as usize)
-}
-/// The winner copied whole into the stash: `rb` bytes, or a var record's length word at `rec_off` when `rb` is 0.
-/// D1328: never past the stash's room (a record wider than it is a layout bug, raised by name, never a write past the region).
-pub(crate) unsafe fn stash_row(_ctx: *mut Ctx, row: *const u8) -> i64 {
-    let (dst, rb, rec_off, room) = STASH.with(|c| c.get());
-    let n = if rb == 0 { (row.add(rec_off) as *const u32).read_unaligned() as usize } else { rb };
-    if n > room {
-        return stash_overflow(n, room);
-    }
-    core::ptr::copy_nonoverlapping(row, dst, n);
-    HOST_STOP
-}
-#[cold]
-fn stash_overflow(n: usize, room: usize) -> i64 {
-    bare(&format!("Bug: a sort merge's emit stash of {room} bytes under a record of {n} (D1328)")) // alloc: Cold
-}
-/// D1327: `stash_row` once a run's buffer grew past the region (`runmerge::grow`): a record longer than the region's stash
-/// goes to the big stash (drawn as the big buffers, held until the statement's end, grown as needed).
-#[cold]
-unsafe fn stash_big(ctx: *mut Ctx, row: *const u8) -> i64 {
-    let (dst, _, rec_off, room) = STASH.with(|c| c.get());
-    let (_, mut big, mut cap, _, own) = BIG.with(|c| c.get());
-    let n = (row.add(rec_off) as *const u32).read_unaligned() as usize;
-    if n <= room {
-        core::ptr::copy_nonoverlapping(row, dst, n);
-        BIG.with(|c| c.set((room, big, cap, false, own)));
-        return HOST_STOP;
-    }
-    if n > cap {
-        cap = n.next_power_of_two();
-        let w = [own as u64, cap as u64];
-        big = spill(ctx, gravity_abi::program::SPILL_MERGE_BIG, w.as_ptr() as i64) as *mut u8;
-        if big.is_null() {
-            return ERROR;
-        }
-    }
-    core::ptr::copy_nonoverlapping(row, big, n);
-    BIG.with(|c| c.set((room, big, cap, true, own)));
-    HOST_STOP
-}
 pub(crate) unsafe fn point_images(row: *mut u8, tbl: *const u32) {
     let (_, nkey, natts, _) = tbl_shape(tbl);
     let (dv, dn) = (8 * nkey, 8 * nkey + 8 * natts);
@@ -1054,7 +1031,7 @@ pub(crate) unsafe fn point_images(row: *mut u8, tbl: *const u32) {
     }
 }
 crate::contract::host! {
-    /// The emit's open: `SORT_MODE_MEM` (the sealed run read in place), `SORT_MODE_MERGE` (the merge laid behind the stash on a fresh call, continued on a resume), `DONE` with nothing to send (an empty run is never sealed), `< 0` an error.
+    /// The emit's open: `SORT_MODE_MEM` (the sealed run read in place), `SORT_MODE_MERGE` (the merge laid on a fresh call, continued on a resume), `DONE` with nothing to send (an empty run is never sealed), `< 0` an error.
     pub unsafe fn sort_begin(ctx: *mut Ctx, tbl: *const u32) -> i64 {
         guard!(ERROR, begin_in(ctx, partial(ctx), tbl, 0))
     }
@@ -1133,7 +1110,7 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                 e => return e,
             }
         }
-        let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
+        let (row_bytes, nkey, _, _) = tbl_shape(tbl);
         let resumes_mem = word != RESUME_NONE && resume::position(word) & MERGING == 0;
         if word == RESUME_NONE && sealed(own, row_bytes) || resumes_mem {
             return SORT_MODE_MEM;
@@ -1156,40 +1133,18 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                 Some(m) => m.region as usize,
                 None => SortRun::region_bytes(own, row_bytes as u32),
             };
+            // D1293: the open's tree compares the runs' heads; a failed one raises here (`next_in` clears `CMP_ERR` before
+            // its merge, so the open's failure was lost and the first rows came out misordered)
+            CMP_ERR.with(|c| c.set(false));
+            let rc = RowCmp::of(tbl);
+            let cmp = runmerge::Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) };
             let opened = match var_shape(tbl) {
-                None => {
-                    let sb = stash_bytes(row_bytes);
-                    if usable < sb {
-                        return bare("a sort region smaller than its row stash");
-                    }
-                    let cmp = |a: *const u8, b: *const u8| cmp_rows(nkey / 2, spec, a, b);
-                    runmerge::open_by(ctx, own, usable - sb, row_bytes, nkey as u16, true, stream, &cmp)
-                }
-                Some(v) => {
-                    // the stash holds one record: a run buffer's worth, the merge laid over the rest
-                    let nruns = match spill(ctx, SPILL_RUNS, stream as i64) {
-                        n if n < 0 => return n,
-                        n => n as usize,
-                    };
-                    // D1327: the stash as wide as a run's buffer at the merge's fan-in (the runs past it merged in passes)
-                    let n = runmerge::var_emit_fan_in(usable, row_bytes, nruns);
-                    let fixed = runmerge::fixed_bytes(n);
-                    if usable < fixed + 16 + 8 * (n + 1) {
-                        return unsupported(UNSUPPORTED_SCRATCH);
-                    }
-                    let sb = runmerge::var_stash_bytes(usable, n);
-                    let rc = RowCmp::of(tbl);
-                    let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
-                    // D1293: the open's tree compares the runs' heads; a failed one raises here (`next_in` clears
-                    // `CMP_ERR` before its drain, so the open's failure was lost and the first rows came out misordered)
-                    CMP_ERR.with(|c| c.set(false));
-                    let opened = runmerge::open_var_in(ctx, own, usable - sb, row_bytes, v.rec_off as u16, stream, &cmp);
-                    if CMP_ERR.with(|c| c.get()) {
-                        return cmp_failed("a sort merge compare failed");
-                    }
-                    opened
-                }
+                None => runmerge::open_by(ctx, own, usable, row_bytes, nkey as u16, true, stream, cmp),
+                Some(v) => runmerge::open_var_in(ctx, own, usable, row_bytes, v.rec_off as u16, stream, cmp),
             };
+            if CMP_ERR.with(|c| c.get()) {
+                return cmp_failed("a sort merge compare failed");
+            }
             match opened {
                 Err(e) => return e,
                 Ok(false) => return DONE, // nothing to send and no flush: an embedded inner's open would push its OWNER's out rows and drop the receiver's stop (D1339 row B S1)
@@ -1197,7 +1152,10 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
             }
             let m = &mut *(own as *mut runmerge::RunMerge);
             (m.region, m.active, m.tag, m.reader) = (usable.min(u32::MAX as usize) as u32, 1, runmerge::EMIT_TAG, reader);
-            *(stash_of(own) as *mut u64) = 0;
+            m.total = match spill(ctx, SPILL_RUN_ROWS, stream as i64) {
+                n if n < 0 => return n,
+                n => n as u64,
+            };
         } else if resume::position(word) & MERGING == 0 {
             return bare("a sort resumed outside its merge");
         }
@@ -1329,13 +1287,13 @@ pub unsafe fn spool_view_slice(ctx: *mut Ctx, k: u64, tbl: *const u32, lo: u64, 
 }
 /// D3190 (merge.cosplit over a put outer): `begin_in`'s fresh merge for one co-split claim, over `area` (`usable` bytes this
 /// owner drew, sized for every run's buffer in one merge: no pass) in place of the consumed region every worker reads:
-/// the merge of the `nruns` slices `open(r)` opens (`SPILL_RUN_SLICE`, run r's rows of the claim's key range), the fills
+/// the merge of the `nruns` slices `open(r)` opens (`SPILL_RUN_SLICE`, run r's rows of the claim's key range), `rows` rows in all, the fills
 /// based at the area. A merge this owner's earlier claim left in flight over the area is given up first. `SORT_MODE_MERGE`
 /// (`next_slices` drains it), `DONE` when every slice is empty, a status below zero else.
 /// # Safety
 /// `area` is `usable` bytes this owner holds for the statement; `tbl` the run's table.
-pub unsafe fn begin_slices(ctx: *mut Ctx, area: *mut u8, usable: usize, tbl: *const u32, nruns: usize, open: &dyn Fn(usize) -> i64) -> i64 {
-    let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
+pub unsafe fn begin_slices(ctx: *mut Ctx, area: *mut u8, usable: usize, tbl: *const u32, nruns: usize, rows: u64, open: &dyn Fn(usize) -> i64) -> i64 {
+    let (row_bytes, nkey, _, _) = tbl_shape(tbl);
     if spill(ctx, SPILL_RUN_BASE, area as i64) < 0 {
         return ERROR;
     }
@@ -1347,31 +1305,14 @@ pub unsafe fn begin_slices(ctx: *mut Ctx, area: *mut u8, usable: usize, tbl: *co
             }
         }
     }
-    let opened = match var_shape(tbl) {
-        None => {
-            let sb = stash_bytes(row_bytes);
-            if usable < sb {
-                return bare("a co-split merge area smaller than its row stash");
-            }
-            let cmp = |a: *const u8, b: *const u8| cmp_rows(nkey / 2, spec, a, b);
-            runmerge::open_slices(ctx, area, usable - sb, row_bytes, nkey as u16, None, nruns, open, &cmp)
-        }
-        Some(v) => {
-            // the stash as wide as a run's buffer (`begin_in`'s var layout at a fan-in of every run)
-            if runmerge::var_emit_fan_in(usable, row_bytes, nruns) < nruns {
-                return unsupported(UNSUPPORTED_SCRATCH);
-            }
-            let sb = runmerge::var_stash_bytes(usable, nruns);
-            let rc = RowCmp::of(tbl);
-            let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
-            CMP_ERR.with(|c| c.set(false));
-            let opened = runmerge::open_slices(ctx, area, usable - sb, row_bytes, 0, Some(v.rec_off as u16), nruns, open, &cmp);
-            if CMP_ERR.with(|c| c.get()) {
-                return cmp_failed("a sort merge compare failed");
-            }
-            opened
-        }
-    };
+    CMP_ERR.with(|c| c.set(false));
+    let rc = RowCmp::of(tbl);
+    let cmp = runmerge::Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) };
+    let var = var_shape(tbl).map(|v| v.rec_off as u16);
+    let opened = runmerge::open_slices(ctx, area, usable, row_bytes, if var.is_some() { 0 } else { nkey as u16 }, var, nruns, open, cmp);
+    if CMP_ERR.with(|c| c.get()) {
+        return cmp_failed("a sort merge compare failed");
+    }
     match opened {
         Err(e) => return e,
         Ok(false) => return DONE,
@@ -1379,11 +1320,11 @@ pub unsafe fn begin_slices(ctx: *mut Ctx, area: *mut u8, usable: usize, tbl: *co
     }
     let m = &mut *(area as *mut runmerge::RunMerge);
     (m.region, m.active, m.tag, m.reader) = (usable.min(u32::MAX as usize) as u32, 1, runmerge::EMIT_TAG, reader_of(ctx, tbl));
-    *(stash_of(area) as *mut u64) = 0;
+    m.total = rows;
     SORT_MODE_MERGE
 }
 /// D3190: the bytes `begin_slices` lays a merge of `nruns` slices of `tbl`'s runs over: every run's buffer `SLICE_BUF`
-/// bytes (at least its least buffer, whole rows of a fixed run), the stash beside them (a var run's as wide as a buffer).
+/// bytes (at least its least buffer, whole rows of a fixed run).
 /// # Safety
 /// `tbl` is a sort run's table.
 pub unsafe fn slices_area_bytes(tbl: *const u32, nruns: usize) -> usize {
@@ -1391,7 +1332,7 @@ pub unsafe fn slices_area_bytes(tbl: *const u32, nruns: usize) -> usize {
     let var = var_shape(tbl).is_some();
     let unit = if var { 8 } else { row_bytes.max(8) };
     let buf = SLICE_BUF.max(runmerge::min_buf(row_bytes, var)).next_multiple_of(unit);
-    runmerge::fixed_bytes(nruns) + (nruns + 1) * buf + stash_bytes(row_bytes) + 64
+    runmerge::fixed_bytes(nruns) + nruns * buf + 64
 }
 /// D3190: a co-split claim's merge buffer per run (`slices_area_bytes`): a fill reads at most 64 kB, a slice's reader
 /// decodes the run's blocks as it fills.
@@ -1404,7 +1345,7 @@ pub unsafe fn next_slices(ctx: *mut Ctx, area: *mut u8, tbl: *const u32, i: u64,
     next_in(ctx, area, tbl, SORT_MODE_MERGE as u64, i, stream)
 }
 crate::contract::host! {
-    /// The next sorted row (its image datums pointed inside it), null at the end, a status below zero as the word: `SORT_MODE_MEM` reads row `i` of the sealed run, `SORT_MODE_MERGE` pulls the merge's winner into the stash (the held row first).
+    /// The next sorted row (its image datums pointed inside it), null at the end, a status below zero as the word: `SORT_MODE_MEM` reads row `i` of the sealed run, `SORT_MODE_MERGE` reads the merge's next winner where it lies in its run's buffer (the held row first).
     pub unsafe fn sort_next(ctx: *mut Ctx, tbl: *const u32, mode: u64, i: u64) -> *const u8 {
         guard!(ERROR as *const u8, next_in(ctx, partial(ctx), tbl, mode, i, 0))
     }
@@ -1440,7 +1381,6 @@ crate::contract::host! {
 }
 pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode: u64, i: u64, stream: u64) -> *const u8 {
     {
-        let row_bytes = *tbl as usize;
         let row = if mode as i64 == SORT_MODE_MEM {
             let run = &*(own as *const SortRun);
             if i >= run.len as u64 {
@@ -1448,65 +1388,31 @@ pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode:
             }
             run.row(i as usize) as *mut u8
         } else {
-            let hold = stash_of(own) as *mut u64;
-            let stash = (hold as *mut u8).add(8);
-            let m = &*(own as *const runmerge::RunMerge);
+            let m = &mut *(own as *mut runmerge::RunMerge);
             // D1301: a stop inside row `i` (a write's recheck, an expanding step's offset) re-reads row `i` on its resume,
-            // as SORT_MODE_MEM re-reads it by index: the merge's last row, still in the stash, never the next winner
+            // as SORT_MODE_MEM re-reads it by index: the merge's last row, still in its run's buffer, never the next winner
             debug_assert!(i <= m.emitted && i + 1 >= m.emitted, "a sort merge's emit asked for row {i} after {} rows", m.emitted);
-            if *hold != 0 || (m.emitted != 0 && i + 1 == m.emitted) {
-                *hold = 0;
-                return if m.big_last != 0 { m.big_stash as *const u8 } else { stash };
+            if m.state & runmerge::HOLD != 0 || (m.emitted != 0 && i + 1 == m.emitted) {
+                m.state &= !runmerge::HOLD;
+                return own.offset(m.last as isize);
             }
             // the table read once a merge, not once a row: `lay` zeroed the place, another table's reading is made again
             let held = own.add(runmerge::fixed_bytes(m.nruns as usize) - size_of::<runmerge::EmitCmp>()) as *mut runmerge::EmitCmp;
-            if core::ptr::addr_of!((*held).tbl).read_unaligned() != tbl as u64 {
-                held.write_unaligned(runmerge::EmitCmp { tbl: tbl as u64, var: var_shape(tbl), cmp: RowCmp::of(tbl) });
+            if core::ptr::addr_of!((*held).tbl).read() != tbl as u64 {
+                held.write(runmerge::EmitCmp { tbl: tbl as u64, cmp: RowCmp::of(tbl) });
             }
-            let (var, rc) = (core::ptr::addr_of!((*held).var).read_unaligned(), core::ptr::addr_of!((*held).cmp).read_unaligned());
-            let m = &*(own as *const runmerge::RunMerge);
-            let room = (own as usize + m.region as usize).saturating_sub(stash as usize);
-            STASH.with(|c| c.set((stash, if var.is_some() { 0 } else { row_bytes }, var.map_or(0, |v| v.rec_off), room)));
-            let big = {
-                // D1327: a run's buffer wider than the stash (a merge after passes lays fewer runs than the fan-in the stash
-                // was cut for) holds records the stash cannot: the big stash takes them, as it takes a grown buffer's
-                let big = m.big_seen != 0 || (var.is_some() && m.buf as usize > room);
-                if big {
-                    BIG.with(|c| c.set((room, m.big_stash as *mut u8, m.big_cap as usize, false, own as usize)));
-                }
-                big
-            };
+            let rc = &(*held).cmp;
             CMP_ERR.with(|c| c.set(false));
-            let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
             // the merge's fills declare their place: one call a buffer, none a row
-            (*(own as *mut runmerge::RunMerge)).based = (stream != 0) as u8;
-            let r = runmerge::drain_by(ctx, own, &cmp, if big { stash_big } else { stash_row });
+            m.based = (stream != 0) as u8;
+            let row = super::runmerge::next(ctx, own, runmerge::Cmp { by: &|a, b| rc.cmp(a, b), head: Some(&|a| rc.lead(a)) });
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort merge compare failed") as *const u8;
             }
-            match r {
-                HOST_STOP => {
-                    // the emit stops at `sort_total` rows: the merge's last row ends its reader
-                    let m = &mut *(own as *mut runmerge::RunMerge);
-                    if m.heap_len == 0 {
-                        m.active = 0;
-                    }
-                    if big {
-                        let (_, p, cap, last, _) = BIG.with(|c| c.get());
-                        (m.big_stash, m.big_cap, m.big_last) = (p as u64, cap as u32, last as u8);
-                        if last {
-                            let row = p;
-                            point_images(row, tbl);
-                            return row;
-                        }
-                    }
-                    stash
-                }
-                DONE => {
-                    (*(own as *mut runmerge::RunMerge)).active = 0;
-                    return core::ptr::null();
-                }
-                e => return (if e < 0 { e } else { ERROR }) as *const u8,
+            match row {
+                Ok(p) if p.is_null() => return p,
+                Ok(p) => p,
+                Err(e) => return (if e < 0 { e } else { ERROR }) as *const u8,
             }
         };
         point_images(row, tbl);
@@ -1530,9 +1436,9 @@ unsafe fn stop_in(ctx: *mut Ctx, own: *mut u8, mode: u64, next: u64, hold: u64) 
         if mode as i64 == SORT_MODE_MEM {
             (*ctx).resume = resume::word(resume::EMIT, next - hold);
         } else {
-            let emitted = (*(own as *const runmerge::RunMerge)).emitted;
-            *(stash_of(own) as *mut u64) = hold;
-            (*ctx).resume = resume::word(resume::EMIT, MERGING | (emitted & (MERGING - 1)));
+            let m = &mut *(own as *mut runmerge::RunMerge);
+            m.state = m.state & !runmerge::HOLD | if hold != 0 { runmerge::HOLD } else { 0 };
+            (*ctx).resume = resume::word(resume::EMIT, MERGING | (m.emitted & (MERGING - 1)));
         }
         util::stopped(ctx)
     }

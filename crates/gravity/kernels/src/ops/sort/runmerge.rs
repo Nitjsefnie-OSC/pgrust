@@ -2,13 +2,18 @@
 //! kernel's own region.
 use gravity_abi::limits::{MAXORDER, SORT_VAR_MIN_BUF};
 
-pub use super::raw::runmerge::{drain, drain_by, drain_words, open, open_by, open_slices, open_var_by, open_var_in, open_words, open_words_in, EmitRow, KeyOf};
+pub use super::raw::runmerge::{drain, drain_words, open, open_by, open_slices, open_var_by, open_var_in, open_words, open_words_in, EmitRow, KeyOf};
 
 /// Bit 47 of an `EMIT` position: the merge is in flight (its state is in the region).
 pub const MERGING: u64 = 1 << 47;
 pub const RUNMERGE_KIND: u8 = 4;
 /// `RunMerge.tag` of a merge a sort emit laid (host_abi `begin_in`): its `region` and `active` are set.
 pub const EMIT_TAG: u8 = 0xa7;
+
+/// `RunMerge::state`: the winner was handed out and is still its run's head, the next call moves past it.
+pub(crate) const HELD: u8 = 1;
+/// `RunMerge::state`: the row last handed out was not stored, the resume hands it out again.
+pub(crate) const HOLD: u8 = 2;
 
 #[repr(C)]
 pub struct RunMerge {
@@ -26,15 +31,12 @@ pub struct RunMerge {
     pub tag: u8,
     /// The emit reads a stream not the pipeline's own: each fill declares its place first (`fill`).
     pub(crate) based: u8,
-    pub(crate) _pad2: [u8; 1],
-    /// D1327: the emit's stash for a record longer than the region's stash (host_abi `stash_big`), held until the
-    /// statement's end: its address, its bytes, and whether the last row stashed is in it.
-    pub big_stash: u64,
-    pub big_cap: u32,
-    pub big_last: u8,
-    /// D1327: a run's buffer grew past the region (`grow`): the emit's stash checks each record's length.
-    pub big_seen: u8,
-    pub(crate) _pad3: [u8; 2],
+    /// `HELD`, `HOLD`.
+    pub(crate) state: u8,
+    /// The rows an emit's reader reads (0: not known), so the merge ends with the last of them.
+    pub(crate) total: u64,
+    /// Where the row last handed out lies, from the region's base.
+    pub(crate) last: i64,
     /// F3 (b): the reader whose emit laid the merge (host_abi `begin_in`), so that reader's next open knows a merge it
     /// left in flight as its own.
     pub reader: u64,
@@ -44,7 +46,6 @@ pub struct RunMerge {
 /// (`lay` leaves `tbl` 0) and read at every later one of the same table.
 pub(crate) struct EmitCmp {
     pub(crate) tbl: u64,
-    pub(crate) var: Option<super::rowsort::VarShape>,
     pub(crate) cmp: super::rowsort::RowCmp,
 }
 
@@ -60,28 +61,26 @@ pub struct RunCur {
     pub(crate) off: i64,
     /// D1327: a big buffer's address (0: the buffer is the region's)
     pub(crate) big: u64,
+    /// The head row's leading sort words (`Cmp::head`), all ones once the run is over: most matches read them alone.
+    pub(crate) head: [u64; 4],
 }
 
-pub type Cmp<'a> = &'a dyn Fn(*const u8, *const u8) -> core::cmp::Ordering;
+/// The rows' order, and (`head`) four words of a row that order it as far as they differ: no word of one all ones.
+#[derive(Clone, Copy)]
+pub struct Cmp<'a> {
+    pub by: &'a dyn Fn(*const u8, *const u8) -> core::cmp::Ordering,
+    pub head: Option<&'a dyn Fn(*const u8) -> [u64; 4]>,
+}
+
+impl<'a> Cmp<'a> {
+    pub fn of(by: &'a dyn Fn(*const u8, *const u8) -> core::cmp::Ordering) -> Cmp<'a> {
+        Cmp { by, head: None }
+    }
+}
 
 /// The merge's fixed bytes over `nruns` runs: the header, the cursors, the tree.
 pub fn fixed_bytes(nruns: usize) -> usize {
     core::mem::size_of::<RunMerge>() + nruns * core::mem::size_of::<RunCur>() + ((nruns * 4 + 7) & !7) + core::mem::size_of::<EmitCmp>()
-}
-
-/// A var sort emit's stash over a `usable`-byte region merging `nruns` runs (host_abi `begin_in`): the hold word, a run
-/// buffer's width, and 8 bytes for the buffers' floor to 8. D1328: without them `lay`'s buffer came out 8 bytes wider than
-/// the stash's room in 1.4 % of layouts, and a record that long overran the region's end.
-pub fn var_stash_bytes(usable: usize, nruns: usize) -> usize {
-    16 + (usable - fixed_bytes(nruns) - 8) / (nruns + 1) / 8 * 8
-}
-
-/// D1328: the var merge `open_var_in` lays over `usable - sb` of a `usable`-byte region: (a run's buffer, the stash's room
-/// behind the buffers and the hold word, `host_abi::stash_of`). A record fits the stash when the buffer does not pass it.
-pub fn var_stash_room(usable: usize, nruns: usize, sb: usize) -> (usize, usize) {
-    let fixed = fixed_bytes(nruns);
-    let buf = (usable - sb).saturating_sub(fixed) / nruns / 8 * 8;
-    (buf, usable.saturating_sub(fixed + nruns * buf + 8))
 }
 
 /// The merge's key words (`open_words`), low byte then high: a sort by up to PostgreSQL's 1664 columns (RUNS-27).
@@ -96,7 +95,7 @@ pub(crate) fn min_buf(rec: usize, var: bool) -> usize {
 }
 
 /// D1327: the most runs one merge over `usable` bytes reads, each buffer at least `min` bytes, `out` bytes kept beside
-/// them (a pass's output buffer, an emit's stash); at least 2, at most `nruns` and `MAXORDER` (D1494).
+/// them (a pass's output buffer); at least 2, at most `nruns` and `MAXORDER` (D1494).
 pub fn fan_in(usable: usize, min: usize, out: usize, nruns: usize) -> usize {
     let fits = |n: usize| usable >= fixed_bytes(n) + n * min + out;
     let mut n = 2;
@@ -104,16 +103,6 @@ pub fn fan_in(usable: usize, min: usize, out: usize, nruns: usize) -> usize {
         n += 1;
     }
     n.min(nruns)
-}
-
-/// D1327: the fan-in `begin_in`'s var emit lays its stash for (its runs beside a stash as wide as a run's buffer).
-pub fn var_emit_fan_in(usable: usize, rec: usize, nruns: usize) -> usize {
-    let min = min_buf(rec, true);
-    let fits = |n: usize| usable >= fixed_bytes(n) + 8 + (n + 1) * min;
-    if nruns <= MAXORDER && fits(nruns) {
-        return nruns;
-    }
-    fan_in(usable, min, 8 + min, nruns)
 }
 
 /// D2572: the runs a pass of `n` merges away: `n - last` when one pass can end the merge (its groups of `fan` leave at
@@ -197,7 +186,7 @@ mod key_words_tests {
     #[test]
     fn key_words_past_a_byte_round_trip() {
         for nkey in [0u16, 2, 254, 256, 282, 3328] {
-            let m = RunMerge { nruns: 1, rec: 8, buf: 8, heap_len: 0, emitted: 0, _pad: [nkey as u8, 1, 0, 0, 0, (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, based: 0, _pad2: [0; 1], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
+            let m = RunMerge { nruns: 1, rec: 8, buf: 8, heap_len: 0, emitted: 0, _pad: [nkey as u8, 1, 0, 0, 0, (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, based: 0, state: 0, total: 0, last: 0, reader: 0 };
             assert_eq!(key_words(&m), nkey as usize);
         }
     }

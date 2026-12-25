@@ -694,6 +694,17 @@ fn text_any<'m>(mcx: Mcx<'m>, scalar: Node<'m>, array: Node<'m>) -> Node<'m> {
     Node::mk(mcx, types_nodes::primnodes::ScalarArrayOpExpr { opno: 98, opfuncid: 67, hashfuncid: 0, negfuncid: 0, useOr: true, inputcollid: C_COLLATION, args: NodeList::from_slice(mcx, &[scalar, array]).unwrap(), location: -1 }).unwrap()
 }
 
+/// `scalar IN (elems)`, or `NOT IN` (`<> ALL`, textne 531 / 157), over a constant text[] in the "C" collation.
+fn text_in<'m>(mcx: Mcx<'m>, not: bool, scalar: Node<'m>, elems: &[Option<&str>]) -> Node<'m> {
+    let word = |s: &str| Datum::from_usize(varlena::cstring_to_text(mcx, s).unwrap().leak().as_ptr() as usize);
+    let values: Vec<Datum> = elems.iter().map(|e| e.map_or(Datum::null(), word)).collect();
+    let nulls: Vec<bool> = elems.iter().map(|e| e.is_none()).collect();
+    let img = arrayfuncs::construct_md_array(mcx, &values, Some(&nulls), 1, &[elems.len() as i32], &[1], TEXTOID, -1, false, b'i').unwrap();
+    let array = Node::mk_const(mcx, 1009, -1, C_COLLATION, -1, Datum::from_usize(img.leak().as_ptr() as usize), false, false).unwrap();
+    let (opno, opfuncid) = if not { (531, 157) } else { (98, 67) };
+    Node::mk(mcx, types_nodes::primnodes::ScalarArrayOpExpr { opno, opfuncid, hashfuncid: 0, negfuncid: 0, useOr: !not, inputcollid: C_COLLATION, args: NodeList::from_slice(mcx, &[scalar, array]).unwrap(), location: -1 }).unwrap()
+}
+
 fn case_test_of(mcx: Mcx<'_>, typ: Oid) -> Node<'_> {
     Node::mk(mcx, types_nodes::primnodes::CaseTestExpr { typeId: typ, typeMod: -1, collation: 0 }).unwrap()
 }
@@ -1385,6 +1396,12 @@ fn cases() -> Vec<Case> {
                 }
             }
         }
+        for (l, list) in [&[Some(""), Some("hello"), Some("hello world")][..], &[Some("b"), Some("a")], &[Some("ab"), None], &[None, None], &[Some("a")]].into_iter().enumerate() {
+            for (not, short) in [(false, false), (false, true), (true, false), (true, true)] {
+                let a = a.clone();
+                v.push(one(format!("text in [{i}] list {l} not={not} short={short}"), move |m| text_in(m, not, text_const(m, &a, short), list)));
+            }
+        }
         for short in [false, true] {
             for (label, f, rt) in [("textlen", 1257u32, INT4OID), ("upper", 871, TEXTOID)] {
                 let a = a.clone();
@@ -1393,6 +1410,9 @@ fn cases() -> Vec<Case> {
             let a = a.clone();
             v.push(one(format!("textlike %l% [{i}] short={short}"), move |m| opexpr(m, 850, BOOLOID, C_COLLATION, &[text_const(m, &a, short), text_const(m, "%l%", false)])));
         }
+    }
+    for not in [false, true] {
+        v.push(one(format!("text in: NULL scalar not={not}"), move |m| text_in(m, not, konst(m, TEXTOID, -1, false, None), &[Some("a"), Some("b")])));
     }
     // --- by-reference types through the shims and the function manager: literals through the
     // input functions, every pair of a pool through the family's functions ---

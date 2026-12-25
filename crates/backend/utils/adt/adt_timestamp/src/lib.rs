@@ -1659,7 +1659,8 @@ pub fn timeofday_into(buf: &mut [u8; TIMEOFDAY_BUF]) -> usize {
     let mut part1 = [0u8; 128];
     let mut part2 = [0u8; 128];
     let (n1, n2) = with_session_zone(|zone| {
-        let tx = localtime::pg_localtime(tv_sec, zone).expect("current time within pg_localtime range");
+        // no such local time: both parts stay empty, as C's pg_strftime leaves them
+        let Some(tx) = localtime::pg_localtime(tv_sec, zone) else { return (0, 0) };
         (
             strftime::pg_strftime(&mut part1, b"%a %b %d %H:%M:%S", &tx).unwrap_or(0),
             strftime::pg_strftime(&mut part2, b"%Y %Z", &tx).unwrap_or(0),

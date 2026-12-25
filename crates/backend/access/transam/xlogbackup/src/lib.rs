@@ -82,11 +82,11 @@ fn XLogFileName(tli: TimeLineID, logSegNo: XLogSegNo, wal_segsz_bytes: i32) -> S
     format!("{tli:08X}{:08X}{:08X}", logSegNo / per_id, logSegNo % per_id)
 }
 
-// Log timezone, not session timezone; C NULL-derefs on failure — loud here.
+// Log timezone, not session timezone; empty where it has no such local time.
 fn format_backup_time(t: pg_time_t) -> ([u8; 128], usize) {
     let tz = pgtz::log_timezone().expect("log_timezone not initialized");
-    let tm = localtime::pg_localtime(t, &tz).expect("pg_localtime failed for backup time");
     let mut buf = [0u8; 128];
+    let Some(tm) = localtime::pg_localtime(t, &tz) else { return (buf, 0) };
     // upstream c6e7a9ef30a2 (18.4): Guard against unsafe conditions in usage of pg_strftime().
     let len = strftime::pg_strftime(&mut buf, b"%Y-%m-%d %H:%M:%S %Z", &tm).unwrap_or(0);
     (buf, len)

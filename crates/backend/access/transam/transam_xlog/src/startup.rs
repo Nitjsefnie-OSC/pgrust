@@ -185,7 +185,7 @@ fn data_path(rel: &str) -> String {
 // PostmasterMain / the standalone InitPostgres path), so loud here too.
 fn str_time(tnow: i64) -> String {
     let tz = pgtz::log_timezone().expect("log_timezone not initialized");
-    let tm = localtime::pg_localtime(tnow, &tz).expect("pg_localtime failed for the control file time");
+    let Some(tm) = localtime::pg_localtime(tnow, &tz) else { return String::new() };
     let mut buf = [0u8; 128];
     let len = strftime::pg_strftime(&mut buf, b"%Y-%m-%d %H:%M:%S %Z", &tm).unwrap_or(0);
     String::from_utf8_lossy(&buf[..len]).into_owned()

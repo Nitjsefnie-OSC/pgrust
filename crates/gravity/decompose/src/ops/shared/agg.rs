@@ -386,6 +386,11 @@ pub const STAT_REG_ROAD: &str = "agg.stat_reg";
 /// `agg.num_side` plainly (`Facts::default_on_road_on`), and then it folds the hosted state.
 pub const NUM_SIDE_ROAD: &str = "agg.num_side";
 
+/// The road (lowerv4 ops/agg/trans/value_list.rs declares it; on by default) under which a group that needs no order folds
+/// percentile_cont over float8 as a list of its values (`facts::order::value_listed`): off when `pgrust.gravity_road_off`
+/// names `agg.value_list` plainly (`Facts::default_on_road_on`), and then the group keeps its Sort, the call its hosted state.
+pub const VALUE_LIST_ROAD: &str = "agg.value_list";
+
 /// D4567: the road (lowerv4 ops/agg/numeric/strategies/num_window.rs declares it; on by default) under which a numeric
 /// sum / avg argument gets a decided scale from a mixed-scale CASE / COALESCE beside a `+` / `-` side of a larger fixed
 /// scale (decompose agg numeric.rs `form_at`): off when `pgrust.gravity_road_off` names `agg.num_scale` plainly

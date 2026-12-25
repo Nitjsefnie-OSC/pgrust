@@ -1,0 +1,7 @@
+# PostgreSQL 18.6 (Ubuntu 18.6-1.pgdg24.04+2) (M6-RIG m6x table-free rows): COPY (<sql>) TO STDOUT over a fresh initdb + the corpus's setup
+sql: SELECT x % 3 AS g, percentile_cont(0.5) WITHIN GROUP (ORDER BY x % 7 * (x % 3)), percentile_cont(0.9) WITHIN GROUP (ORDER BY x % 7 * (x % 3)), percentile_cont(0.25) WITHIN GROUP (ORDER BY (nullif(x % 11, 4))::float8 / 4 + x % 3), count(*) FROM generate_series(1, 300) x GROUP BY 1
+cols: g	percentile_cont	percentile_cont	percentile_cont	count
+[pg]
+0	0	0	0.5	100
+1	3	6	1.5	100
+2	6	12	2.5	100

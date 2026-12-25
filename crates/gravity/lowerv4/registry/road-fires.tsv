@@ -11,6 +11,7 @@ agg.num_cte	agg.num_cte
 agg.num_div	agg.num_div
 agg.num_side	agg.num_side
 agg.stat_reg	agg.stat_reg
+agg.value_list	agg.value_list
 answer.counted	answer.counted
 answer.numeric	answer.numeric
 answer.stats	answer.stats

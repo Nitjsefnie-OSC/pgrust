@@ -232,6 +232,8 @@ crate::hook_variants! {
         Cte = Strategy(NUM_CTE),
         /// A sum / avg with no declared scale in the group's record, what does not fit beside it as a numeric (num_dyn.rs).
         Side = Strategy(NUM_SIDE),
+        /// percentile_cont over float8 as a list of the group's values in its record (value_list.rs).
+        List = Strategy(VALUE_LIST),
     }
 }
 

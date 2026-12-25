@@ -451,6 +451,67 @@ fn delete_page_wal_record_is_inside_critical_section() {
     assert_eq!(fake_bufmgr::pins(), 0, "pins leaked");
 }
 
+// ginScanToDelete: an incomplete split's right half has no downlink but is in the sibling chain, so the page after it is
+// not deleted: its left sibling by the parent's downlinks is not the one that links to it.
+#[test]
+fn posting_page_after_an_incomplete_split_is_not_deleted() {
+    install();
+    if !bm::lock_buffer_for_cleanup::is_installed() {
+        bm::lock_buffer_for_cleanup::set(|_buf| Ok(()));
+    }
+    let leaf = |flags: u16, rightlink| {
+        let mut p = gin_page(GIN_DATA | GIN_LEAF | GIN_COMPRESSED | flags, rightlink);
+        // pd_lower of a leaf without items: the page header and the right bound
+        p.0[12..14].copy_from_slice(&32u16.to_ne_bytes());
+        leak(p)
+    };
+    // Empty leaves 2 -> 3 -> 4 -> 5 -> 6 below root 1; 2 was split into 2 and 3.
+    for (split_flag, deleted) in [(GIN_INCOMPLETE_SPLIT, vec![5]), (0, vec![4, 5])] {
+        let mut root = gin_page(GIN_DATA, InvalidBlockNumber);
+        for (i, child) in [2, 4, 5, 6].into_iter().enumerate() {
+            let mut item =
+                PostingItem { child_blkno: Default::default(), key: ItemPointerData::new(1, i as u16 + 1) };
+            PostingItemSetBlockNumber(&mut item, child);
+            gin_data_page_add_posting_item(&mut root.0, &item, InvalidOffsetNumber);
+        }
+        // Without the split page 3 is no part of the chain.
+        let second = if split_flag != 0 { 3 } else { 4 };
+        fake_bufmgr::set_pages(vec![
+            leak(metapage()),
+            leak(root),
+            leaf(split_flag, second),
+            leaf(0, 4),
+            leaf(0, 5),
+            leaf(0, 6),
+            leaf(0, InvalidBlockNumber),
+        ]);
+        let ctx = MemoryContext::new("b084");
+        let rel = index_rel(ctx.mcx());
+        let state = one_col_state();
+        let mut stats = IndexBulkDeleteResult::default();
+        let mut gvs = GinVacuumState {
+            rel: &rel,
+            state: &state,
+            delete: GinVacDelete::DeadItems(&[]),
+            stats: &mut stats,
+            strategy: None,
+        };
+        crate::vacuum::ginVacuumPostingTree(&mut gvs, 1).unwrap();
+        let gone: Vec<BlockNumber> =
+            (1..7).filter(|&b| opaque_flags(page_bytes_of(b)) & GIN_DELETED != 0).collect();
+        assert_eq!(gone, deleted, "split flag {split_flag}");
+        // Every live leaf is still reached from the first.
+        let mut chain = vec![2];
+        while let Some(next) =
+            Some(crate::opaque_of(page_bytes_of(chain[chain.len() - 1])).rightlink).filter(|&b| b != InvalidBlockNumber)
+        {
+            chain.push(next);
+        }
+        assert_eq!(chain, if split_flag != 0 { vec![2, 3, 4, 6] } else { vec![2, 6] });
+        assert_eq!(fake_bufmgr::pins(), 0, "pins leaked");
+    }
+}
+
 // ginvacuum.c:658-666: ginbulkdelete restores the vacuumed entry page, marks
 // it dirty, logs XLOG_GIN_VACUUM_PAGE and releases it in a critical section.
 #[test]

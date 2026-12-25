@@ -648,7 +648,7 @@ pub fn ginInsertCleanup<'s>(
     _outer: Mcx<'s>,
     rel: &Relation<'_>,
     state: &GinState,
-    full_clean: bool,
+    must_empty_list: bool,
     fill_fsm: bool,
     force_cleanup: bool,
     mut stats: Option<&mut ::types_nbtree::IndexBulkDeleteResult>,
@@ -709,7 +709,7 @@ pub fn ginInsertCleanup<'s>(
         // SAFETY: pin + share lock held.
         debug_assert!(!GinPageIsDeleted(&page_opaque(&unsafe { page_ref(buffer) })));
 
-        if blkno == blkno_finish && !full_clean {
+        if blkno == blkno_finish && !must_empty_list {
             cleanup_finish = true;
         }
 

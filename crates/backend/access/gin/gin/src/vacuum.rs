@@ -33,7 +33,8 @@ use crate::fast::ginInsertCleanup;
 use crate::util::{gin_page_is_recyclable, initGinState, ginUpdateStats};
 use crate::{
     page_bytes, page_mut, page_opaque, page_ref, relation_needs_wal, GinPageIsData,
-    GinPageIsLeaf, GinPageIsList, GinPageRightMost, GIN_EXCLUSIVE, GIN_SHARE, GIN_UNLOCK, RM_GIN,
+    GinPageIsIncompleteSplit, GinPageIsLeaf, GinPageIsList, GinPageRightMost, GIN_EXCLUSIVE, GIN_SHARE,
+    GIN_UNLOCK, RM_GIN,
 };
 
 pub use ::nbtree::IndexVacuumInfo;
@@ -318,7 +319,7 @@ fn ginScanToDelete(
     }
 
     // SAFETY: as above.
-    let (isempty, rightmost) = {
+    let (isempty, rightmost, incomplete_split) = {
         let page = unsafe { page_ref(buffer) };
         let opaque = page_opaque(&page);
         let isempty = if GinPageIsLeaf(&opaque) {
@@ -326,11 +327,19 @@ fn ginScanToDelete(
         } else {
             opaque.maxoff < FirstOffsetNumber
         };
-        (isempty, GinPageRightMost(&opaque))
+        (isempty, GinPageRightMost(&opaque), GinPageIsIncompleteSplit(&opaque))
     };
 
     let mut me_delete = false;
-    if isempty && levels[depth].left_buffer != InvalidBuffer && !rightmost {
+    // left_buffer is the left sibling by the parent's downlinks. The right half of an incomplete
+    // split has none but is in the sibling chain: unlinking around it would cut it off.
+    if isempty
+        && levels[depth].left_buffer != InvalidBuffer
+        && !rightmost
+        && !incomplete_split
+        // SAFETY: left_buffer is pinned and exclusively locked.
+        && !GinPageIsIncompleteSplit(&page_opaque(&unsafe { page_ref(levels[depth].left_buffer) }))
+    {
         debug_assert!(!is_root);
         let left_blkno = bm::buffer_get_block_number::call(levels[depth].left_buffer);
         let parent_blkno = levels[depth - 1].blkno;
@@ -391,6 +400,13 @@ pub(crate) fn ginVacuumPostingTreeLeaves(
         if is_leaf {
             bm::lock_buffer::call(buffer, GIN_UNLOCK)?;
             bm::lock_buffer::call(buffer, GIN_EXCLUSIVE)?;
+            // SAFETY: pin + exclusive lock held.
+            if !GinPageIsLeaf(&page_opaque(&unsafe { page_ref(buffer) })) {
+                // The root was split while no lock was held: descend from it.
+                bm::lock_buffer::call(buffer, GIN_UNLOCK)?;
+                bm::release_buffer::call(buffer)?;
+                continue;
+            }
             break;
         }
         debug_assert!(first_child != InvalidBlockNumber);
@@ -431,7 +447,7 @@ pub(crate) fn ginVacuumPostingTreeLeaves(
 }
 
 /// ginVacuumPostingTree.
-fn ginVacuumPostingTree(
+pub(crate) fn ginVacuumPostingTree(
     gvs: &mut GinVacuumState<'_, '_, '_, '_>,
     root_blkno: BlockNumber,
 ) -> PgResult<()> {
@@ -597,23 +613,18 @@ fn ginbulkdelete_guts<'mcx>(
     let rel = info.index;
     let state = initGinState(rel)?;
 
-    let mut stats = match stats {
-        Some(s) => s,
-        None => {
-            // First time through: clean up pending insertions.
-            let mut s = IndexBulkDeleteResult::default();
-            ginInsertCleanup(
-                mcx,
-                rel,
-                &state,
-                !am_autovacuum_worker(),
-                false,
-                true,
-                Some(&mut s),
-            )?;
-            s
-        }
-    };
+    let mut stats = stats.unwrap_or_default();
+    // Every call, not only a VACUUM's first: the pending list may hold TIDs that are dead by now.
+    // An autovacuum worker need not empty it, for no new insert can bring a TID it must remove.
+    ginInsertCleanup(
+        mcx,
+        rel,
+        &state,
+        !am_autovacuum_worker(),
+        false,
+        true,
+        Some(&mut stats),
+    )?;
     stats.num_index_tuples = 0.0;
 
     let mut gvs = GinVacuumState {

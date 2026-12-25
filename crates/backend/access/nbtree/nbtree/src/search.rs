@@ -622,7 +622,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
     let mut seized_blkno = InvalidBlockNumber;
     let mut seized_lastcurrblkno = InvalidBlockNumber;
     if let Some(shared) = ctx.parallel {
-        let (status, next, last) = crate::parallel::bt_parallel_seize(ctx.so, shared, true)?;
+        let (status, next, last) = crate::parallel::bt_parallel_seize(rel.name(), ctx.so, shared, true)?;
         if !status {
             return Ok(false);
         }
@@ -1710,7 +1710,7 @@ fn bt_readnextpage<R: BtReadRel + ?Sized>(
         if !seized {
             if let Some(shared) = ctx.parallel {
                 let (status, next, last) =
-                    crate::parallel::bt_parallel_seize(ctx.so, shared, false)?;
+                    crate::parallel::bt_parallel_seize(rel.name(), ctx.so, shared, false)?;
                 if !status {
                     // Whole scan done (or another primitive scan required).
                     BTScanPosInvalidate(&mut ctx.so.currPos);

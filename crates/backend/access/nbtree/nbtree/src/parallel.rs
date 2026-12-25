@@ -2,7 +2,7 @@
 
 use ::datum::Datum;
 use ::types_core::{BlockNumber, InvalidBlockNumber};
-use ::types_error::PgResult;
+use ::types_error::{PgError, PgResult};
 use ::types_nbtree::{BTScanOpaqueData, BTScanPosInvalidate, BTScanPosIsValid, P_NONE};
 use ::types_relscan::{
     BTParallelScanShared, BtParallelArrayElem, BtParallelScanState, BtParallelSkipArg, BtPsState,
@@ -51,6 +51,7 @@ pub fn btparallelrescan(shared: &BTParallelScanShared) {
 #[cold]
 #[inline(never)]
 pub(crate) fn bt_parallel_seize(
+    index: &str,
     so: &mut BTScanOpaqueData<'_>,
     shared: &BTParallelScanShared,
     first: bool,
@@ -88,8 +89,9 @@ pub(crate) fn bt_parallel_seize(
                 debug_assert!(so.numArrayKeys > 0);
                 if first {
                     g.page_status = BtPsState::Advancing;
-                    if let Err(e) = restore_arrays(&g.arr_elems, so) {
-                        // restore_arrays is fallible (it allocates); on failure
+                    if let Err(e) = restore_arrays(index, &g.arr_elems, so) {
+                        // restore_arrays is fallible (it allocates, and refuses another
+                        // participant's arrays that are not ours); on failure
                         // the scan must not be left stuck in Advancing, or every
                         // other seizer parks on it forever with no waker (this
                         // error/unwind path never reaches bt_parallel_done). Roll
@@ -298,7 +300,7 @@ fn serialize_arrays(so: &BTScanOpaqueData<'_>) -> PgResult<Vec<BtParallelArrayEl
 
 // _bt_parallel_restore_arrays; caller holds the state lock (nbtree.c:733
 // pfree + datumCopy = the array's reused skip_arg buffer).
-fn restore_arrays(elems: &[BtParallelArrayElem], so: &mut BTScanOpaqueData<'_>) -> PgResult<()> {
+fn restore_arrays(index: &str, elems: &[BtParallelArrayElem], so: &mut BTScanOpaqueData<'_>) -> PgResult<()> {
     #[cfg(test)]
     if RESTORE_ARRAYS_FAULT.with(|f| f.get()) {
         return Err(Box::new(so.keyData.allocator().oom(0)));
@@ -306,16 +308,36 @@ fn restore_arrays(elems: &[BtParallelArrayElem], so: &mut BTScanOpaqueData<'_>) 
     let BTScanOpaqueData {
         keyData, arrayKeys, ..
     } = so;
-    debug_assert!(elems.len() == arrayKeys.len());
+    // CVE-2026-116333: a function mislabeled PARALLEL SAFE or STABLE can give each participant other arrays.
+    if elems.len() != arrayKeys.len() {
+        return Err(Box::new(PgError::error(format!(
+            "parallel scan of index \"{index}\" serialized {} array keys, expected {}",
+            elems.len(),
+            arrayKeys.len()
+        ))));
+    }
     for (array, elem) in arrayKeys.iter_mut().zip(elems.iter()) {
         let skey = &mut keyData[array.scan_key as usize];
         match elem {
             BtParallelArrayElem::Saop { cur_elem } => {
                 debug_assert!(skey.sk_flags & SK_BT_SKIP == 0);
+                // a skip array of ours has num_elems -1
+                if *cur_elem < 0 || *cur_elem >= array.num_elems {
+                    return Err(Box::new(PgError::error(format!(
+                        "parallel scan of index \"{index}\" serialized array element offset {cur_elem}, but the array has {} elements",
+                        array.num_elems
+                    ))));
+                }
                 array.cur_elem = *cur_elem;
                 skey.sk_argument = array.elem_values[*cur_elem as usize];
             }
             BtParallelArrayElem::Skip { flags, arg } => {
+                if array.num_elems != -1 {
+                    return Err(Box::new(PgError::error(format!(
+                        "parallel scan of index \"{index}\" serialized a skip array, but the array has {} elements",
+                        array.num_elems
+                    ))));
+                }
                 skey.sk_argument = Datum::from_usize(0);
                 skey.sk_flags = *flags;
                 debug_assert!(skey.sk_flags & SK_BT_SKIP != 0);

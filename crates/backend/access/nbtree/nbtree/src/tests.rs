@@ -1911,7 +1911,7 @@ fn parallel_seize_restore_failure_rolls_back_to_done_and_wakes() {
     };
 
     arm_restore_arrays_fault(true);
-    let res = bt_parallel_seize(&mut so, &shared, /* first = */ true);
+    let res = bt_parallel_seize("i", &mut so, &shared, /* first = */ true);
     arm_restore_arrays_fault(false);
 
     // The faulted restore_arrays propagated as an error...
@@ -1928,6 +1928,52 @@ fn parallel_seize_restore_failure_rolls_back_to_done_and_wakes() {
 
     // The concurrently-parked worker was woken and terminates.
     waiter.join().unwrap();
+}
+
+// CVE-2026-116333: arrays serialized by a participant whose own differ are refused, not read out of bounds.
+#[test]
+fn parallel_seize_refuses_another_participants_arrays() {
+    use ::types_relscan::{BTParallelScanShared, BtParallelArrayElem, BtPsState};
+
+    let cx = MemoryContext::new("seize-arrays");
+    let seize = |elem_values: &[usize], arr_elems: Vec<BtParallelArrayElem>| {
+        let mut so = ::types_nbtree::BTScanOpaqueData::alloc_in(cx.mcx()).unwrap();
+        so.keyData.push(ScanKeyData::empty());
+        let mut elems: PgVec<'_, Datum> = PgVec::new_in(cx.mcx());
+        elems.extend(elem_values.iter().map(|&v| Datum::from_usize(v)));
+        so.arrayKeys.push(::types_nbtree::BTArrayKeyInfo {
+            scan_key: 0,
+            num_elems: elem_values.len() as i32,
+            elem_values: elems,
+            cur_elem: 0,
+            attlen: 8,
+            attbyval: true,
+            null_elem: false,
+            sksup: None,
+            low_compare: None,
+            high_compare: None,
+            skip_arg: PgVec::new_in(cx.mcx()),
+        });
+        so.numArrayKeys = 1;
+        let shared = BTParallelScanShared::new();
+        {
+            let mut g = shared.state.lock().unwrap();
+            g.page_status = BtPsState::NeedPrimscan;
+            g.arr_elems = arr_elems;
+        }
+        let r = crate::parallel::bt_parallel_seize("i", &mut so, &shared, true);
+        let status = shared.state.lock().unwrap().page_status;
+        (r.map(|_| so.keyData[0].sk_argument.as_usize()).map_err(|e| e.message().to_string()), status)
+    };
+    assert_eq!(seize(&[7, 8], vec![BtParallelArrayElem::Saop { cur_elem: 1 }]), (Ok(8), BtPsState::Advancing));
+    assert_eq!(
+        seize(&[7, 8], vec![BtParallelArrayElem::Saop { cur_elem: 2 }]),
+        (Err("parallel scan of index \"i\" serialized array element offset 2, but the array has 2 elements".into()), BtPsState::Done)
+    );
+    assert_eq!(
+        seize(&[7, 8], Vec::new()),
+        (Err("parallel scan of index \"i\" serialized 0 array keys, expected 1".into()), BtPsState::Done)
+    );
 }
 
 /// idxmorsel A2 entry 2: a participant of gravity's parallel leaf walk that fails while another holds the scan
@@ -1948,7 +1994,7 @@ fn parallel_abort_wakes_a_parked_seizer_with_the_scan_done() {
         std::thread::spawn(move || {
             let cx = MemoryContext::new("seize-abort");
             let mut so = ::types_nbtree::BTScanOpaqueData::alloc_in(cx.mcx()).unwrap();
-            bt_parallel_seize(&mut so, &sh, false).map(|(status, _, _)| status).map_err(|_| ())
+            bt_parallel_seize("i", &mut so, &sh, false).map(|(status, _, _)| status).map_err(|_| ())
         })
     };
     std::thread::sleep(core::time::Duration::from_millis(20));
@@ -1958,7 +2004,7 @@ fn parallel_abort_wakes_a_parked_seizer_with_the_scan_done() {
     // a later participant sees it done at once
     let cx = MemoryContext::new("seize-after");
     let mut so = ::types_nbtree::BTScanOpaqueData::alloc_in(cx.mcx()).unwrap();
-    assert_eq!(bt_parallel_seize(&mut so, &sh, false).map(|r| r.0).map_err(|_| ()), Ok(false));
+    assert_eq!(bt_parallel_seize("i", &mut so, &sh, false).map(|r| r.0).map_err(|_| ()), Ok(false));
 }
 
 /// Regression for the CRITICAL parallel-scan uninterruptible-park hang: a
@@ -3389,7 +3435,7 @@ fn parallel_seize_park_reports_btree_page_wait_event() {
         })
     };
     let before = STARTS.load(Ordering::SeqCst);
-    let (status, _, _) = bt_parallel_seize(&mut so, &shared, true).unwrap();
+    let (status, _, _) = bt_parallel_seize("i", &mut so, &shared, true).unwrap();
     advancer.join().unwrap();
     assert!(!status, "the scan ended while we were parked");
     assert!(STARTS.load(Ordering::SeqCst) > before, "the park reported a wait start");

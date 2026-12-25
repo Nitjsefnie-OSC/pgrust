@@ -747,7 +747,7 @@ fn walk_query<'w, 'mcx: 'w>(
         }
     }
 
-    if matches!(query.commandType, CmdType::CMD_INSERT | CmdType::CMD_UPDATE) {
+    if matches!(query.commandType, CmdType::CMD_INSERT | CmdType::CMD_UPDATE | CmdType::CMD_MERGE) {
         if query.resultRelation <= 0 || query.resultRelation as usize > query.rtable.len()
         {
             return Err(walker_error(format!(
@@ -761,7 +761,13 @@ fn walk_query<'w, 'mcx: 'w>(
             .as_range_tbl_entry()
             .expect("rtable entry is a RangeTblEntry");
         if rte.rtekind == RTEKind::RTE_RELATION {
-            for tle_node in &query.targetList {
+            // MERGE's target columns are those of its actions (PostgreSQL a98b2c7)
+            let of_action = |a: Node<'mcx>| {
+                let a = a.as_merge_action().expect("mergeActionList cell");
+                matches!(a.commandType, CmdType::CMD_INSERT | CmdType::CMD_UPDATE).then_some(&a.targetList)
+            };
+            let own = (query.commandType != CmdType::CMD_MERGE).then_some(&query.targetList);
+            for tle_node in own.into_iter().chain(query.mergeActionList.iter().filter_map(of_action)).flatten() {
                 let tle = tle_node.as_target_entry().expect("targetList holds TargetEntry");
                 if tle.resjunk {
                     continue;

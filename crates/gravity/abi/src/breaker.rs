@@ -313,7 +313,8 @@ impl NumDyn {
                 None => {
                     // a step keeps its state under 2^110, so 2^16 partial states of one group come first: the node is
                     // the process's to keep, there being no arena at a merge
-                    let node = Box::leak(Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [b.lo, b.hi] })); // alloc: Cold
+                    extern crate alloc;
+                    let node = alloc::boxed::Box::leak(alloc::boxed::Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [b.lo, b.hi] })); // alloc: Cold
                     node.next = node;
                     // SAFETY: a ring of its own, just made
                     unsafe { self.join(node) };
@@ -6153,6 +6154,8 @@ mod num_add_tests {
     /// source's as a side value.
     #[test]
     fn num_dyn_states_merge_exactly() {
+        extern crate std;
+        use std::{boxed::Box, vec, vec::Vec};
         let node = |v: u64| {
             let n = Box::leak(Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [v, 0] }));
             n.next = n;

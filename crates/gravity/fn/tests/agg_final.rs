@@ -182,7 +182,8 @@ fn num_dyn_is_pg_s_sum_and_average() {
                 2 => "-Infinity".to_string(),
                 _ => {
                     let scale = next(if wide { 26 } else { 11 }) as usize;
-                    let whole = next(10u64.pow(1 + next(top) as u32));
+                    let digits = 1 + next(top) as u32;
+                    let whole = next(10u64.pow(digits));
                     let part: String = (0..scale).map(|_| char::from(b'0' + if next(3) == 0 { 0 } else { next(10) as u8 })).collect();
                     format!("{}{whole}{}{part}", if next(2) == 0 { "-" } else { "" }, if scale == 0 { "" } else { "." })
                 }

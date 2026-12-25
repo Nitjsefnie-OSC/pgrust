@@ -2978,6 +2978,9 @@ pub const fn open_cap(cap: usize) -> usize {
 /// 16K is 8% slower (139.0 s), the floor below; the shipped 64K stays (sweep file shapecheck/sweep-NEW-constants-266.tsv).
 pub const ADAPT_WIN: u64 = 1 << 16;
 pub const ADAPT_FACTOR: u64 = 8;
+/// Rows a record from which a phase-1 table is kept although its keys outrun its slots (`T1::folds`): an appended row costs
+/// its record's write and the owner's fold of it, a kept one the probe, and an eviction about two appended rows.
+pub const FOLD_HOLDS: u64 = 2;
 /// D09: the append switch's window, in turns of the table: a window of `ADAPT_TURNS` x its slots, so the share of the
 /// window the table spends filling (no eviction is possible before it is full) is the same at every size. The reference
 /// table (`T1_DEFAULT_BYTES` of 32-byte slots, 16,384) takes `ADAPT_WIN`; the held-out sweep above is flat from 2 to 16
@@ -3845,6 +3848,16 @@ impl T1 {
         self.win_at = self.inserts;
         self.win_ev = self.evictions;
         hot
+    }
+
+    /// Whether the table folds: its records hold `FOLD_HOLDS` rows each or more on average (the sentinel counts a record's
+    /// rows, an implicit one from 1). Evictions alone do not tell keys that come in runs, each evicted once it is done,
+    /// from keys spread over the input: a full table evicts for every key it opens in both.
+    pub fn folds(&self) -> bool {
+        let (at, implicit) = (self.layout.sentinel_off() as usize, self.layout.flags & LAYOUT_IMPLICIT_COUNT != 0);
+        // SAFETY: every slot below `cap` is laid out, zeroed or a record
+        let rows: u64 = (0..self.cap as usize).map(|i| unsafe { *(self.slot_ptr(i).add(at) as *const u64) } & !MOVING).sum();
+        rows >= (FOLD_HOLDS + implicit as u64) * self.len as u64
     }
 
     /// After a flush: the pool emptied, the table kept.

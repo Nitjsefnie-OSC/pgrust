@@ -182,6 +182,10 @@ pub fn currtid_internal<'mcx>(
         return Err(no_storage_for_currtid(&nsp, rel.data_rc().name()));
     }
 
+    if rel.data_rc().rd_rel.relpersistence != RELPERSISTENCE_PERMANENT && transam_xlog_seams::recovery_in_progress::call() {
+        return Err(view_unsupported("cannot access temporary or unlogged relations during recovery"));
+    }
+
     let snapshot = snapmgr_seams::get_latest_snapshot::call()?;
     let snapshot = snapmgr_seams::register_snapshot::call(snapshot)?;
     let result = tableam_seams::table_tid_get_latest::call(mcx, rel.alias(), snapshot.clone(), tid);

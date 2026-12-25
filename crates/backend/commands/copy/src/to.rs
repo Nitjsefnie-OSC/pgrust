@@ -144,6 +144,13 @@ pub fn BeginCopyTo<'mcx: 's, 's>(
             return Err(cannot_copy_from_relkind(rel));
         }
     }
+    // Temporary and unlogged relations have no contents during recovery.
+    if rel.is_some_and(|r| r.rd_rel.relpersistence != types_core::RELPERSISTENCE_PERMANENT) && transam_xlog_seams::recovery_in_progress::call() {
+        return Err(Box::new(
+            PgError::error("cannot access temporary or unlogged relations during recovery")
+                .with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED),
+        ));
+    }
 
     let opts = ProcessCopyOptions(mcx, false, options, source_text)?;
 

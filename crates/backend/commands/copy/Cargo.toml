@@ -118,6 +118,7 @@ pgrc_ingest_par = { path = "../../access/pgrcolumnar/pgrc_ingest_par" }
 pgrc_write = { path = "../../access/pgrcolumnar/pgrc_write" }
 varlena = { path = "../../utils/adt/varlena" }
 format_type = { path = "../../utils/adt/format_type" }
+transam_xlog_seams = { path = "../../access/transam/transam_xlog_seams" }
 
 [dev-dependencies]
 guc_tables = { path = "../../utils/misc/guc_tables" }

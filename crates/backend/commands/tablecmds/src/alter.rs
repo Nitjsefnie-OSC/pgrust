@@ -996,7 +996,6 @@ fn ATPrepCmd<'mcx>(
             AT_PASS_COL_ATTRS
         }
         AlterTableType::AT_AddConstraint => {
-            ATPrepAddPrimaryKey(mcx, &mut wqueue[tabidx], rel, cmd, recurse, lockmode)?;
             if recurse {
                 // Recurses at exec time; lock descendants now.
                 pg_inherits::find_all_inheritors(mcx, rel.rd_id, lockmode)?;
@@ -1948,6 +1947,17 @@ fn ATRewriteCatalogs<'mcx>(
                 ));
                 rel.close(NoLock)?;
                 xact::CommandCounterIncrement()?;
+            }
+            // PK columns are examined only now: this pass's drops and adds decide which columns they are.
+            if pass == AT_PASS_ADD_CONSTR {
+                for &cnode in nodes.iter() {
+                    let cmd = cnode.as_variant::<AlterTableCmd>().expect("AlterTableCmd");
+                    if cmd.subtype == AlterTableType::AT_AddConstraint {
+                        let rel = relation_seams::relation_open::call(mcx, wqueue[tabidx].relid, NoLock)?;
+                        ATPrepAddPrimaryKey(mcx, &mut wqueue[tabidx], &rel, cmd, lockmode)?;
+                        rel.close(NoLock)?;
+                    }
+                }
             }
             if pass == AT_PASS_ALTER_TYPE || pass == AT_PASS_SET_EXPRESSION {
                 ATPostAlterTypeCleanup(mcx, wqueue, tabidx)?;
@@ -4756,7 +4766,7 @@ fn create_notnull_constraint<'mcx>(
 }
 
 // ATPrepAddPrimaryKey: queue an ADD CONSTRAINT NOT NULL subcommand into
-// AT_PASS_ADD_CONSTR (C's inner ATPrepCmd) for every PK column lacking a
+// AT_PASS_COL_ATTRS for every PK column lacking a
 // compatible not-null constraint; exec reschedules it to AT_PASS_COL_ATTRS
 // exactly where C's ATParseTransformCmd does, preserving within-pass order.
 fn ATPrepAddPrimaryKey<'mcx>(
@@ -4764,7 +4774,6 @@ fn ATPrepAddPrimaryKey<'mcx>(
     tab: &mut AlteredTableInfo<'mcx>,
     rel: &Relation<'mcx>,
     cmd: &AlterTableCmd<'mcx>,
-    recurse: bool,
     lockmode: LOCKMODE,
 ) -> PgResult<()> {
     let Some(defnode) = cmd.def else {
@@ -4773,7 +4782,8 @@ fn ATPrepAddPrimaryKey<'mcx>(
     let Some(constr) = defnode.as_variant::<Constraint>() else {
         return Ok(());
     };
-    if constr.contype != ConstrType::CONSTR_PRIMARY {
+    // USING INDEX queues its own NOT NULL constraints during transformation.
+    if constr.contype != ConstrType::CONSTR_PRIMARY || constr.indexname.is_some() {
         return Ok(());
     }
     let mut children: Option<PgVec<'mcx, Oid>> = None;
@@ -4788,7 +4798,7 @@ fn ATPrepAddPrimaryKey<'mcx>(
                 continue;
             }
         }
-        if !recurse {
+        if !cmd.recurse {
             // ONLY: verify every direct child already carries a compatible
             // not-null constraint (children searched once).
             if children.is_none() {
@@ -4825,7 +4835,7 @@ fn ATPrepAddPrimaryKey<'mcx>(
         newcmd.def = Some(nn.seal());
         // The inner ATPrepCmd(recurse=true) locks every descendant.
         pg_inherits::find_all_inheritors(mcx, rel.rd_id, lockmode)?;
-        tab.subcmds[AT_PASS_ADD_CONSTR].lappend(mcx, newcmd.seal())?;
+        tab.subcmds[AT_PASS_COL_ATTRS].lappend(mcx, newcmd.seal())?;
     }
     Ok(())
 }
@@ -7743,6 +7753,25 @@ fn ATExecReplicaIdentity<'mcx>(
                 "index \"{index_relname}\" cannot be used as replica identity \
                  because column \"{attname}\" is nullable"
             )));
+        }
+        // attnotnull is also set by a NOT VALID constraint, which proves nothing about old rows.
+        let attname = core::str::from_utf8(attr.attname.name_str()).expect("attname UTF-8");
+        let Some(con) = pg_constraint::findNotNullConstraintAttnum(mcx, rel.rd_id, attno)? else {
+            return Err(Box::new(PgError::error(format!(
+                "cache lookup failed for not-null constraint on column \"{attname}\" of relation \"{}\"",
+                rel.name()
+            ))));
+        };
+        if !con.convalidated {
+            return Err(Box::new(
+                PgError::new(ERROR, format!("cannot use index \"{index_relname}\" as replica identity"))
+                    .with_sqlstate(types_error::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
+                    .with_detail(format!(
+                        "The constraint \"{}\" on column \"{attname}\" is marked NOT VALID.",
+                        con.name_str()
+                    ))
+                    .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.".to_string()),
+            ));
         }
     }
     relation_mark_replica_identity(mcx, rel, stmt.identity_type, index_oid)?;

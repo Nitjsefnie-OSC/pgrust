@@ -2077,8 +2077,9 @@ fn validate_partitioned_index<'mcx>(
         let parent_tbl = table::table_open(mcx, parent_tbl_id, AccessExclusiveLock)?;
         debug_assert!(!parent_idx.rd_index.as_ref().expect("rd_index").indisvalid);
         validate_partitioned_index(mcx, &parent_idx, &parent_tbl)?;
-        indexam::index_close(parent_idx, AccessExclusiveLock)?;
-        parent_tbl.close(AccessExclusiveLock)?;
+        // Locks stay until commit, or a concurrent validator of a sibling misses this update.
+        indexam::index_close(parent_idx, types_rel::NoLock)?;
+        parent_tbl.close(types_rel::NoLock)?;
     }
     Ok(())
 }

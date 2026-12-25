@@ -1783,6 +1783,8 @@ pub fn RollbackAndReleaseCurrentSubTransaction() -> PgResult<()> {
             | TBLOCK_INPROGRESS
             | TBLOCK_IMPLICIT_INPROGRESS
             | TBLOCK_PARALLEL_INPROGRESS
+            | TBLOCK_END
+            | TBLOCK_PREPARE
             | TBLOCK_STARTED
     ));
     Ok(())

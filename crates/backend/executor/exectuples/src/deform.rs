@@ -721,9 +721,15 @@ impl SlotColumns {
         }
         // a prefix the qual deformed is reused
         match (&mut self.walk, &h.tuple) {
-            (Some(w), Some(t)) if h.base.tts_nvalid == 0 => w.read_all(t, put),
+            (Some(w), Some(t)) if h.base.tts_nvalid == 0 && w.sparse(cols) => w.read_all(t, put),
             _ => false,
         }
+    }
+
+    /// The walk, once a second row was read: for tuples of the slot's table that no slot holds.
+    #[inline]
+    pub fn walk(&mut self) -> Option<&mut ColumnWalk> {
+        self.walk.as_mut()
     }
 }
 

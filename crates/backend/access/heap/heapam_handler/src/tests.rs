@@ -576,8 +576,25 @@ fn index_fetch_batch_lifecycle() {
         BatchFetch::Miss
     ));
 
+    // the rows behind each other without a slot: up to the invisible one, up to `max`, up to the refused one
+    heapam_index_fetch_batch_fill(mcx, &mut hscan, &rest[1], &[first, rest[1], rest[0], first], &snap).unwrap();
+    let mut offs = Vec::new();
+    let mut take = |t: &HeapTupleData<'_>| offs.push(ItemPointerGetOffsetNumber(&t.t_self));
+    assert_eq!(heapam_index_fetch_batch_rows(&mut hscan, 2, |t| { take(t); true }), 2);
+    assert_eq!(heapam_index_fetch_batch_rows(&mut hscan, 9, |_| false), 0);
+    assert_eq!(heapam_index_fetch_batch_rows(&mut hscan, 9, |t| { take(t); true }), 1);
+    assert_eq!(heapam_index_fetch_batch_rows(&mut hscan, 9, |_| true), 0);
+    assert_eq!(offs, [3, 1, 3]);
+    let mut tid = rest[0];
+    assert!(matches!(
+        heapam_index_fetch_batch_next(mcx, &mut hscan, &mut tid, &mut slot),
+        BatchFetch::NotVisible { all_dead: false }
+    ));
+    assert_eq!(heapam_index_fetch_batch_rows(&mut hscan, 9, |_| true), 1);
+
     heapam_index_fetch_batch_fill(mcx, &mut hscan, &first, &rest, &snap).unwrap();
     heapam_index_fetch_reset(&mut hscan);
+    assert_eq!(heapam_index_fetch_batch_rows(&mut hscan, 9, |_| true), 0);
     let mut tid = ItemPointerData::new(0, 1);
     assert!(matches!(
         heapam_index_fetch_batch_next(mcx, &mut hscan, &mut tid, &mut slot),

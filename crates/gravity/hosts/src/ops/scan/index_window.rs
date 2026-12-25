@@ -152,24 +152,29 @@ impl IosBatch {
     }
 
     /// The next window: up to `cap` rows, the attribute lanes, the RowId lane (lane `natts`) and the base at the first row.
-    /// `next` is a heap walk's row (`IndexSource::next_cells`, its filter applied): it puts the row's cells into the window
-    /// (`Cells::put`) and returns its heap position, `None` at the end (no cell put). Returns `(rows, the last row's
+    /// `next` is a heap walk's rows (`IndexSource::next_cells`, its filter applied): it puts a row's cells into the window
+    /// (`Cells::put`) and ends it (`Cells::end`), once or more as far as there is room; `false` at the end (no cell put). Returns `(rows, the last row's
     /// position, ended)`: `ended` once the walk reported its end (never asked again: a btree asked past its end starts
     /// over, v1 `IosBatch.eof`).
-    pub fn fill<E>(&mut self, mut next: impl FnMut(&mut Cells<'_>) -> Result<Option<ScanPos>, E>, heap_oid: u32, w: &mut Window<'_>) -> Result<(u32, ScanPos, bool), E> {
+    pub fn fill<E>(&mut self, mut next: impl FnMut(&mut Cells<'_>) -> Result<bool, E>, heap_oid: u32, w: &mut Window<'_>) -> Result<(u32, ScanPos, bool), E> {
         let cap = self.start();
-        let (mut rows, mut last, mut ended) = (0usize, ScanPos::NONE, false);
+        let mut cells = Cells { byref: &self.byref, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, tids: &mut self.tids[..cap], row: 0 };
+        let mut ended = false;
         // bounded("small-fixed: at most the window's row cap (IOS_MAX_ROWS: MaxIndexTuplesPerPage, 408 at 8 K pages), one row of the caller's walk each")
-        while rows < cap {
-            let mut cells = Cells { byref: &self.byref, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, row: rows };
-            let Some(pos) = next(&mut cells)? else {
+        while cells.room() > 0 {
+            if !next(&mut cells)? {
                 ended = true;
                 break;
-            };
-            self.tids[rows] = tid_word(pos.block, pos.off);
-            last = ScanPos::row(heap_oid, pos.block, pos.off);
-            rows += 1;
+            }
         }
+        let rows = cells.row;
+        let last = match rows {
+            0 => ScanPos::NONE,
+            n => {
+                let (block, off) = gravity_kernels::ops::scan::entries::tid_of_word(self.tids[n - 1]);
+                ScanPos::row(heap_oid, block, off)
+            }
+        };
         Ok(self.finish(rows, last, ended, heap_oid, w))
     }
 
@@ -187,7 +192,7 @@ impl IosBatch {
             };
             self.tids[rows] = tid_word(pos.block, pos.off);
             last = ScanPos::row(heap_oid, pos.block, pos.off);
-            let mut cells = Cells { byref: &self.byref, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, row: rows };
+            let mut cells = Cells { byref: &self.byref, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, tids: &mut [], row: rows };
             // bounded("key-columns: one cell per output column of a row, at most MaxTupleAttributeNumber (1664) columns")
             for (k, (&v, &null)) in self.vals.iter().zip(&self.nulls).enumerate() {
                 cells.put(k, v, null != 0);
@@ -251,17 +256,33 @@ pub fn byref_of(heap: &Relation<'_>, attnos: &[i16]) -> Vec<i16> {
     attnos.iter().map(|&a| heap.rd_att.compact_attrs.get(a as usize - 1).map_or(0, |c| if c.attbyval { 0 } else { c.attlen })).collect() // alloc: Node
 }
 
-/// One row of an `IosBatch` window as the source's walk writes it (`IosBatch::fill`'s `next`): lane `k`'s cell by `put`.
+/// The rows of an `IosBatch` window as the source's walk writes them (`IosBatch::fill`'s `next`): lane `k`'s cell of the row
+/// in hand by `put`, then `end`.
 pub struct Cells<'a> {
     byref: &'a [i16],
     lanes: &'a mut [u64],
     valid: &'a mut [u64],
     has_null: &'a mut [bool],
     bytes: &'a mut Vec<u8>,
+    /// The rows' heap tids, as many as the window may hold.
+    tids: &'a mut [u64],
     row: usize,
 }
 
 impl Cells<'_> {
+    /// How many rows the window still takes.
+    #[inline]
+    pub fn room(&self) -> usize {
+        self.tids.len() - self.row
+    }
+
+    /// The row in hand has its cells: it lies at (`block`, `off`) of the heap.
+    #[inline]
+    pub fn end(&mut self, block: u32, off: u16) {
+        self.tids[self.row] = tid_word(block, off);
+        self.row += 1;
+    }
+
     /// Lane `k`'s cell of this row: its word, or NULL (the word is never read: its valid bit is clear). A lane's valid
     /// words are written only once the window holds a NULL cell of it, every earlier row then valid; a lane with none
     /// carries no valid words. A by-reference cell's word points at its image, live until the walk's next row (inside the

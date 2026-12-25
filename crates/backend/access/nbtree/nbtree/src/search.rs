@@ -1465,7 +1465,7 @@ fn bt_savepostingitem(
 }
 
 /// _bt_returnitem: publish items[itemIndex] as the amgettuple result.
-fn bt_returnitem<R: BtReadRel + ?Sized>(ctx: &mut ScanCtx<'_, '_, R>) {
+pub(crate) fn bt_returnitem<R: BtReadRel + ?Sized>(ctx: &mut ScanCtx<'_, '_, R>) {
     let so = &ctx.so;
     debug_assert!(BTScanPosIsValid(&so.currPos));
     debug_assert!(so.currPos.itemIndex >= so.currPos.firstItem);

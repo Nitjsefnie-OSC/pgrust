@@ -67,11 +67,10 @@ struct Read {
 }
 
 impl ColumnWalk {
-    /// `None`: these columns are read the usual way. The null bits are read as one word, so a column past the 64th is, and
-    /// with few columns to step over the plain walk, its offsets cached, is as cheap.
+    /// `None`: these columns are read the usual way. The null bits are read as one word, so a column past the 64th is.
     pub fn new(atts: &[CompactAttribute], cols: &[i16]) -> Option<ColumnWalk> {
         let last = cols.iter().copied().max().filter(|_| cols.iter().all(|&c| c > 0))? as usize;
-        if last > atts.len().min(64) || last < cols.len() + 4 {
+        if last > atts.len().min(64) {
             return None;
         }
         let mut steps: alloc::vec::Vec<Step> = alloc::vec::Vec::new();
@@ -88,6 +87,12 @@ impl ColumnWalk {
             }
         }
         Some(ColumnWalk { steps, last, kept: Default::default() })
+    }
+
+    /// Whether the walk steps over enough columns to beat a slot's deform: with few of them the plain walk, its offsets
+    /// cached, is as cheap.
+    pub fn sparse(&self, cols: &[i16]) -> bool {
+        self.last >= cols.len() + 4
     }
 
     /// Gives `put` cell `k` = column `cols[k]` of `tuple`, for the columns up to `upto`, in column order. `tuple` is of the
@@ -362,9 +367,11 @@ mod tests {
     #[test]
     fn a_column_walk_leaves_these_to_the_deform() {
         let atts: Vec<_> = (0..70).map(|_| att(4, true, 4)).collect();
-        for cols in [&[][..], &[-1, 9], &[9, 9], &[1, 2, 5], &[65], &[1601]] {
+        for cols in [&[][..], &[-1, 9], &[9, 9], &[65], &[1601]] {
             assert!(ColumnWalk::new(&atts, cols).is_none(), "{cols:?}");
         }
+        assert!(!ColumnWalk::new(&atts, &[1, 2, 5]).unwrap().sparse(&[1, 2, 5]));
+        assert!(ColumnWalk::new(&atts, &[1, 2, 7]).unwrap().sparse(&[1, 2, 7]));
         let mut walk = ColumnWalk::new(&atts, &[9]).unwrap();
         assert_eq!(walk.steps.len(), 2, "eight columns stepped over at once");
         let (img, len) = image(8, None, &[0; 32]);

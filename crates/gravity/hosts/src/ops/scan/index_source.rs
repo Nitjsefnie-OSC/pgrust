@@ -1018,7 +1018,7 @@ impl IndexSource {
         let got = if self.recipe.only || !self.proj.plain() {
             b.fill_rows(|v, n| Ok::<_, Error>(if self.next_row(v, n)? { Some(self.pos) } else { None }), heap, w)
         } else {
-            b.fill(|c| Ok::<_, Error>(if self.next_cells(c)? { Some(self.pos) } else { None }), heap, w)
+            b.fill(|c| self.next_cells(c), heap, w)
         };
         self.flush_fetches();
         self.batch = Some(b);
@@ -1064,17 +1064,35 @@ impl IndexSource {
         }
     }
 
-    /// `next` of a heap walk over table columns into an N-row window's row (`IosBatch::fill`): the cells go from the slot's
-    /// deformed columns straight into the window's lanes, with no row arrays between (one deform to the highest column
-    /// read, as `heap_fetch::project`): the same row and the same cells as `next`.
+    /// `next` of a heap walk over table columns into an N-row window (`IosBatch::fill`): a row, and those behind it that its
+    /// heap fetch resolved with it (`indexam::index_rows_behind`), while no pre-check of the qual needs them in the slot.
     fn next_cells(&mut self, cells: &mut crate::ops::scan::index_window::Cells<'_>) -> Result<bool> {
         debug_assert!(!self.recipe.only && self.proj.plain() && !self.recheck);
         if !self.open || !self.walk()? {
             return Ok(false);
         }
+        self.slot_cells(cells);
+        cells.end(self.pos.block, self.pos.off);
+        if cells.room() == 0 || self.am.is_some() || self.recipe.filter.is_some() && self.pre.on() {
+            return Ok(true);
+        }
+        let (Some(walk), Some(scan)) = (self.columns.walk(), self.scan.as_mut()) else { return Ok(true) };
+        indexam::index_rows_behind(scan, cells.room(), |t| {
+            let read = walk.read_all(t, |k, v, null| cells.put(k, v.as_u64(), null));
+            if read {
+                cells.end(types_tuple::ItemPointerGetBlockNumberNoCheck(&t.t_self), t.t_self.ip_posid);
+            }
+            read
+        });
+        Ok(true)
+    }
+
+    /// The row in the slot into the window: the cells go from its deformed columns straight into the lanes, with no row arrays
+    /// between (one deform to the highest column read, as `heap_fetch::project`): the same cells as `next`'s.
+    fn slot_cells(&mut self, cells: &mut crate::ops::scan::index_window::Cells<'_>) {
         let slot = self.slot.as_mut().expect("bound");
         if self.columns.read(slot, &self.recipe.attnos, |k, v, null| cells.put(k, v.as_u64(), null)) {
-            return Ok(true);
+            return;
         }
         let last = self.proj.last();
         if last > 0 {
@@ -1086,7 +1104,6 @@ impl IndexSource {
         for (k, &a) in self.recipe.attnos.iter().enumerate() {
             cells.put(k, vals[a as usize - 1].as_u64(), nulls[a as usize - 1]);
         }
-        Ok(true)
     }
 
     fn next_substituted(&mut self, pos: ScanPos, values: &mut [Word], isnull: &mut [u8]) -> PgResult<Subst> {

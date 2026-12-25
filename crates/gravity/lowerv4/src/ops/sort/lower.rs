@@ -107,6 +107,8 @@ pub(crate) struct RunEnd {
     pub(crate) natural: bool,
     pub(crate) resident: bool,
     w_run: i32,
+    /// The columns kept by address where a build holds them (held_text.rs).
+    held: Vec<super::held_text::Held>,
     /// What a collated key's order word is for (`Lx::key_word`): `Plain` for a top over a presorted prefix (topk_rows.rs
     /// `plain_ok`), `Sort` otherwise.
     pub(crate) key_word: KeyWord,
@@ -149,6 +151,9 @@ fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMech + 'g
     let (keylane, resident) = (crate::ops::sort::shapes::lane_key(sd, None), p.desc.finish || wide);
     let arm = Arm { keylane: keylane && res::on(px, SORT_KEYLANE), natural: res::on(px, SORT_NATURAL), resident: union_arm.is_some() || resident && res::on(px, SORT_RESIDENT), finish: wide };
     let mut end = RunEnd::over(px, k, &sd.keys, Some(sd.tlist), cols, arm);
+    if union_arm.is_none() && matches!(sd.form, gravity_decompose::ops::shared::sort::SortForm::Runs) {
+        end.held = super::held_text::columns(px, k, &end.shape);
+    }
     // ... but a wide emit the leader keeps (table/emit_group.rs `kept_on_leader`, read now that this end's expressions are
     // made, as the emit's descriptor reads it) runs site-less in one call: this end seals the run, as a serial producer's
     if wide && crate::table::emit_group::kept_on_leader(px, k) {
@@ -209,7 +214,7 @@ impl RunEnd {
         let Arm { keylane, natural, resident, .. } = arm;
         let keylane = keylane && !exact && shape.keys.len() == keys.len(); // lane_key judged the first key, which a Const key drops
         let w_run = px.frame_word(WordKey::Open { face: Face::Runs, k, j: u64::MAX, i: runs_word::END_RUN }) as i32 * 8; // D482
-        RunEnd { shape, node, finishing, keylane, natural, resident, w_run, key_word: KeyWord::Sort }
+        RunEnd { shape, node, finishing, keylane, natural, resident, w_run, held: Vec::new(), key_word: KeyWord::Sort }
     }
 
     pub(crate) fn run(&self, b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
@@ -381,16 +386,19 @@ impl RunEnd {
         b.switch_to(l_store);
         let off = b.int_bin(IntBinOp::Mul, len, rb);
         let at = b.ptr_add(run, off, 1, SORTRUN_HDR as i32);
-        if s.var() {
-            res::store_vars(b, env, run, at, &vals[..], &s.vars(), &s.payloads(mcx), s.row_bytes, s.rec_off, l_full);
-        }
         let (dv, dn) = (s.datums(), s.nulls());
+        let held = super::held_text::in_records(&self.held, row);
+        if s.var() {
+            res::store_vars(b, env, run, at, &vals[..], &s.vars(), &s.payloads(mcx), (&held, dv), s.row_bytes, s.rec_off, l_full);
+        }
         for (c, col) in s.cols.iter().enumerate() {
             let (v, null) = vals[c];
             let nb = b.conv(ConvOp::Zext, Type::I8, null);
             b.store(at, dn + c as i32, nb);
             let word = if matches!(col.form, Form::Word | Form::Code { .. }) { b.select(null, env.zero, v) } else { env.zero };
-            b.store(at, dv + 8 * c as i32, word);
+            if !held.iter().any(|h| h.col == c) {
+                b.store(at, dv + 8 * c as i32, word);
+            }
             if let Form::Image { off } = col.form {
                 let valid = b.int_bin(IntBinOp::Xor, null, t);
                 res::store_image(b, env, at, off as i32, col.tf.typlen, v, valid);

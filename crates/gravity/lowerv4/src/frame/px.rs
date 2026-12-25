@@ -272,6 +272,8 @@ pub struct Px<'g, 'p> {
     pub(crate) lazy_raises: core::cell::RefCell<Vec<(usize, usize, usize)>>,
     /// D1443: graph pipelines that run on the leader (join.drain's seeded arms over a resident keyed end, F-ARMS).
     pub(crate) serial: Vec<usize>,
+    /// The builds a sort's rows point into and the pipeline that reads those rows (ops/sort/held_text.rs).
+    pub(crate) held_texts: Vec<(usize, usize)>,
     /// D3024 (b): graph pipelines whose keyed group emit runs wide (table/emit_group.rs `Emit::new`, made before the end): a
     /// row sort or top at their end takes section ends though the decomposer's descriptor is serial (ops/sort/lower.rs,
     /// topk_rows.rs). D3336 (A2 (iii)): and a CTE store's reader whose sort its record claims fill (ops/ctescan/lower.rs).
@@ -357,7 +359,7 @@ impl<'g, 'p> Px<'g, 'p> {
             pass_after: Vec::new(),
             new_slots: 0,
             unions: Vec::new(),
-            lazy: Vec::new(), seek_keyed: Vec::new(), locks: Vec::new(), lock_plan: Default::default(), recheck_hold: Vec::new(), recheck_hold_epq: Vec::new(), held_sort: Vec::new(), serial: Vec::new(), wide: PgVec::new_in(gx.mcx), runs: PgVec::new_in(gx.mcx),
+            lazy: Vec::new(), seek_keyed: Vec::new(), locks: Vec::new(), lock_plan: Default::default(), recheck_hold: Vec::new(), recheck_hold_epq: Vec::new(), held_sort: Vec::new(), serial: Vec::new(), held_texts: Vec::new(), wide: PgVec::new_in(gx.mcx), runs: PgVec::new_in(gx.mcx),
             recheck: Vec::new(),
             held_at: Vec::new(),
             site_pins: Vec::new(),

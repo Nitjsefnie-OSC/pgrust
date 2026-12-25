@@ -40,6 +40,8 @@ pub struct RowCmp {
     /// W8-SETOP-WIDEKEYS: the var section's `(coll, kflags)` words (`VarShape::keys`) when a key is past `ROWCMP_KEYS`
     /// (`cmp_far` reads theirs there, as `procs` points into the table); 0 otherwise.
     far: usize,
+    /// Each var key's datum word in the row, in words: where a text not copied into the run lies (`text`).
+    words: [u16; ROWCMP_KEYS],
 }
 
 /// D1581 (G4): a run row's sort head (`RowCmp::head`), 24 bytes as PostgreSQL's SortTuple: key 0's word, its payload's
@@ -698,7 +700,7 @@ impl Head {
 impl RowCmp {
     /// A fixed run's: `nkey` keys, their images in `spec`.
     pub const fn fixed(nkey: usize, spec: SortSpec) -> RowCmp {
-        RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, hashed: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
+        RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, hashed: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0, words: [0; ROWCMP_KEYS] }
     }
 
     /// # Safety
@@ -727,6 +729,13 @@ impl RowCmp {
             }
             if c.nkey > ROWCMP_KEYS {
                 c.far = v.keys as usize;
+            }
+            for k in 0..c.nkey.min(ROWCMP_KEYS) {
+                let (off, len, _) = c.key(k);
+                // bounded("key-columns: the var columns of one sort row, at most MaxTupleAttributeNumber (1664)")
+                if let Some(i) = (0..v.nvar).find(|&i| len == VAR_WIDTH as usize && *v.slots.add(2 * i + 1) as usize == off) {
+                    c.words[k] = nkey as u16 + *v.slots.add(2 * i) as u16;
+                }
             }
             c.exact = (0..c.nkey).any(|k| *v.keys.add(2 * k + 1) & KFLAG_USER != 0);
             c.lenient = (0..c.nkey).any(|k| *v.keys.add(2 * k + 1) & (KFLAG_HOSTED | KFLAG_TOTAL) == KFLAG_HOSTED);
@@ -845,7 +854,7 @@ impl RowCmp {
             return if self.nkey > 1 { [f0, w0, *w.add(2), *w.add(3)] } else { [f0, w0, 0, 0] };
         }
         let Some((off, desc)) = self.bytes_key(0).filter(|_| f0 == 1) else { return [f0, w0, 0, 0] };
-        let (b, mut next) = (var_payload(row.add(off)), [0u8; 16]);
+        let (b, mut next) = (self.text(0, row.add(off)), [0u8; 16]);
         if b.len() > 8 {
             let n = b.len().min(24) - 8;
             next[..n].copy_from_slice(&b[8..8 + n]);
@@ -940,7 +949,7 @@ impl RowCmp {
     /// `row` is run row `i` of the table; `heads_ok()`.
     pub(crate) unsafe fn head(&self, row: *const u8, i: u32) -> Head {
         let (f, w) = (*(row as *const u64), *(row as *const u64).add(1));
-        let (p, n) = if f == 1 { let s = var_payload(row.add(self.key(0).0)); (s.as_ptr(), s.len() as u32) } else { (core::ptr::null(), 0) };
+        let (p, n) = if f == 1 { let s = self.text(0, row.add(self.key(0).0)); (s.as_ptr(), s.len() as u32) } else { (core::ptr::null(), 0) };
         debug_assert!(f <= 2 && n <= Head::LEN, "a key 0 flag past NULLS LAST or a payload past a varlena's");
         Head { w, p, nf: n | (f as u32) << 30, i }
     }
@@ -977,7 +986,20 @@ impl RowCmp {
         if len != VAR_WIDTH as usize {
             return Ordering::Equal; // a WORD_WIDTH entry without its comparator: never laid (runs/keylane.rs pairs it with one)
         }
-        self.var_cmp(k, var_payload(sa), var_payload(sb))
+        self.var_cmp(k, self.text(k, sa), self.text(k, sb))
+    }
+
+    /// The payload of key `k`'s text (under `ROWCMP_KEYS`, no NULL) in the row whose var slot for it is `slot`: its copy's,
+    /// or, where the slot names none, the one its datum word points at (a text a hash build's record holds, lowerv4
+    /// ops/sort/held_text.rs: its header is a plain or a short one).
+    /// # Safety
+    /// `slot` lies in a live run row of this table.
+    pub(crate) unsafe fn text(&self, k: usize, slot: *const u8) -> &'static [u8] {
+        if (slot as *const u32).read_unaligned() != 0 {
+            return var_payload(slot);
+        }
+        let word = slot.sub(self.key(k).0).add(8 * self.words[k] as usize) as *const u64;
+        crate::dict::reps::varlena_bytes(word.read_unaligned() as usize as *const u8)
     }
 
     /// A by-reference key's payloads compared (`tail`'s, a head's): a bpchar's trailing blanks trimmed, then the bytes or the

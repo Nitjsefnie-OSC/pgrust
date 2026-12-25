@@ -1166,15 +1166,13 @@ fn perform_base_backup<'mcx>(
 
     let total_checksum_failures = TOTAL_CHECKSUM_FAILURES.with(Cell::get);
     if total_checksum_failures != 0 {
-        if total_checksum_failures > 1 {
-            let _ = ereport(WARNING)
-                .errmsg_plural(
-                    format!("{total_checksum_failures} total checksum verification failure"),
-                    format!("{total_checksum_failures} total checksum verification failures"),
-                    total_checksum_failures as u64,
-                )
-                .finish(loc("perform_base_backup"));
-        }
+        let _ = ereport(WARNING)
+            .errmsg_plural(
+                format!("{total_checksum_failures} total checksum verification failure"),
+                format!("{total_checksum_failures} total checksum verification failures"),
+                total_checksum_failures as u64,
+            )
+            .finish(loc("perform_base_backup"));
         return ereport(ERROR)
             .errcode(types_error::ERRCODE_DATA_CORRUPTED)
             .errmsg("checksum verification failure during base backup")
@@ -2076,7 +2074,7 @@ fn sendFile(
     _tarWritePadding(sink, state, bytes_done as usize)?;
     fd::CloseTransientFile(fd);
 
-    if checksum_failures > 1 {
+    if checksum_failures > 0 {
         let _ = ereport(WARNING)
             .errmsg_plural(
                 format!(

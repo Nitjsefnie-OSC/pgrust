@@ -24,7 +24,7 @@ mod tests;
 use datum::{Bytea, Varlena};
 use mcx::{Mcx, PgVec};
 use stringinfo::StringInfo;
-use types_core::{C_COLLATION_OID, Oid, OidIsValid, POSIX_COLLATION_OID};
+use types_core::{C_COLLATION_OID, DEFAULT_COLLATION_OID, Oid, OidIsValid, POSIX_COLLATION_OID};
 use types_error::{PgError, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INDETERMINATE_COLLATION};
 use types_tuple::varatt;
 
@@ -106,9 +106,16 @@ fn collation_is_c_known(collid: Oid) -> bool {
     collid == C_COLLATION_OID || collid == POSIX_COLLATION_OID
 }
 
+/// A collation under which text is equal only where its bytes are, known without its row: C, POSIX, and the database's
+/// default (no database's locale is nondeterministic: pg_locale's `init_database_collation`, as C's).
+#[inline(always)]
+pub fn bytes_decide_equality(collid: Oid) -> bool {
+    collid == DEFAULT_COLLATION_OID || collation_is_c_known(collid)
+}
+
 #[inline]
 pub(crate) fn collation_is_deterministic(collid: Oid) -> PgResult<bool> {
-    if collation_is_c_known(collid) {
+    if bytes_decide_equality(collid) {
         Ok(true)
     } else {
         pg_locale_seams::collation_is_deterministic::call(collid)
@@ -211,7 +218,7 @@ pub fn text_collation_is_raw_bytes(collid: Oid) -> PgResult<bool> {
 
 pub fn texteq(t1: &[u8], t2: &[u8], collid: Oid) -> PgResult<bool> {
     check_collation_set(collid)?;
-    if collation_is_c_known(collid) {
+    if bytes_decide_equality(collid) {
         return Ok(t1.len() == t2.len() && t1 == t2);
     }
     texteq_slow(t1, t2, collid)

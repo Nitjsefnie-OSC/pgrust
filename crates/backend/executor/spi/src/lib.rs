@@ -283,6 +283,11 @@ fn teardown_connection(conn: SpiConnection) {
 }
 
 pub fn SPI_finish() -> PgResult<i32> {
+    // the environment ends with this connection; drop the cursors that read it
+    let env = current_query_env();
+    if !env.is_null() {
+        portalmem::DropQueryEnvPortals(env)?;
+    }
     let Some((conn, depth)) = SPI_STACK.with(|s| {
         let mut s = s.borrow_mut();
         s.pop().map(|c| (c, s.len()))

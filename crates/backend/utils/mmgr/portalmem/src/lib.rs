@@ -746,15 +746,20 @@ pub fn PortalDrop(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<()> {
     // One borrow for the checks + one extraction borrow + one field-clear
     // borrow on the happy path (was ~18 borrow round trips per drop —
     // select1-gate prepared attribution). Seam callouts stay borrow-free.
-    // A served portal frees its Gravity exec slot before anything else (the
-    // snapshot it holds must be unregistered before resource-owner release).
-    end_served(portal);
     let park_candidate = {
         let p = portal.borrow();
         if p.portalPinned {
             return Err(ereport(ERROR)
                 .errcode(ERRCODE_INVALID_CURSOR_STATE)
                 .errmsg(format!("cannot drop pinned portal \"{}\"", p.name.as_str()))
+                .into_error()
+                .into());
+        }
+        // its creator still uses it (CVE-2026-116332)
+        if p.status == PORTAL_NEW || p.status == PORTAL_DEFINED {
+            return Err(ereport(ERROR)
+                .errcode(ERRCODE_INVALID_CURSOR_STATE)
+                .errmsg(format!("cannot drop portal \"{}\" while it is being set up", p.name.as_str()))
                 .into_error()
                 .into());
         }
@@ -767,6 +772,9 @@ pub fn PortalDrop(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<()> {
         }
         !p.plansource.is_null()
     };
+    // A served portal frees its Gravity exec slot before anything else (the
+    // snapshot it holds must be unregistered before resource-owner release).
+    end_served(portal);
     // declared before every local that holds the portal's memory, so it drops (ends the owner) after them all
     let _owner_end = EndMemoryOwner(portal);
 
@@ -1240,7 +1248,7 @@ pub fn PortalHashTableDeleteAll() -> PgResult<()> {
     loop {
         let next = with_mgr(|m| {
             m.scan_order()
-                .find(|p| p.borrow().status != PORTAL_ACTIVE)
+                .find(|p| !matches!(p.borrow().status, PORTAL_ACTIVE | PORTAL_NEW | PORTAL_DEFINED))
                 .cloned()
         });
         match next {
@@ -1248,6 +1256,15 @@ pub fn PortalHashTableDeleteAll() -> PgResult<()> {
             _ => return Ok(()),
         }
     }
+}
+
+/// Drops the portals over `env`, whose tables go away with it (CVE-2026-120143).
+pub fn DropQueryEnvPortals(env: QueryEnvHandle) -> PgResult<()> {
+    while let Some(portal) = with_mgr(|m| m.scan_order().find(|p| p.borrow().queryEnv == env).cloned()).flatten() {
+        portal.borrow_mut().portalPinned = false;
+        PortalDrop(&portal, false)?;
+    }
+    Ok(())
 }
 
 fn HoldPortal(portal: &Portal<'static>) -> PgResult<()> {
@@ -1361,8 +1378,9 @@ pub fn AtAbort_Portals() -> PgResult<()> {
         }
 
         // Created in this transaction: a READY portal might refer to objects
-        // created in the failed transaction.
-        if portal.borrow().status == PORTAL_READY {
+        // created in the failed transaction, and one still being set up is
+        // failed so that PortalDrop takes it later.
+        if matches!(portal.borrow().status, PORTAL_NEW | PORTAL_DEFINED | PORTAL_READY) {
             MarkPortalFailed(&portal)?;
         }
 
@@ -1421,11 +1439,18 @@ pub fn AtCleanup_Portals() -> PgResult<()> {
 
 pub fn PortalErrorCleanup() -> PgResult<()> {
     for portal in portals_in_scan_order() {
-        if !portal.borrow().autoHeld {
-            continue;
+        let (auto_held, status) = {
+            let p = portal.borrow();
+            (p.autoHeld, p.status)
+        };
+        if auto_held {
+            portal.borrow_mut().portalPinned = false;
+            PortalDrop(&portal, false)?;
+        } else if status == PORTAL_NEW || status == PORTAL_DEFINED {
+            // a portal set up in an already aborted transaction: its creator is gone
+            portal.borrow_mut().portalPinned = false;
+            MarkPortalFailed(&portal)?;
         }
-        portal.borrow_mut().portalPinned = false;
-        PortalDrop(&portal, false)?;
     }
     Ok(())
 }
@@ -1526,7 +1551,7 @@ fn at_subabort_inner(
         }
 
         let status = portal.borrow().status;
-        if status == PORTAL_READY || status == PORTAL_ACTIVE {
+        if matches!(status, PORTAL_NEW | PORTAL_DEFINED | PORTAL_READY | PORTAL_ACTIVE) {
             MarkPortalFailed(&portal)?;
         }
 

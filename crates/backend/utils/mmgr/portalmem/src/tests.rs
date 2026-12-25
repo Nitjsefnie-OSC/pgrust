@@ -112,6 +112,67 @@ fn define_simple(portal: &Portal<'static>, source: &str) {
     .unwrap();
 }
 
+// PortalDrop of a portal whose setup is over, which most tests skip.
+fn drop_portal(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<()> {
+    let status = portal.borrow().status;
+    if matches!(status, PORTAL_NEW | PORTAL_DEFINED) {
+        portal.borrow_mut().status = PORTAL_READY;
+    }
+    PortalDrop(portal, isTopCommit)
+}
+
+// CVE-2026-116332
+#[test]
+fn a_portal_being_set_up_is_not_dropped() {
+    setup();
+    let portal = CreatePortal("c", false, false).unwrap();
+    for define in [false, true] {
+        if define {
+            define_simple(&portal, "q");
+        }
+        let err = PortalDrop(&portal, false).unwrap_err();
+        assert_eq!(err.sqlstate(), ERRCODE_INVALID_CURSOR_STATE);
+        assert_eq!(err.message(), "cannot drop portal \"c\" while it is being set up");
+        PortalHashTableDeleteAll().unwrap();
+        assert!(in_table(&portal));
+    }
+    // its creator failed: the abort marks it failed, and it can go
+    AtAbort_Portals().unwrap();
+    assert_eq!(portal.borrow().status, PORTAL_FAILED);
+    PortalDrop(&portal, false).unwrap();
+
+    CUR_SUBID.set(9);
+    let portal = CreatePortal("c", false, false).unwrap();
+    AtSubAbort_Portals(9, 1, ResourceOwner::NULL, ResourceOwner::NULL).unwrap();
+    assert_eq!(portal.borrow().status, PORTAL_FAILED);
+    AtSubCleanup_Portals(9).unwrap();
+    assert!(GetPortalByName(Some("c")).is_none());
+}
+
+// CVE-2026-120143
+#[test]
+fn portals_go_with_their_query_environment() {
+    setup();
+    let mk = |name: &str, env: u64| {
+        let p = CreatePortal(name, false, false).unwrap();
+        define_simple(&p, "q");
+        let mut b = p.borrow_mut();
+        b.status = PORTAL_READY;
+        b.queryEnv = QueryEnvHandle(env);
+        b.portalPinned = true;
+        drop(b);
+        p
+    };
+    mk("a", 7);
+    let other = mk("b", 8);
+    mk("c", 7);
+    DropQueryEnvPortals(QueryEnvHandle(7)).unwrap();
+    assert_eq!(table_len(), 1);
+    assert!(in_table(&other));
+    other.borrow_mut().portalPinned = false;
+    PortalDrop(&other, false).unwrap();
+}
+
 #[test]
 fn create_lookup_drop() {
     setup();
@@ -131,7 +192,7 @@ fn create_lookup_drop() {
     assert!(GetPortalByName(Some("nope")).is_none());
     assert!(GetPortalByName(None).is_none());
 
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
     assert!(GetPortalByName(Some("c1")).is_none());
     let ev = events();
     assert_eq!(ev[0], "cleanup(c1)");
@@ -150,10 +211,11 @@ fn duplicate_name_semantics() {
     assert_eq!(err.sqlstate(), ERRCODE_DUPLICATE_CURSOR);
     assert!(err.message().contains("cursor \"dup\" already exists"));
 
+    a.borrow_mut().status = PORTAL_READY;
     let b = CreatePortal("dup", true, true).unwrap();
     assert!(!a.ptr_eq(&b));
     assert!(GetPortalByName(Some("dup")).unwrap().ptr_eq(&b));
-    PortalDrop(&b, false).unwrap();
+    drop_portal(&b, false).unwrap();
 }
 
 #[test]
@@ -165,7 +227,7 @@ fn overlong_names_truncate_and_collide() {
     assert_eq!(a.borrow().name.len(), MAX_PORTALNAME_LEN - 1);
     let Err(err) = CreatePortal(&long_b, false, false) else { panic!("expected error") };
     assert_eq!(err.sqlstate(), ERRCODE_DUPLICATE_CURSOR);
-    PortalDrop(&a, false).unwrap();
+    drop_portal(&a, false).unwrap();
 }
 
 // dynahash keys the first 63 BYTES: names whose byte 63 splits a multibyte
@@ -180,10 +242,10 @@ fn split_character_at_byte_63_keeps_names_distinct() {
     assert_eq!(a.borrow().name.as_str(), "a".repeat(62));
     assert!(GetPortalByName(Some(&name_a)).unwrap().ptr_eq(&a));
     assert!(GetPortalByName(Some(&name_b)).unwrap().ptr_eq(&b));
-    PortalDrop(&a, false).unwrap();
+    drop_portal(&a, false).unwrap();
     assert!(GetPortalByName(Some(&name_a)).is_none());
     assert!(GetPortalByName(Some(&name_b)).unwrap().ptr_eq(&b));
-    PortalDrop(&b, false).unwrap();
+    drop_portal(&b, false).unwrap();
 }
 
 // wio P334: ROLLBACK of many open portals walks the table once in scan order
@@ -230,11 +292,11 @@ fn parked_portal_contexts_leave_the_context_tree() {
     let before = portal_children();
     let p = CreatePortal("b50_parked", false, false).unwrap();
     assert_eq!(portal_children(), before + 1);
-    PortalDrop(&p, false).unwrap();
+    drop_portal(&p, false).unwrap();
     assert_eq!(portal_children(), before);
     let q = CreatePortal("b50_reused", false, false).unwrap();
     assert_eq!(portal_children(), before + 1);
-    PortalDrop(&q, false).unwrap();
+    drop_portal(&q, false).unwrap();
 }
 
 #[test]
@@ -243,8 +305,8 @@ fn create_new_portal_skips_conflicts() {
     let taken = CreatePortal("<unnamed portal 1>", false, false).unwrap();
     let fresh = CreateNewPortal().unwrap();
     assert_eq!(fresh.borrow().name.as_str(), "<unnamed portal 2>");
-    PortalDrop(&taken, false).unwrap();
-    PortalDrop(&fresh, false).unwrap();
+    drop_portal(&taken, false).unwrap();
+    drop_portal(&fresh, false).unwrap();
 }
 
 #[test]
@@ -270,7 +332,7 @@ fn define_query_stores_and_shares_handles() {
         assert_eq!(p.qc.commandTag, CMDTAG_SELECT);
         assert_eq!(p.qc.nprocessed, 0);
     }
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
     assert!(events().contains(&"release_cplan(11)".to_owned()));
     assert!(portal.borrow().cplan.is_null());
     assert!(portal.borrow().stmts.is_null());
@@ -298,7 +360,7 @@ fn mark_transitions() {
     MarkPortalDone(&portal).unwrap();
     assert_eq!(portal.borrow().status, PORTAL_DONE);
     assert_eq!(events(), vec!["cleanup(t)".to_owned()]);
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
     assert!(!events().contains(&"cleanup(t)".to_owned()));
 }
 
@@ -313,7 +375,7 @@ fn pinned_portal_rules() {
     assert!(PreCommit_Portals(false).is_err());
     UnpinPortal(&portal).unwrap();
     assert!(UnpinPortal(&portal).is_err());
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
 }
 
 #[test]
@@ -326,7 +388,7 @@ fn hold_store_lifecycle() {
     assert!(portal.borrow().holdContext.is_some());
     assert_eq!(events(), vec!["ts_begin(true)".to_owned()]);
 
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
     assert!(events().contains(&"ts_end(42)".to_owned()));
     assert!(portal.borrow().holdStore.is_null());
     assert!(portal.borrow().holdContext.is_none());
@@ -403,6 +465,7 @@ fn precommit_holds_holdable_and_drops_the_rest() {
     }
     let plain = CreatePortal("plain", false, false).unwrap();
     define_simple(&plain, "q2");
+    plain.borrow_mut().status = PORTAL_READY;
     let held_over = CreatePortal("old", false, false).unwrap();
     held_over.borrow_mut().createSubid = InvalidSubTransactionId;
 
@@ -496,7 +559,7 @@ fn hold_frees_the_stmts_handle_with_the_plan() {
     assert!(ev.contains(&"release_cplan(13)".to_owned()), "{ev:?}");
     assert!(ev.contains(&"stmt_list_free(12)".to_owned()), "{ev:?}");
 
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
     assert!(!events().contains(&"stmt_list_free(12)".to_owned()));
 }
 
@@ -505,6 +568,7 @@ fn at_cleanup_unpins_and_warns_on_unrun_hook() {
     setup();
     let portal = CreatePortal("cl", false, false).unwrap();
     define_simple(&portal, "q");
+    portal.borrow_mut().status = PORTAL_FAILED;
     portal.borrow_mut().portalPinned = true;
 
     AtCleanup_Portals().unwrap();
@@ -518,12 +582,13 @@ fn error_cleanup_drops_only_auto_held() {
     let auto_held = CreatePortal("auto", false, false).unwrap();
     auto_held.borrow_mut().autoHeld = true;
     auto_held.borrow_mut().portalPinned = true;
+    auto_held.borrow_mut().status = PORTAL_READY;
     let normal = CreatePortal("norm", false, false).unwrap();
 
     PortalErrorCleanup().unwrap();
     assert!(GetPortalByName(Some("auto")).is_none());
     assert!(GetPortalByName(Some("norm")).is_some());
-    PortalDrop(&normal, false).unwrap();
+    drop_portal(&normal, false).unwrap();
 }
 
 #[test]
@@ -547,7 +612,7 @@ fn subxact_lifecycle() {
     AtSubAbort_Portals(6, 1, ResourceOwner::from_parts(901, 1), parent_owner).unwrap();
     assert_eq!(portal.borrow().createSubid, 1);
 
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
 }
 
 #[test]
@@ -589,7 +654,7 @@ fn upper_portal_used_in_failed_subxact_reattaches() {
     assert!(events().contains(&format!("new_parent({owner_slot},950)")));
     portal.borrow_mut().createSubid = InvalidSubTransactionId;
     AtCleanup_Portals().unwrap();
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
 }
 
 #[test]
@@ -615,7 +680,7 @@ fn hold_pinned_portals_and_ready_scan() {
     assert!(events().contains(&"persist(pin)".to_owned()));
 
     pinned.borrow_mut().portalPinned = false;
-    PortalDrop(&pinned, false).unwrap();
+    drop_portal(&pinned, false).unwrap();
     assert!(ThereAreNoReadyPortals());
 }
 
@@ -645,7 +710,7 @@ fn forget_portal_snapshots_balances() {
     ACTIVE_SNAPS.set(1);
     let err = ForgetPortalSnapshots().unwrap_err();
     assert!(err.message().contains("did not account"));
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
 }
 
 #[test]
@@ -656,6 +721,7 @@ fn delete_all_skips_active() {
     active.borrow_mut().status = PORTAL_READY;
     MarkPortalActive(&active).unwrap();
     let other = CreatePortal("oth", false, false).unwrap();
+    other.borrow_mut().status = PORTAL_READY;
 
     PortalHashTableDeleteAll().unwrap();
     assert!(GetPortalByName(Some("act")).is_some());
@@ -663,7 +729,7 @@ fn delete_all_skips_active() {
     drop(other);
 
     MarkPortalDone(&active).unwrap();
-    PortalDrop(&active, false).unwrap();
+    drop_portal(&active, false).unwrap();
 }
 
 #[test]
@@ -693,7 +759,7 @@ fn pg_cursor_rows_filters_and_orders() {
     drop(rows);
 
     for p in [&first, &hidden, &undefined, &second] {
-        PortalDrop(p, false).unwrap();
+        drop_portal(p, false).unwrap();
     }
 }
 
@@ -725,7 +791,7 @@ fn cleanup_hook_failure_leaves_hook_armed() {
     // C: portal->cleanup = NULL only after a successful hook return.
     assert_eq!(portal.borrow().cleanup, PortalCleanupHook::PortalCleanup);
     CLEANUP_FAILS.set(false);
-    PortalDrop(&portal, false).unwrap();
+    drop_portal(&portal, false).unwrap();
 }
 
 // portalmem.c:225 CreatePortal: MemoryContextSetIdentifier(portalContext,
@@ -742,12 +808,12 @@ fn unnamed_portal_context_ident_is_unnamed() {
     };
     assert_eq!(ident_of(&unnamed).as_deref(), Some("<unnamed>"));
     assert_eq!(ident_of(&named).as_deref(), Some("c_ident"));
-    PortalDrop(&named, false).unwrap();
-    PortalDrop(&unnamed, false).unwrap();
+    drop_portal(&named, false).unwrap();
+    drop_portal(&unnamed, false).unwrap();
     // A parked (recycled) context comes back re-identified, never stale.
     let again = CreatePortal("", false, false).unwrap();
     assert_eq!(ident_of(&again).as_deref(), Some("<unnamed>"));
-    PortalDrop(&again, false).unwrap();
+    drop_portal(&again, false).unwrap();
 }
 
 // C 18.6 (hashtext = hash_bytes): '' -> bucket 13, 'a' -> 1, 'b' -> 0 in
@@ -809,7 +875,7 @@ fn taken_parked_portal_context_is_identified_unnamed() {
     assert!(taken.ptr_eq(&shell));
     let ident = taken.borrow().portalContext.as_ref().expect("portalContext").ident();
     assert_eq!(ident.as_deref(), Some("<unnamed>"));
-    PortalDrop(&taken, false).unwrap();
+    drop_portal(&taken, false).unwrap();
 }
 
 // portalmem.c:1214: portals created mid-HoldPortal shift the scan order.
@@ -832,11 +898,11 @@ fn hold_pinned_portals_survives_portals_created_while_holding() {
     assert_eq!(events().iter().filter(|e| e.starts_with("persist(")).count(), 2);
     for p in [&first, &second] {
         p.borrow_mut().portalPinned = false;
-        PortalDrop(p, false).unwrap();
+        drop_portal(p, false).unwrap();
     }
     for i in 0..24 {
         let p = GetPortalByName(Some(&format!("spawned{i}"))).unwrap();
-        PortalDrop(&p, false).unwrap();
+        drop_portal(&p, false).unwrap();
     }
 }
 
@@ -849,7 +915,7 @@ fn define_query_source_copy_is_freed_with_the_portal() {
         PortalDefineQuery(&portal, None, text, CMDTAG_SELECT, StmtListHandle::NULL, CachedPlanHandle::NULL)
             .unwrap();
         assert_eq!(portal.borrow().sourceText.unwrap(), text);
-        PortalDrop(&portal, false).unwrap();
+        drop_portal(&portal, false).unwrap();
     };
     let top_used = || with_mgr(|m| m.top.used()).unwrap();
     for _ in 0..(2 * PORTAL_POOL_MAX) {

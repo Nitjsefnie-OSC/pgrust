@@ -199,6 +199,21 @@ fn grouped_run_form_writes_every_group_once_with_its_slots_and_validity() {
     }
 }
 
+/// A run form's results have a quarter of the region: groups as many as their pairs pass it in a region of twice the pairs'
+/// bytes, and the owner phase folds from the start again. `resume`, set at the open, tells the driver (section.rs `own_all`)
+/// not to give the pairs back as it goes.
+#[test]
+fn the_run_form_says_at_its_open_that_it_may_fold_twice() {
+    let layout = RecordLayout::new_nn(&[KeyKind::I64, KeyKind::I64], &[SlotKind::Count]).partitioned_by(1);
+    let f = DistinctFold { pair: layout, words: 1, form: FORM_PAIRS, topk: 0, reps: [(REP_NONE, 0); MAX_REPS] };
+    let (fns, pairs) = (distinct_fold_fns(&f, 5), 1usize << 20);
+    let bytes = 2 * pairs * layout.size() as usize;
+    let mut region = vec![0u64; bytes / 8];
+    assert!(unsafe { (fns.open)(fns.params.as_ptr(), region.as_mut_ptr() as *mut u8, bytes) } > 0);
+    let top = unsafe { OwnerTop::view(region.as_ptr() as *const u8) };
+    assert!(top.resume != 0 && pairs * f.accumulator().size() as usize > top.resume as usize);
+}
+
 #[test]
 fn text_group_key_keeps_the_least_representative_across_parts() {
     // (fp lo, fp hi, user) with the phrase's representative `part << 32 | code`, no validity word (MinCode by its word)

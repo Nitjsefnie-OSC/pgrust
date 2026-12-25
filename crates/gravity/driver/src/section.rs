@@ -823,9 +823,12 @@ fn own_all_lent(step: &mut cancelpoll::Step, merge: &dyn Merge, ctx: *mut gravit
     // in the grown one, and the partitions before it are not folded again. `round1` folds from partition `from` on; its
     // error carries the partition it stopped at (`1 << pbits`: the round's end).
     // a large one-round fold gives each partition's phase-1 records back as it is folded, so the owner's runs grow into the
-    // room they leave: only where no partition can overflow its table and so none is folded twice (a table space of four
-    // times the largest partition's records, half of it slots at most half full, and no spare cut from a partial's region)
-    let gives = held >= FOLD_GIVES_MIN && !two_round && !bounded && kept.is_none() && spare_len == 0 && region.len >= ask && {
+    // room they leave: only where no partition is folded twice. None can overflow its table (a table space of four times the
+    // largest partition's records, half of it slots at most half full, and no spare cut from a partial's region) nor the
+    // runs: `ask` holds every record in the runs form alone, while a grouped DISTINCT's fold (`resume` set at its open) has
+    // a quarter of the region for accumulators wider than its pairs and starts over in a grown one (D3878, below)
+    let runs_form = |t: &gravity_abi::breaker::OwnerTop| t.n == 0 && t.round2_off == 0 && t.resume == 0;
+    let gives = held >= FOLD_GIVES_MIN && !two_round && !bounded && kept.is_none() && spare_len == 0 && region.len >= ask && runs_form(raw::owner_top(region)) && {
         bufs.parts.resize(1 << pbits, 0); // alloc: Cold
         let most = |b: &OwnBufs| b.parts.iter().copied().max().unwrap_or(0) as usize;
         let space = region.len.saturating_sub(raw::owner_top(region).table_off as usize);

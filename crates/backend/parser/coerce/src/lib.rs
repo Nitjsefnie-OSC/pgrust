@@ -309,6 +309,18 @@ fn coerce_record_to_complex<'mcx>(
     let args = match node.as_row_expr() {
         Some(r) => r.args.clone_in(mcx)?,
         None => match node.as_var() {
+            // A caller outside the parser (a SQL function's result) has no namespace to find the row's columns in
+            // (PostgreSQL e755aff).
+            Some(v)
+                if v.varattno == types_core::InvalidAttrNumber
+                    && pstate.p_namespace.is_empty()
+                    && pstate.parentParseState.is_none() =>
+            {
+                return Err(Box::new(
+                    record_cast_error(pstate, targetTypeId, Option::None, node_errloc)
+                        .with_hint("Cast the whole-row variable to the desired type explicitly."),
+                ));
+            }
             Some(v) if v.varattno == types_core::InvalidAttrNumber => {
                 // upstream 9108fed3eda9 (18.5): Fix parsing of parenthesised OLD/NEW in RETURNING list.
                 parse_relation_seams::expand_nsitem_vars_at::call(mcx, pstate, v)?

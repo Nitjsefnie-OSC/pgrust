@@ -3,6 +3,7 @@
 //! chain-spill.plan (three hash joins, the largest build in the middle) and chain-nest-spill.plan (the largest build first,
 //! then a nested loop over an index with a Memoize, then a hash join), their statements in them. insert-spill.plan and
 //! update-resident.plan write the groups of such a chain: before an INSERT the build spills, before an UPDATE it does not.
+//! right-numeric-spill.plan sums a numeric column by group over a RIGHT join, whose unmatched rows a drain hands on.
 use gravity_lowerv4_it as common;
 
 use gravity_program::ClaimKind;
@@ -43,4 +44,9 @@ fn a_build_whose_groups_an_insert_writes_spills() {
 #[test]
 fn a_build_whose_groups_an_update_writes_stays_in_memory() {
     assert_eq!(passes("update-resident.plan", "cs_p ").0, []);
+}
+
+#[test]
+fn a_build_whose_unmatched_rows_go_into_numeric_sums_spills() {
+    spills("right-numeric-spill.plan", "rj_r ");
 }

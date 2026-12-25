@@ -886,7 +886,7 @@ const HELD: i64 = 2;
 
 /// `Pull::Grow` for CTE `k` (InitPlan `i`), not quiet: the effects licence to run ahead (no VOLATILE call by the InitPlan's
 /// effects, no lock or write; never in the plan-order run), and every pipeline of its pulled set and of the recursive
-/// union's term set (`RECURSIVE_SET`) reads a table, a constant, a VALUES list or a slot through filters, gates, projections, set-operation steps and unpruned union arms whose
+/// union's term set (`RECURSIVE_SET`) reads a table, an index of initdb's operators, a constant, a VALUES list or a slot through filters, gates, projections, running window steps, set-operation steps and unpruned union arms whose
 /// expressions hold no user code, no value of a user type (so no key a step compares is one) and no VOLATILE call (the
 /// effects home's `user_fn`, which reads decompose's `effects::user_code` as D439's cap does, `user_typed`, `volatile`, `volatile_check`), with no group, ending in a store. Anything
 /// else, fail closed, pulls one row per miss: user code's raise leaves SPI, GUC or snapshot state the statement cannot
@@ -908,6 +908,7 @@ fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompos
         let src = match &p.source {
             Source::Range { .. } | Source::Const | Source::Breaker { .. } => true,
             Source::Values { lists, .. } => lists.iter().all(still),
+            Source::Index { indexid, keys, recheck, .. } => crate::effects::initdb_index(gx, *indexid, keys) && keys.iter().map(|x| x.value).chain(recheck.iter()).all(still),
             _ => false,
         };
         let end = matches!(gx.end_kind(q), EndKind::Sink | EndKind::Breaker(BreakerKind::Materialize));
@@ -916,11 +917,17 @@ fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompos
                 Op::Filter(n) | Op::Gate(n) => still(*n),
                 Op::Project(l) => l.iter().all(still),
                 Op::SetOp(_) => true,
+                // its rows leave one behind the other: an error of the step's is held behind the rows before it
+                Op::Running(w) => crate::effects::window_still(&w.win, &still),
                 Op::Append(AppendDesc::Arm { prune: None, .. } | AppendDesc::Feed { .. }) => true,
                 _ => false,
             })
     });
-    grows.then_some(l)
+    if !grows {
+        return None;
+    }
+    fires::fire("lower.cte.grow"); // shapecheck fire signal: a pulled CTE that may raise takes as many rows as are stored
+    Some(l)
 }
 
 /// D3256 (`cte.batch`; a grouped CTE read by an InitPlan and by a merge join's sort): CTE `k` (InitPlan `i`) that

@@ -712,17 +712,17 @@ pub fn trim_array_internal<'m>(
             .with_sqlstate(ERRCODE_ARRAY_ELEMENT_ERROR),
         ));
     }
+    // Nothing is left: with a lower bound of INT_MIN the upper bound below would not fit.
+    if n == array_length {
+        return construct_empty_array(mcx, arr_elemtype(v));
+    }
     let mut lower = [0i32; MAXDIM];
     let mut upper = [0i32; MAXDIM];
     let lower_provided = [false; MAXDIM];
     let mut upper_provided = [false; MAXDIM];
     if ndim > 0 {
-        // C trim_array computes `ARR_LBOUND(v)[0] + array_length - n - 1`
-        // bare under -fwrapv; lbs[0] == i32::MIN with n == array_length wraps
-        // to i32::MAX in C (DIV-3, p1-laneai — CI cluster find, same class as
-        // DIV-1). ArrayCheckBounds guarantees lbs[0] + array_length itself
-        // fits.
-        upper[0] = (lbs[0] + array_length).wrapping_sub(n).wrapping_sub(1);
+        // fits: ArrayCheckBounds bounds lbs[0] + array_length, and n < array_length here
+        upper[0] = lbs[0] + array_length - n - 1;
         upper_provided[0] = true;
     }
     ::arrayfuncs::element::array_get_slice(

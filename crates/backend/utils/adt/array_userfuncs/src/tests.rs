@@ -373,6 +373,12 @@ fn trim_array_slices() {
     assert_eq!(to_int4(mcx, &out), vec![Some(1), Some(2)]);
     let out = trim_array_internal(mcx, &a, 3, 4, b'i').unwrap();
     assert_eq!(dims_of(&out).0, 0);
+    // the lower bound follows the header's one dimension; at INT_MIN the slice's upper bound would not fit
+    let mut low = a.to_vec();
+    low[20..24].copy_from_slice(&i32::MIN.to_ne_bytes());
+    assert_eq!(read_dims_lbounds(&low).2[0], i32::MIN);
+    let out = trim_array_internal(mcx, &low, 3, 4, b'i').unwrap();
+    assert_eq!(dims_of(&out).0, 0);
 
     let err = trim_array_internal(mcx, &a, 4, 4, b'i').unwrap_err();
     assert_eq!(err.message(), "number of elements to trim must be between 0 and 3");

@@ -131,7 +131,16 @@ pub(crate) fn find_placeholders_recurse<'mcx>(
     jtnode: Node<'mcx>,
 ) -> PgResult<()> {
     match jtnode.node_tag() {
-        NodeTag::T_RangeTblRef => Ok(()),
+        NodeTag::T_RangeTblRef => {
+            // a policy's quals: expanded virtual generated columns put PlaceHolderVars there
+            if run.root.qual_security_level > 0 {
+                let varno = jtnode.as_range_tbl_ref().unwrap().rtindex;
+                for qual in &run.rte(varno as usize).securityQuals {
+                    find_placeholders_in_expr(run, qual)?;
+                }
+            }
+            Ok(())
+        }
         NodeTag::T_FromExpr => {
             let f = jtnode.as_from_expr().unwrap();
             for child in &f.fromlist {

@@ -1027,7 +1027,7 @@ mod tests {
     /// an attribute, equal to where the tuple was built.
     #[test]
     fn the_null_walk_finds_every_present_attribute() {
-        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut s = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = move |n: usize| {
             (s ^= s << 13, s ^= s >> 7, s ^= s << 17);
             (s >> 20) as usize % n

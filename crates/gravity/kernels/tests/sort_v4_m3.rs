@@ -419,9 +419,10 @@ unsafe extern "C" fn refuse(_ctx: *mut Ctx, _bytes: u64) -> i64 {
 /// the small road's (`small_on`): on the stack, the arena never asked; so the run here is past that bound.
 #[test]
 fn a_var_run_with_no_arena_room_for_its_heads_puts_by_the_row_compare_the_same_bytes() {
-    // distinct keys (an unstable sort's ties would compare nothing here), several tied on their 8-byte prefix word
+    // distinct keys (an unstable sort's ties would compare nothing here), all tied on their 8-byte prefix word: where those
+    // words differ the packed order takes the run (packed.rs `leads`)
     let base: [&[u8]; 10] = [b"pear", b"apple and more", b"", b"fig", b"apple", b"zucchini squash", b"apple and less", b"kiwi", b"apple and lesser", b"zucchini"];
-    let words: Vec<Vec<u8>> = (0..SMALL_SORT_ROWS / base.len() + 1).flat_map(|k| base.iter().map(move |w| [*w, format!("#{k:02}").as_bytes()].concat())).collect();
+    let words: Vec<Vec<u8>> = (0..SMALL_SORT_ROWS / base.len() + 1).flat_map(|k| base.iter().map(move |w| [b"apple an", *w, format!("#{k:02}").as_bytes()].concat())).collect();
     assert!(words.len() > SMALL_SORT_ROWS);
     let tbl = vtbl();
     let put = |words: &[Vec<u8>], grow: unsafe extern "C" fn(*mut Ctx, u64) -> i64| -> (Vec<u8>, u64, bool) {

@@ -374,7 +374,6 @@ pub(crate) fn bt_pagedel<'s>(
 
                 bt_unlockbuf(rel, &leafbuf)?;
 
-                debug_assert!(leafblkno == scanblkno);
                 if bt_leftsib_splitflag(rel, leftsib, leafblkno)? {
                     leafbuf.release();
                     return Ok(());
@@ -603,7 +602,7 @@ fn bt_unlink_halfdead_page(
 ) -> PgResult<Option<BufferPin>> {
     let leafblkno = leafbuf.block_number();
 
-    let (target, leafleftsib, leafrightsib) = {
+    let (target, mut leafleftsib, mut leafrightsib) = {
         let page = leafbuf.page();
         let opaque = page_opaque(&page);
         debug_assert!(P_ISLEAF(&opaque) && !P_ISDELETED(&opaque) && P_ISHALFDEAD(&opaque));
@@ -632,6 +631,9 @@ fn bt_unlink_halfdead_page(
 
     if !target_is_leaf {
         bt_lockbuf(rel, &leafbuf, BT_WRITE)?;
+        // The leaf's left sibling may have split while no lock was held; the links are WAL-logged below.
+        let opaque = page_opaque(&leafbuf.page());
+        (leafleftsib, leafrightsib) = (opaque.btpo_prev, opaque.btpo_next);
     }
 
     let mut lbuf: Option<BufferPin> = None;

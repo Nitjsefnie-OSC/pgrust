@@ -2611,7 +2611,7 @@ fn vacuumpage_logs_inconsistent_backtracked_right_sibling_like_c() {
     let mut vstate = crate::vacuum::BTVacState {
         info: &info,
         stats: &mut stats,
-        dead_items: Some(&dead),
+        dead_items: Some(crate::vacuum::DeadTids::new(&dead)),
         collect: None,
         cycleid: CYCLE,
         pendingpages: Vec::new(),
@@ -3747,4 +3747,37 @@ fn a_unique_batch_passes_dead_rows_and_names_the_first_conflict() {
     // what came before the first conflict went in, what came after it did not
     assert_eq!(drain_forward(cx.mcx(), &rel).len(), 1000 + 2 + 2 + 2);
     assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
+}
+
+/// The dead TIDs' lookup by block answers as a search of the whole list, for whole pages, pages with gaps, blocks without
+/// any, lists too thin for it and TIDs before, between and behind them.
+#[test]
+fn dead_tids_by_block_are_the_lists_own() {
+    use types_tuple::itemptr::{ItemPointerCompare, ItemPointerData};
+    let mut x = 7u64;
+    let mut rnd = |n: u64| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % n
+    };
+    for case in 0..60u64 {
+        let base = [0u32, 1, 70_000][case as usize % 3];
+        let mut items = Vec::new();
+        for b in 0..40u32 {
+            let kind = if case % 5 == 4 { 3 + rnd(12) } else { rnd(4) };
+            for off in 1..=100u16 {
+                if match kind { 0 => true, 1 => rnd(3) > 0, 2 => off > 40 && off < 90, 3 => off == 50, _ => false } {
+                    items.push(ItemPointerData::new(base + b, off));
+                }
+            }
+        }
+        let dead = crate::vacuum::DeadTids::new(&items);
+        for b in base.saturating_sub(2)..base + 43 {
+            for off in 1..=102u16 {
+                let t = ItemPointerData::new(b, off);
+                let want = items.binary_search_by(|p| ItemPointerCompare(p, &t).cmp(&0)).is_ok();
+                assert_eq!(dead.contains(&t), want, "case {case} ({b},{off})");
+            }
+        }
+    }
+    assert!(!crate::vacuum::DeadTids::new(&[]).contains(&ItemPointerData::new(0, 1)));
 }

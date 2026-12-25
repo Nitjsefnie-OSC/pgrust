@@ -2014,7 +2014,7 @@ fn lazy_vacuum_all_indexes(vacrel: &mut LVRelState<'_, '_>) -> PgResult<bool> {
     let dead_tids = collect_dead_tids(vacrel)?;
 
     // W1 forensics (trace-gated): the snapshot the index-side reap-membership
-    // binary search (nbtree tid_is_member) consumes MUST be strictly
+    // binary search (nbtree DeadTids) consumes MUST be strictly
     // ascending under ItemPointerCompare; report length + the first
     // violation so a phantom-index-entry recurrence self-classifies
     // (family A: store short of the lpdead fold = worker collection miss;

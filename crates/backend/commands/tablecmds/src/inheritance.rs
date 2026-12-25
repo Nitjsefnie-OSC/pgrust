@@ -848,6 +848,7 @@ pub(crate) fn store_inherited_checks<'mcx>(
     // Need the post-create pg_class/pg_attribute rows visible.
     xact::CommandCounterIncrement()?;
     let rel = table::table_open(mcx, relation_id, NoLock)?;
+    let numchecks = i16::try_from(checks.len()).map_err(|_| crate::constraints::too_many_checks(&rel))?;
     for check in checks {
         let ccbin = outfuncs::nodeToString(mcx, check.expr)?;
         let var_list = vars::pull_var_clause(mcx, check.expr, 0)?;
@@ -874,7 +875,7 @@ pub(crate) fn store_inherited_checks<'mcx>(
         entry.inhcount = check.inhcount;
         pg_constraint::CreateConstraintEntry(mcx, &entry)?;
     }
-    crate::constraints::set_relation_num_checks(mcx, &rel, checks.len() as i16)?;
+    crate::constraints::set_relation_num_checks(mcx, &rel, numchecks)?;
     rel.close(NoLock)
 }
 

@@ -219,6 +219,7 @@ pub(crate) fn add_relation_new_constraints_ext<'mcx>(
             entry.is_local = is_local;
             entry.inhcount = if is_local { 0 } else { 1 };
             entry.is_no_inherit = cdef.is_no_inherit;
+            check_no_inherit_notnull(rel, cdef.is_no_inherit)?;
             let con_oid = pg_constraint::CreateConstraintEntry(mcx, &entry)?;
             cooked.push(CookedCon {
                 contype: ConstrType::CONSTR_NOTNULL,
@@ -334,6 +335,7 @@ pub(crate) fn add_relation_new_constraints_ext<'mcx>(
             }
         };
 
+        numchecks = numchecks.checked_add(1).ok_or_else(|| too_many_checks(rel))?;
         let con_oid = store_rel_check(
             mcx,
             rel,
@@ -346,7 +348,6 @@ pub(crate) fn add_relation_new_constraints_ext<'mcx>(
             cdef.is_no_inherit,
             is_internal,
         )?;
-        numchecks += 1;
         cooked.push(CookedCon {
             contype: ConstrType::CONSTR_CHECK,
             conoid: con_oid,
@@ -527,6 +528,7 @@ pub(crate) fn add_relation_not_null_constraints<'mcx>(
         entry.n_keys = 1;
         entry.inhcount = inhcount;
         entry.is_no_inherit = cdef.is_no_inherit;
+        check_no_inherit_notnull(rel, cdef.is_no_inherit)?;
         pg_constraint::CreateConstraintEntry(mcx, &entry)?;
         nncols.push(attnum);
     }
@@ -792,6 +794,26 @@ fn cook_constraint<'mcx>(
         return Err(check_references_other_table(relname));
     }
     Ok(expr)
+}
+
+// pg_class.relchecks is an int16.
+#[cold]
+pub(crate) fn too_many_checks(rel: &Relation<'_>) -> Box<PgError> {
+    Box::new(
+        PgError::error(format!("too many check constraints on relation \"{}\"", rel.name()))
+            .with_sqlstate(types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+    )
+}
+
+// C StoreRelNotNull: partitions would not receive a NO INHERIT constraint.
+fn check_no_inherit_notnull(rel: &Relation<'_>, is_no_inherit: bool) -> PgResult<()> {
+    if is_no_inherit && rel.rd_rel.relkind == types_rel::RELKIND_PARTITIONED_TABLE {
+        return Err(Box::new(
+            PgError::error("not-null constraints on partitioned tables cannot be NO INHERIT")
+                .with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED),
+        ));
+    }
+    Ok(())
 }
 
 // StoreRelCheck (heap.c).

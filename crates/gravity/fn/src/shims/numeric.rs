@@ -1,5 +1,6 @@
 //! Hand adapters over the numeric bodies: the argument-returning `larger` / `smaller`, and the
-//! text forms whose wrapper keeps a retained buffer in its `FmgrInfo`.
+//! text forms whose wrapper keeps a retained buffer in its `FmgrInfo`; an integer's image made on the stack
+//! (`adt_numeric::int_image`), where the wrapper's lies in memory.
 
 use core::cell::RefCell;
 
@@ -42,4 +43,16 @@ pub extern "C-unwind" fn numeric_in(e: *mut ErrSlot, r: *mut Region, a0: View, _
         Ok(None) => null_ret(),
         Err(err) => fail(e, err),
     }
+}
+
+pub extern "C-unwind" fn int2_numeric(_e: *mut ErrSlot, r: *mut Region, a0: i64) -> Ret {
+    region_copy(r, adt_numeric::int2_numeric(a0 as i16).as_bytes())
+}
+
+pub extern "C-unwind" fn int4_numeric(_e: *mut ErrSlot, r: *mut Region, a0: i64) -> Ret {
+    region_copy(r, adt_numeric::int4_numeric(a0 as i32).as_bytes())
+}
+
+pub extern "C-unwind" fn int8_numeric(_e: *mut ErrSlot, r: *mut Region, a0: i64) -> Ret {
+    region_copy(r, adt_numeric::int8_numeric(a0).as_bytes())
 }

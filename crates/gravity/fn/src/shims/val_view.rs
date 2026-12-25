@@ -88,24 +88,12 @@ pub extern "C-unwind" fn time_mi_time(e__: *mut ErrSlot, r__: *mut Region, a0__:
     unsafe { region_interval(r__, &adt_date::time_mi_time(a0__, a1__)) }
 }
 
-pub extern "C-unwind" fn int4_numeric(e__: *mut ErrSlot, r__: *mut Region, a0__: i64) -> Ret {
-    unsafe { region_copy(r__, adt_numeric::int4_numeric((a0__ as i32)).as_bytes()) }
-}
-
 pub extern "C-unwind" fn float4_numeric(e__: *mut ErrSlot, r__: *mut Region, a0__: i64) -> Ret {
     unsafe { let img = match adt_numeric::float4_numeric(f32::from_bits(a0__ as u32)) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; region_copy(r__, img.as_bytes()) }
 }
 
 pub extern "C-unwind" fn float8_numeric(e__: *mut ErrSlot, r__: *mut Region, a0__: i64) -> Ret {
     unsafe { let img = match adt_numeric::float8_numeric(f64::from_bits(a0__ as u64)) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; region_copy(r__, img.as_bytes()) }
-}
-
-pub extern "C-unwind" fn int8_numeric(e__: *mut ErrSlot, r__: *mut Region, a0__: i64) -> Ret {
-    unsafe { region_copy(r__, adt_numeric::int8_numeric(a0__).as_bytes()) }
-}
-
-pub extern "C-unwind" fn int2_numeric(e__: *mut ErrSlot, r__: *mut Region, a0__: i64) -> Ret {
-    unsafe { region_copy(r__, adt_numeric::int2_numeric((a0__ as i16)).as_bytes()) }
 }
 
 pub extern "C-unwind" fn oidout(e__: *mut ErrSlot, r__: *mut Region, a0__: i64) -> Ret {

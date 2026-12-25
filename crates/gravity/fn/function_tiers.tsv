@@ -1052,7 +1052,7 @@ oid	name	class	tier	family	status	reason	ported
 1737	numeric_log	byref/byref->byref	B	byref_ref	shim	shims/byref_ref.rs::numeric_log	ported
 1738	numeric_power	byref/byref->byref	B	byref_ref	shim	shims/byref_ref.rs::numeric_power	ported
 1739	numeric_power	byref/byref->byref	B	byref_ref	shim	shims/byref_ref.rs::numeric_power	ported
-1740	int4_numeric	byval->byref	B	val_view	shim	shims/val_view.rs::int4_numeric	ported
+1740	int4_numeric	byval->byref	B	val_view	shim	hand adapter: shims/numeric.rs	ported
 1742	float4_numeric	byval->byref	B	val_view	shim	shims/val_view.rs::float4_numeric	ported
 1743	float8_numeric	byval->byref	B	val_view	shim	shims/val_view.rs::float8_numeric	ported
 1744	numeric_int4	byref->byval	B	byref_val	shim	shims/byref_val.rs::numeric_int4	ported
@@ -1079,8 +1079,8 @@ oid	name	class	tier	family	status	reason	ported
 1778	to_timestamp	view/view->byval	B	view_val	shim-copy	shims/view_val.rs::to_timestamp	ported
 1779	numeric_int8	byref->byval	B	byref_val	shim	shims/byref_val.rs::numeric_int8	ported
 1780	to_date	view/view->byval	B	view_val	shim-copy	shims/view_val.rs::to_date	ported
-1781	int8_numeric	byval->byref	B	val_view	shim	shims/val_view.rs::int8_numeric	ported
-1782	int2_numeric	byval->byref	B	val_view	shim	shims/val_view.rs::int2_numeric	ported
+1781	int8_numeric	byval->byref	B	val_view	shim	hand adapter: shims/numeric.rs	ported
+1782	int2_numeric	byval->byref	B	val_view	shim	hand adapter: shims/numeric.rs	ported
 1783	numeric_int2	byref->byval	B	byref_val	shim	shims/byref_val.rs::numeric_int2	ported
 1798	oidin	view->byval	B	view_val	shim	hand adapter: shims/input.rs	ported
 1799	oidout	byval->view	B	val_view	shim-copy	shims/val_view.rs::oidout	ported

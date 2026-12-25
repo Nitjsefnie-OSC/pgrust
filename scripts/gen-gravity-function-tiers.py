@@ -312,7 +312,7 @@ for _n in ('textcat text_substr text_substr_no_len textlike textnlike texticlike
     HAND[_n] = 'text'
 for _n in 'nameiclike nameicnlike'.split():
     HAND[_n] = 'text'
-for _n in 'numeric_larger numeric_smaller numeric_out numeric_in'.split():
+for _n in 'numeric_larger numeric_smaller numeric_out numeric_in int2_numeric int4_numeric int8_numeric'.split():
     HAND[_n] = 'numeric'
 for _n in ('jsonb_path_exists jsonb_path_exists_opr jsonb_path_exists_tz jsonb_path_match jsonb_path_match_opr '
            'jsonb_path_match_tz jsonb_path_query_array jsonb_path_query_array_tz jsonb_path_query_first '

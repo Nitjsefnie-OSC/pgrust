@@ -253,17 +253,7 @@ pub fn OperatorCreate(
 
     let operResultType = lsyscache::get_func_rettype(procedureId)?;
 
-    OperatorValidateParams(
-        leftTypeId,
-        rightTypeId,
-        operResultType,
-        commutatorName.is_some(),
-        negatorName.is_some(),
-        OidIsValid(restrictionId),
-        OidIsValid(joinId),
-        canMerge,
-        canHash,
-    )?;
+    let rel = table::table_open(mcx, OPERATOR_RELATION_ID, RowExclusiveLock)?;
 
     let (mut operatorObjectId, operatorAlreadyDefined) =
         OperatorGet(operatorName, operatorNamespace, leftTypeId, rightTypeId)?;
@@ -275,9 +265,34 @@ pub fn OperatorCreate(
         ));
     }
 
-    // Filling in a previously-created shell: insist the user own it.
+    // A filled-in shell may carry commutator and negator links that must be kept.
+    let mut oldtup = None;
+    let mut oldCommutatorId = InvalidOid;
+    let mut oldNegatorId = InvalidOid;
     if OidIsValid(operatorObjectId) {
-        must_own_operator(operatorObjectId, operatorName)?;
+        let Some(tup) = SearchSysCacheCopy(
+            mcx,
+            OPEROID,
+            SysCacheKey::Value(Datum::from_oid(operatorObjectId)),
+            SysCacheKey::UNUSED,
+            SysCacheKey::UNUSED,
+            SysCacheKey::UNUSED,
+        )?
+        else {
+            return Err(operator_lookup_failed(operatorObjectId));
+        };
+        let shell = form_of_tuple(&rel, tup.as_tuple());
+        // CVE-2026-116335: the very same role, so that nobody plants links for a superuser to adopt.
+        if shell.oprowner != miscinit::GetUserId() {
+            aclchk::aclcheck_error(
+                aclchk::ACLCHECK_NOT_OWNER,
+                types_nodes::parsenodes::ObjectType::OBJECT_OPERATOR,
+                operatorName,
+            )?;
+        }
+        oldCommutatorId = shell.oprcom;
+        oldNegatorId = shell.oprnegate;
+        oldtup = Some(tup);
     }
 
     let mut commutatorId = InvalidOid;
@@ -303,7 +318,7 @@ pub fn OperatorCreate(
         }
     }
 
-    let negatorId;
+    let mut negatorId;
     if let Some(negatorName) = negatorName {
         // negator has same arg types
         negatorId = get_other_operator(
@@ -330,6 +345,34 @@ pub fn OperatorCreate(
         negatorId = InvalidOid;
     }
 
+    // An existing link must not change, or the operator it points at keeps a stale back-link.
+    if OidIsValid(oldCommutatorId) {
+        if !OidIsValid(commutatorId) {
+            commutatorId = oldCommutatorId;
+        } else if oldCommutatorId != commutatorId {
+            return Err(relink_error(mcx, "commutator", operatorName, oldCommutatorId)?);
+        }
+    }
+    if OidIsValid(oldNegatorId) {
+        if !OidIsValid(negatorId) {
+            negatorId = oldNegatorId;
+        } else if oldNegatorId != negatorId {
+            return Err(relink_error(mcx, "negator", operatorName, oldNegatorId)?);
+        }
+    }
+
+    OperatorValidateParams(
+        leftTypeId,
+        rightTypeId,
+        operResultType,
+        OidIsValid(commutatorId) || selfCommutator,
+        OidIsValid(negatorId),
+        OidIsValid(restrictionId),
+        OidIsValid(joinId),
+        canMerge,
+        canHash,
+    )?;
+
     let mut oprname = NameData::default();
     oprname.namestrcpy(operatorName);
     let mut form = FormPgOperator {
@@ -350,24 +393,10 @@ pub fn OperatorCreate(
         oprjoin: joinId,
     };
 
-    let rel = table::table_open(mcx, OPERATOR_RELATION_ID, RowExclusiveLock)?;
-
     let isUpdate;
-    if OidIsValid(operatorObjectId) {
+    if let Some(oldtup) = oldtup {
         isUpdate = true;
         form.oid = operatorObjectId;
-
-        let Some(oldtup) = SearchSysCacheCopy(
-            mcx,
-            OPEROID,
-            SysCacheKey::Value(Datum::from_oid(operatorObjectId)),
-            SysCacheKey::UNUSED,
-            SysCacheKey::UNUSED,
-            SysCacheKey::UNUSED,
-        )?
-        else {
-            return Err(operator_lookup_failed(operatorObjectId));
-        };
 
         let values = operator_values(&form);
         let nulls = [false; Natts_pg_operator];
@@ -406,7 +435,7 @@ pub fn OperatorCreate(
     }
 
     if OidIsValid(commutatorId) || OidIsValid(negatorId) {
-        OperatorUpd(mcx, operatorObjectId, commutatorId, negatorId, false)?;
+        OperatorUpd(mcx, operatorObjectId, commutatorId, negatorId, operResultType, false)?;
     }
 
     // Post creation hook for new operator (pg_operator.c:537).
@@ -535,6 +564,7 @@ pub fn OperatorUpd(
     baseId: Oid,
     commId: Oid,
     negId: Oid,
+    oprResultId: Oid,
     isDelete: bool,
 ) -> PgResult<()> {
     // Self-commutator fill-in needs the just-inserted tuple visible; drops
@@ -573,6 +603,14 @@ pub fn OperatorUpd(
             form.oprcom = baseId;
             update_commutator = true;
         }
+        // CVE-2026-116335: checked even without an update, as a shell may just have been filled in.
+        if form.oprcom == baseId
+            && OidIsValid(oprResultId)
+            && OidIsValid(form.oprresult)
+            && oprResultId != form.oprresult
+        {
+            return Err(result_type_error(mcx, "commutator", &form.oprname, baseId)?);
+        }
         if update_commutator {
             update_row(mcx, &rel, &tup, &form)?;
             // CCI in case the commutator is also the negator.
@@ -593,6 +631,14 @@ pub fn OperatorUpd(
             form.oprnegate = baseId;
             update_negator = true;
         }
+        // CVE-2026-116335: checked even without an update, as a shell may just have been filled in.
+        if form.oprnegate == baseId
+            && OidIsValid(oprResultId)
+            && OidIsValid(form.oprresult)
+            && oprResultId != form.oprresult
+        {
+            return Err(result_type_error(mcx, "negator", &form.oprname, baseId)?);
+        }
         if update_negator {
             update_row(mcx, &rel, &tup, &form)?;
             if isDelete {
@@ -602,6 +648,29 @@ pub fn OperatorUpd(
     }
 
     rel.close(RowExclusiveLock)
+}
+
+#[cold]
+fn relink_error(mcx: Mcx<'_>, what: &str, operatorName: &str, old: Oid) -> PgResult<Box<PgError>> {
+    let other = match lsyscache::get_opname(mcx, old)? {
+        Some(s) => s.as_str().to_string(),
+        None => old.to_string(),
+    };
+    Ok(err(
+        ERRCODE_INVALID_FUNCTION_DEFINITION,
+        format!("{what} operator {other} is already the {what} of operator {operatorName}"),
+    ))
+}
+
+#[cold]
+fn result_type_error(mcx: Mcx<'_>, what: &str, oprname: &NameData, base: Oid) -> PgResult<Box<PgError>> {
+    let name = core::str::from_utf8(oprname.name_str()).unwrap_or("");
+    let basename = lsyscache::get_opname(mcx, base)?;
+    let basename = basename.as_ref().map(|s| s.as_str()).unwrap_or("");
+    Ok(err(
+        ERRCODE_INVALID_FUNCTION_DEFINITION,
+        format!("{what} operator {name} does not return the same data type as operator {basename}"),
+    ))
 }
 
 #[cold]

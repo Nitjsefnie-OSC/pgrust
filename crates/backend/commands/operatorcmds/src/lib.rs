@@ -384,7 +384,7 @@ pub fn RemoveOperatorById(mcx: Mcx<'_>, operOid: Oid) -> PgResult<()> {
     // Reset links from commutator and negator; a self-link means the tuple
     // just changed under us and must be re-fetched.
     if OidIsValid(op.oprcom) || OidIsValid(op.oprnegate) {
-        OperatorUpd(mcx, operOid, op.oprcom, op.oprnegate, true)?;
+        OperatorUpd(mcx, operOid, op.oprcom, op.oprnegate, op.oprresult, true)?;
         if operOid == op.oprcom || operOid == op.oprnegate {
             tup = fetch()?;
         }
@@ -585,7 +585,7 @@ pub fn AlterOperator<'mcx>(
     let address = makeOperatorDependencies(mcx, &newform, false, true)?;
 
     if OidIsValid(commutatorOid) || OidIsValid(negatorOid) {
-        OperatorUpd(mcx, oprId, commutatorOid, negatorOid, false)?;
+        OperatorUpd(mcx, oprId, commutatorOid, negatorOid, oprForm.oprresult, false)?;
     }
 
     objectaccess::InvokeObjectPostAlterHook(OPERATOR_RELATION_ID, oprId, 0)?;

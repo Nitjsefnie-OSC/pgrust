@@ -87,7 +87,6 @@ pub(crate) struct Kept<'g> {
     slot: u8,
     consumed: usize,
     bits: u8,
-    ncons: usize,
     node: i32,
     /// LEFT / ANTI (a fill): a partition with no build record still hands its kept rows on, to miss (B4a).
     fill: bool,
@@ -142,7 +141,7 @@ pub(crate) fn pair<'g>(px: &mut Px<'g, '_>, q: usize, j: usize, build: usize, sl
     let v = px.pass_id();
     let layout = rows_of(px, build);
     let ends = breaker_of(&p.desc).filter(|b| b.kind == gravity_abi::breaker::BreakerKind::HashBuild).map(|b| b.slot);
-    let kept = PgRc::new_in(Kept { mcx: px.mcx(), slot, consumed, bits, ncons: p.desc.consumes.len(), node, fill, drain, pass: v, layout, scan_forms: ends.is_some() }, px.mcx());
+    let kept = PgRc::new_in(Kept { mcx: px.mcx(), slot, consumed, bits, node, fill, drain, pass: v, layout, scan_forms: ends.is_some() }, px.mcx());
     if run.is_some_and(|(f, n)| q != f + n - 1) {
         return Some(kept);
     }
@@ -155,15 +154,17 @@ pub(crate) fn pair<'g>(px: &mut Px<'g, '_>, q: usize, j: usize, build: usize, sl
     }
     let outer = px.ext_mut::<JoinExt>(crate::face::kinds::Face::Join).pairing.replace((q, v, j));
     let mcx = px.mcx();
-    let (steps, end, tabs) = px.making(q, v, |px| {
+    let (steps, end, tabs, ncons) = px.making(q, v, |px| {
         // V4R-499: from the SubPlan steps right before the probe (a join qual's lend)
         let j0 = (0..j).rev().take_while(|&i| matches!(p.ops[i], gravity_decompose::Op::SubPlan(_))).last().unwrap_or(j);
         let steps = (j0..p.ops.len()).map(|i| (kind_impl::<StepMaker>(&node, gx.step_need(q, i)).0)(px, q, i)).collect_in(mcx);
         // D3876: the per-code tables those steps declared under `P'`'s id (a constant-arm key's image rows)
-        (steps, (kind_impl::<EndMaker>(&node, gx.end_maker(q)).0)(px, q), crate::dict::percode::tables(px, q))
+        let end = (kind_impl::<EndMaker>(&node, gx.end_maker(q)).0)(px, q);
+        // counted once the end is made: a fused drain's end adds the slots its tail's joins read (frame/tail.rs)
+        (steps, end, crate::dict::percode::tables(px, q), px.consumed_len(q))
     });
     px.ext_mut::<JoinExt>(crate::face::kinds::Face::Join).pairing = outer;
-    let source = mcx::pg_box_dyn!(mcx, KeptSource { kept: PgRc::clone(&kept), q, hv: VCell::new(None), tabs } => dyn SourceMech + '_);
+    let source = mcx::pg_box_dyn!(mcx, KeptSource { kept: PgRc::clone(&kept), q, ncons, hv: VCell::new(None), tabs } => dyn SourceMech + '_);
     if run.is_none() {
         let j0 = (0..j).rev().take_while(|&i| matches!(p.ops[i], gravity_decompose::Op::SubPlan(_))).last().unwrap_or(j);
         crate::frame::instr::plan_pass(v, q, j0, j); // EXPLAIN ANALYZE: the kept rows' counts past the probe
@@ -353,6 +354,8 @@ impl Kept<'_> {
 struct KeptSource<'g> {
     kept: PgRc<'g, Kept<'g>>,
     q: usize,
+    /// The regions `P'` consumes: the entries of the `more` table each partition copies (raw.rs `install`).
+    ncons: usize,
     /// The window's kept rows (`I64`) and their offsets (`Ptr`).
     hv: VCell<Option<(Value, Value)>>,
     /// D3876: the per-code tables `q`'s steps declared under `P'`'s id: their row tables (a constant-arm group key's image,
@@ -384,7 +387,7 @@ impl SourceMech for KeptSource<'_> {
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
         let k = &self.kept;
         let f = host(b, "m7_pair_open", &[Type::Ptr, Type::I64, Type::I64, Type::I64, Type::I64], gravity_abi::host_words!(pair_open(ctx, stream, consumed, bits, ncons)));
-        let args = [k.stream(), k.consumed as u64, k.arg(), k.ncons as u64].map(|a| b.iconst(Type::I64, a as i64));
+        let args = [k.stream(), k.consumed as u64, k.arg(), self.ncons as u64].map(|a| b.iconst(Type::I64, a as i64));
         let st = b.call_host(f, &[env.ctx, args[0], args[1], args[2], args[3]], Some(Type::I64)).expect("m7_pair_open returns its status");
         raise_neg(b, env, st);
         let (none, l_go) = (b.icmp(IntCond::Ne, st, env.zero), b.create_block(&[]));
@@ -407,7 +410,7 @@ impl SourceMech for KeptSource<'_> {
         b.switch_to(l_next);
         let k = &self.kept;
         let f = host(b, "m7_pair_next", &[Type::Ptr, Type::I64, Type::I64, Type::I64, Type::I64], gravity_abi::host_words!(pair_next(ctx, stream, consumed, bits, ncons)));
-        let args = [k.stream(), k.consumed as u64, k.arg(), k.ncons as u64].map(|a| b.iconst(Type::I64, a as i64));
+        let args = [k.stream(), k.consumed as u64, k.arg(), self.ncons as u64].map(|a| b.iconst(Type::I64, a as i64));
         let st = b.call_host(f, &[env.ctx, args[0], args[1], args[2], args[3]], Some(Type::I64)).expect("m7_pair_next returns its status");
         raise_neg(b, env, st);
         let more = b.icmp(IntCond::Ne, st, env.zero);

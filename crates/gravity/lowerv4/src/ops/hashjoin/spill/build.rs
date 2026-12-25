@@ -282,7 +282,8 @@ fn fits(px: &Px<'_, '_>, k: usize, q: usize, j: usize) -> Result<(), NoSpill> {
     // deferred build spills as it runs and holds its error, which the probe's first row raises before any row is kept
     // (rt.rs `defer_error` clears the spill words of the FAILED region, so the pair pass reads no partition of it)
     // the pair pipeline's copy of the consumed table (join/spill_pair.rs `MORE`); its nominal driving site is the probe's
-    if p.desc.consumes.len() > crate::ops::hashjoin::spill::pair::MORE || p.desc.driving_site < 0 {
+    let tail = drain_after(gx, q).map_or(0, |x| gx.pipelines()[x].desc.consumes.len()); // a fused drain's joins read theirs in `P'` too
+    if p.desc.consumes.len() + tail > crate::ops::hashjoin::spill::pair::MORE || p.desc.driving_site < 0 {
         return Err(NoSpill::ConsumesMore);
     }
     // D3918: under a full sort end the pipeline's last op is the sort's own step, a pass-through (ops/sort/lower.rs
@@ -346,6 +347,18 @@ pub(crate) fn end_takes_pair(gx: &crate::graph::Gx<'_, '_>, q: usize) -> bool {
     pair_end(gx, q, false).is_ok()
 }
 
+/// The drain pipeline of probe pipeline `q`'s matches.
+fn drain_after(gx: &crate::graph::Gx<'_, '_>, q: usize) -> Option<usize> {
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::Op;
+    if gx.end_maker(q) != KindId::JoinDrain {
+        return None;
+    }
+    let m = crate::frame::iface::breaker_of(&gx.pipelines()[q].desc)?;
+    let drain = |p: &gravity_decompose::graph::PipelineNode<'_>| p.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Drain { matches, .. }) if *matches == m.slot));
+    (q + 1..gx.pipelines().len()).find(|&x| drain(&gx.pipelines()[x]) && gx.life_of(x, m.slot) == Some(gravity_program::LifeId(q as u16)))
+}
+
 /// `end_takes_pair`, with the reason the end takes no pair (C10), of `q` reached through a seeded drain when `via_drain` (`q`
 /// is a drain pipeline whose end the probe's rows reach, D4053's G1).
 fn pair_end(gx: &crate::graph::Gx<'_, '_>, q: usize, via_drain: bool) -> Result<(), NoSpill> {
@@ -360,9 +373,7 @@ fn pair_end(gx: &crate::graph::Gx<'_, '_>, q: usize, via_drain: bool) -> Result<
     // also feeds (an Append's arms: a partitionwise join's seeded drain per partition, D1187) keeps named growth: the pair
     // would splice into that run of arms (partition_join-007 / -079)
     if gx.end_maker(q) == KindId::JoinDrain {
-        let Some(m) = breaker_of(&d) else { return Err(NoSpill::DrainShape) };
-        let drain = |p: &gravity_decompose::graph::PipelineNode<'_>| p.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Drain { matches, .. }) if *matches == m.slot));
-        let Some((x, _)) = gx.pipelines().iter().enumerate().skip(q + 1).find(|(x, p)| drain(p) && gx.life_of(*x, m.slot) == Some(gravity_program::LifeId(q as u16))) else { return Err(NoSpill::DrainShape) };
+        let Some(x) = drain_after(gx, q) else { return Err(NoSpill::DrainShape) };
         let shared = breaker_of(&gx.pipelines()[x].desc)
             .is_some_and(|e| gx.pipelines().iter().enumerate().any(|(y, p)| y != x && breaker_of(&p.desc).is_some_and(|o| o.slot == e.slot)));
         return if shared { Err(NoSpill::DrainShared) } else { pair_end(gx, x, true) };

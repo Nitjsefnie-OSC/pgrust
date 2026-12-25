@@ -6,7 +6,7 @@
 use gravity_kernels::ops::shared::object::entries::SUBHASH_LAZY;
 use gravity_program::protos::{Proto, ProtoKind, NO_SLOT};
 use gravity_program::{ArenaRef, Pipeline};
-use mcx::{PgBox, PgVec};
+use mcx::{CollectIn, PgBox, PgVec};
 
 use crate::face::step::StepMech;
 use crate::frame::frame::rename_slot;
@@ -75,11 +75,21 @@ impl<'g> Px<'g, '_> {
     /// a fused drain's tail read the next build's region one past the descriptor's list and the probe crashed. Each slot
     /// of the list is read from the life its declaring pipeline reads, the drain's for the tail's own slots.
     pub fn consumed(&self, k: usize, slot: u8) -> Option<usize> {
-        let ps = self.gx.pipelines();
+        self.listed(k, Some(slot)).iter().position(|&s| s == slot)
+    }
+
+    /// How many regions pipeline `k`'s program descriptor lists: every index `consumed` gives lies below it.
+    pub(crate) fn consumed_len(&self, k: usize) -> usize {
+        self.listed(k, None).len()
+    }
+
+    /// The slots pipeline `k`'s program descriptor consumes, in their order, a lazy set's left out but `keep` (`consumed`).
+    fn listed(&self, k: usize, keep: Option<u8>) -> PgVec<'g, u8> {
+        let (ps, mcx) = (self.gx.pipelines(), self.mcx());
         match self.tails.iter().find(|t| t.ident == self.ident(k)) {
             Some(t) => {
                 let from = |s: u8| if t.of < ps.len() && ps[t.of].desc.consumes.contains(&s) { t.of } else { t.shape };
-                t.consumes.iter().filter(|&&s| s == slot || !self.lazy_set(from(s), s)).position(|&s| s == slot)
+                t.consumes.iter().copied().filter(|&s| Some(s) == keep || !self.lazy_set(from(s), s)).collect_in(mcx)
             }
             None => {
                 // an embedded inner runs in its owner's call, whose descriptor lists its inners' slots (Pipes::consumed_at)
@@ -87,7 +97,7 @@ impl<'g> Px<'g, '_> {
                 while k >= ps.len() {
                     k = ps.inners()[k - ps.len()].0 .0;
                 }
-                ps[k].desc.consumes.iter().filter(|&&s| s == slot || !self.lazy_set(k, s)).position(|&s| s == slot)
+                ps[k].desc.consumes.iter().copied().filter(|&s| Some(s) == keep || !self.lazy_set(k, s)).collect_in(mcx)
             }
         }
     }

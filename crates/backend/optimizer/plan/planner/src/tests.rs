@@ -3105,6 +3105,47 @@ mod join {
         assert!(own < 500.0, "10,000 rows meet one row a bucket, not a hundred: {own}");
     }
 
+    /// A table joined to its own lookup table still has one row a key (`join_is_distinct_for`): SELECT .. FROM jt3 r,
+    /// (t f JOIN t p ON p.a = f.<on>) WHERE r.a = f.a, t's `a` its primary key. By `f.pad = p.a` each f meets one p; by
+    /// `f.pad = p.pad` it may meet many.
+    #[test]
+    fn a_join_with_its_lookup_table_is_unique() {
+        use types_nodes::primnodes::OpExpr;
+        let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !guc_tables::vars::work_mem.installed() {
+            init_small::init_seams();
+        }
+        let unique = |p_col: i16| {
+            let cx = cx();
+            let mcx = cx.mcx();
+            let eq = |a: (i32, i16), b: (i32, i16)| {
+                let args = NodeList::make2(mcx, Node::mk_var(mcx, a.0, a.1, 23, -1, 0, 0).unwrap(), Node::mk_var(mcx, b.0, b.1, 23, -1, 0, 0).unwrap()).unwrap();
+                Some(Node::mk(mcx, OpExpr { opno: INT4EQ_OP, opfuncid: INT4EQ_PROC, opresulttype: 16, opretset: false, opcollid: 0, inputcollid: 0, args, location: -1 }).unwrap())
+            };
+            let rel = |i| Node::mk_range_tbl_ref(mcx, i).unwrap();
+            let mut q = join_query_rels(mcx, JT3, TBL);
+            let t = join_query_rels(mcx, JT3, TBL).rtable.nth(1);
+            q.rtable.lappend(mcx, t).unwrap();
+            // the looked-up pair a search of its own (from_collapse_limit 1), so that the outer join's inner side is a join
+            let pair = Node::mk(mcx, FromExpr { fromlist: NodeList::make2(mcx, rel(2), rel(3)).unwrap(), quals: eq((2, 2), (3, p_col)) }).unwrap();
+            q.jointree = Some(alloc_leak_in(mcx, FromExpr { fromlist: NodeList::make2(mcx, rel(1), pair).unwrap(), quals: eq((1, 1), (2, 1)) }).unwrap());
+            crate::gucs::set_from_collapse_limit(1);
+            crate::gucs::set_enable_mergejoin(false);
+            crate::gucs::set_enable_nestloop(false);
+            let p = planner(mcx, leak_q(mcx, q), "SELECT .. FROM jt3 r, (t f JOIN t p ..) WHERE r.a = f.a", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL);
+            crate::gucs::set_enable_nestloop(true);
+            crate::gucs::set_enable_mergejoin(true);
+            crate::gucs::set_from_collapse_limit(8);
+            let p = p.unwrap().planTree.unwrap();
+            let j = p.as_hash_join().expect("a hash join on top");
+            let build = |n: Option<Node<'_>>| n.and_then(|n| n.as_hash()).and_then(|h| h.plan.lefttree).is_some_and(|n| n.as_hash_join().is_some());
+            // whichever side the pair is on: it is unique, jt3 never
+            (build(j.join.plan.righttree), j.join.inner_unique)
+        };
+        assert_eq!(unique(1), (true, true));
+        assert!(!unique(2).1);
+    }
+
     /// replan.rs: a plan the engine refuses is planned again under other settings, the cheapest admitted one is the
     /// statement's, and the settings are back after; with none admitted the first plan stands.
     #[test]

@@ -5628,6 +5628,8 @@ fn create_subqueryscan_plan<'mcx>(
         qual = replace_nestloop_params_list(run, &qual)?;
     }
 
+    crate::lone_rows::mark(mcx, subplan, scan_relid, &qual)?;
+
     let mut plan = Node::build::<SubqueryScan<'mcx>>(mcx)?;
     plan.scan.plan.targetlist = tlist;
     plan.scan.plan.qual = qual;

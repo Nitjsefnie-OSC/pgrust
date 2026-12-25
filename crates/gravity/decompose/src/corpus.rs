@@ -964,6 +964,7 @@ impl<'m> Rd<'m> {
                     Some(v) => Some(self.bms(v)?),
                 },
                 pgrc_merge: if f.opt("pgrc_merge").is_some() { self.slice(&f.i16s("pgrc_merge")?)? } else { &[] },
+                lone_rows: if f.opt("lone_rows").is_some() { self.slice(&f.i16s("lone_rows")?)? } else { &[] },
             }),
             Kind::SampleScan => self.mk(SampleScan { scan: self.scan_base(f)?, tablesample: self.node(f.raw("tablesample")?)? }),
             Kind::IndexScan => self.mk(IndexScan {

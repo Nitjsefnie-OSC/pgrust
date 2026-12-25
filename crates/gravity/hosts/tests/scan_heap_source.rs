@@ -501,3 +501,42 @@ fn a_canceled_rows_road_window_stops_at_its_next_row() {
     src.unbind();
     quiesced();
 }
+
+/// lone.rs: a scan told that nothing needs a row whose column holds 1 (here: whose low byte is not 0) and whose key stands
+/// alone leaves most such rows out, never one whose key repeats or whose column is 0; a claim of a part leaves out none.
+#[test]
+fn a_scan_leaves_out_rows_whose_key_stands_alone() {
+    let _g = serial();
+    install();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("heap-source-lone")));
+    let mcx = ctx.mcx();
+    let values: Vec<i32> = (0..40_000).map(|i| if i % 50 == 0 { i / 2 + 7 } else { i }).collect();
+    load_rows(mcx, &values);
+    let snap = static_mvcc_snapshot();
+    let heap = Relation::open(heap_relation_data(mcx), None);
+    let mut r = RangeRecipe::from_plan(&heap, &[1]).unwrap();
+    r.lone = Some(std::sync::Arc::new(gravity_hosts::LoneRecipe::from_plan(&heap, &[1, 1, 1]).unwrap()));
+    let mut src = HeapRangeSource::new(r);
+    let mut times = std::collections::HashMap::new();
+    values.iter().for_each(|v| *times.entry(*v).or_insert(0) += 1);
+    let needed = |v: &i32| *v & 0xff == 0 || times[v] > 1;
+    for _ in 0..2 {
+        src.bind(&binding_ref(&snap)).unwrap();
+        assert!(src.nblocks() >= 128, "a table the first pass reads: {} blocks", src.nblocks());
+        let (rows, _) = drain(&mut src, 0, u64::MAX);
+        let mut seen: Vec<i32> = rows.iter().copied().filter(&needed).collect();
+        let mut want: Vec<i32> = values.iter().copied().filter(&needed).collect();
+        (seen.sort_unstable(), want.sort_unstable());
+        assert_eq!(seen, want, "every row something may need");
+        assert!(rows.len() < values.len() / 4, "{} of {} rows handed on", rows.len(), values.len());
+        src.unbind();
+    }
+    src.bind(&binding_ref(&snap)).unwrap();
+    let (part, _) = drain(&mut src, 0, 2);
+    let (rest, _) = drain(&mut src, 2, u64::MAX);
+    assert_eq!(part.len() + rest.len(), values.len(), "claims of parts hand every row on");
+    src.unbind();
+    assert_eq!(pins_held(), 0);
+    quiesced();
+}

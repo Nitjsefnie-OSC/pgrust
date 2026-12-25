@@ -1,0 +1,122 @@
+//! A subquery keeps the rows of a window that a test on it lets through:
+//!
+//! ```sql
+//! SELECT .. FROM (SELECT t.c, .. row_number() OVER (PARTITION BY t.k ORDER BY ..) = 1 AS first FROM t JOIN ..) w
+//!  WHERE w.c IS DISTINCT FROM w.first
+//! ```
+//!
+//! For a row that has its partition to itself the window's answer is known before it runs: a row number or a rank is 1. Where
+//! that makes the tested output a constant, such a row fails the test exactly where `t.c` holds that constant. A row whose key
+//! is alone in the whole of `t` is alone in its partition too, since what stands between the scan and the window only drops
+//! rows. [`mark`] tells the scan (`SeqScan.lone_rows`: the tested column, the constant, the key's columns); it finds the keys
+//! that stand alone in a first pass and hands no such row on (gravity_hosts heap_source/lone.rs), or ignores the mark: every
+//! operator above gives the same answer with or without those rows.
+//!
+//! Admission:
+//! - the plan is a WindowAgg, without a run condition, over a Sort, over hash joins that keep or drop the rows of their outer
+//!   side (inner or left, a unique inner), over the scan;
+//! - every window function is `row_number`, `rank` or `dense_rank`;
+//! - every partition key is a column of the scan whose type's equality is the equality of its bytes;
+//! - every expression on the way is raise-free (decorrelate.rs `eager_safe`): a dropped row does not evaluate it.
+use types_error::PgResult;
+use types_nodes::list::NodeList;
+use types_nodes::plannodes::SeqScan;
+use types_nodes::primnodes::Var;
+use types_nodes::Node;
+use types_nodes::jointype::JoinType::{JOIN_INNER, JOIN_LEFT};
+
+use crate::decorrelate::eager_safe;
+
+const BOOL: u32 = 16;
+const BOOL_EQ: u32 = 91;
+/// `row_number`, `rank` and `dense_rank`: 1 for a partition's only row.
+const RANKS: [u32; 3] = [3100, 3101, 3102];
+
+/// `n` with each rank's call a constant 1; `None`: it has none.
+fn alone<'mcx>(mcx: mcx::Mcx<'mcx>, n: Node<'mcx>) -> PgResult<Option<Node<'mcx>>> {
+    match n.as_window_func() {
+        Some(w) if RANKS.contains(&w.winfnoid) => Ok(Some(Node::mk_const(mcx, 20, -1, 0, 8, datum::Datum::from_i64(1), false, true)?)),
+        Some(_) => Ok(None),
+        None => nodes_core::expression_tree_mutator(mcx, n, &mut |c| alone(mcx, c)),
+    }
+}
+
+/// Equal values of the type under the collation are equal bytes.
+fn equal_bytes(typid: u32, coll: u32) -> PgResult<bool> {
+    // bool, bytea, int8, int2, int4, oid, date, timestamp, timestamptz, uuid; text and varchar
+    Ok(match typid {
+        16 | 17 | 20 | 21 | 23 | 26 | 1082 | 1114 | 1184 | 2950 => true,
+        25 | 1043 => coll != 0 && lsyscache::get_collation_isdeterministic(coll)?,
+        _ => false,
+    })
+}
+
+fn all_safe(list: &NodeList<'_>) -> PgResult<bool> {
+    for n in list {
+        if !eager_safe(n.as_target_entry().map_or(n, |t| t.expr))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The plan `subplan` of a subquery scanned as `relid` under `qual`: its scan is marked where the module's admission holds.
+pub(crate) fn mark<'mcx>(mcx: mcx::Mcx<'mcx>, subplan: Node<'mcx>, relid: u32, qual: &NodeList<'mcx>) -> PgResult<()> {
+    let Some(w) = subplan.as_window_agg().filter(|w| w.partNumCols > 0 && w.runCondition.is_nil() && w.plan.qual.is_nil()) else { return Ok(()) };
+    let Some(sort) = w.plan.lefttree.and_then(|n| n.as_sort()) else { return Ok(()) };
+    let tests = || qual.iter().filter_map(|q| q.as_distinct_expr()).filter(|d| d.opno == BOOL_EQ);
+    if tests().next().is_none() || !all_safe(qual)? {
+        return Ok(());
+    }
+    let mut at = sort.plan.lefttree;
+    let (node, scan) = loop {
+        let Some(n) = at else { return Ok(()) };
+        if let Some(s) = n.as_seq_scan() {
+            break (n, s);
+        }
+        let Some(j) = n.as_hash_join().filter(|j| j.join.inner_unique && matches!(j.join.jointype, JOIN_INNER | JOIN_LEFT)) else { return Ok(()) };
+        if !all_safe(&j.hashclauses)? || !all_safe(&j.join.joinqual)? || !all_safe(&j.join.plan.qual)? || !all_safe(&j.join.plan.targetlist)? {
+            return Ok(());
+        }
+        at = j.join.plan.lefttree;
+    };
+    if scan.scan.plan.parallel_aware || !all_safe(&scan.scan.plan.qual)? || !all_safe(&scan.scan.plan.targetlist)? {
+        return Ok(());
+    }
+    let column = |n: Node<'mcx>| -> Option<&'mcx Var<'mcx>> { n.as_var().filter(|v| v.varno == scan.scan.scanrelid as i32 && v.varlevelsup == 0 && v.varattno > 0) };
+    let mut keys = Vec::with_capacity(w.partColIdx.len()); // alloc: planner
+    for (&i, &coll) in w.partColIdx.iter().zip(w.partCollations) {
+        let key = sort.plan.targetlist.nth(i as usize - 1).as_target_entry().and_then(|t| column(t.expr));
+        match key {
+            Some(v) if equal_bytes(v.vartype, coll)? => keys.push(v.varattno),
+            _ => return Ok(()),
+        }
+    }
+    let mut outputs = Vec::with_capacity(w.plan.targetlist.len()); // alloc: planner
+    for t in &w.plan.targetlist {
+        let e = t.as_target_entry().expect("tlist cell").expr;
+        let e = alone(mcx, e)?.unwrap_or(e);
+        if !eager_safe(e)? {
+            return Ok(());
+        }
+        outputs.push(e);
+    }
+    let output = |n: Node<'mcx>| n.as_var().filter(|v| v.varno == relid as i32 && v.varlevelsup == 0 && v.varattno > 0).map(|v| outputs[v.varattno as usize - 1]);
+    for d in tests() {
+        let (Some(a), Some(b)) = (output(d.args.nth(0)), output(d.args.nth(1))) else { continue };
+        for (was, now) in [(a, b), (b, a)] {
+            let Some(was) = column(was).filter(|v| v.vartype == BOOL) else { continue };
+            let now = clauses::eval_const_expressions(mcx, now)?;
+            let Some(now) = now.as_const().filter(|c| !c.constisnull) else { continue };
+            let lone = [was.varattno, now.constvalue.as_bool() as i16].into_iter().chain(keys);
+            let mut rows = mcx::PgVec::new_in(mcx);
+            lone.for_each(|a| rows.push(a));
+            let rows = mcx::vec_borrow_in(mcx, rows)?;
+            // SAFETY: the plan this planner invocation just made; no borrow of the scan is read past this write.
+            unsafe { node.with_mut::<SeqScan, _>(|s| s.lone_rows = rows) };
+            fires::fire("plan.lone_rows");
+            return Ok(());
+        }
+    }
+    Ok(())
+}

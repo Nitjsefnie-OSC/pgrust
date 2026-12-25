@@ -553,6 +553,10 @@ impl<'p> W<'_, 'p> {
                 if !s.pgrc_merge.is_empty() {
                     self.put(s.pgrc_merge);
                 }
+                // a scan that may leave rows out is another program than one that may not
+                if !s.lone_rows.is_empty() {
+                    self.put(("lone_rows", s.lone_rows));
+                }
                 s.cb_scan_cols.iter().for_each(|b| self.bms(b));
                 self.f.zones.push(s.scan.scanrelid);
                 // PS1-05: what a cost guard weighs an eager InitPlan against at a hit (`Front::scans`), outside the key

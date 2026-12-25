@@ -17,7 +17,7 @@ use std::cell::Cell;
 
 pub use crate::ops::scan::bitmap_source::BitmapSource;
 pub use crate::ops::scan::pgrc::granule_source::{GranuleRangeSource, GranuleRecipe, PartList, PartSpec};
-pub use crate::ops::scan::heap_source::{HeapRangeSource, RangeRecipe};
+pub use crate::ops::scan::heap_source::{lone::LoneRecipe, HeapRangeSource, RangeRecipe};
 pub use crate::ops::modifytable::index_maint::{IndexMaint, IndexRecipe};
 pub use crate::ops::scan::index_source::{IndexSource, SiteRecipe};
 pub use crate::ops::scan::pgrc::lanebits::LaneBits;

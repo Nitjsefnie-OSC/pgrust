@@ -133,3 +133,24 @@ unsafe fn walk<const ALL_VISIBLE: bool>(page: &PageRef<'_>, lines: u16, buf: Buf
     Ok((nvis, (nonulls as u16) * PAGE_NONULLS | (full as u16) * PAGE_FULL))
 }
 
+
+/// The bytes of a by-reference key of width `attlen` at `p`; `None` for a compressed or external varlena, whose bytes are not
+/// its value's. The caller passes a valid lane word of a row whose page is pinned, or a fast default's image.
+#[inline(always)]
+pub(super) fn key_bytes<'a>(attlen: i16, p: *const u8) -> Option<&'a [u8]> {
+    // SAFETY: the caller's contract above: `p` addresses a whole datum of the column's width.
+    unsafe {
+        match attlen {
+            -1 => {
+                let short = types_tuple::varatt::varatt_is_1b(p);
+                if types_tuple::varatt::varatt_is_1b_e(p) || !(short || types_tuple::varatt::varatt_is_4b_u(p)) {
+                    return None;
+                }
+                let skip = if short { 1 } else { 4 };
+                Some(core::slice::from_raw_parts(p.add(skip), types_tuple::varatt::varsize_any(p) - skip))
+            }
+            n if n > 0 => Some(core::slice::from_raw_parts(p, n as usize)),
+            _ => None,
+        }
+    }
+}

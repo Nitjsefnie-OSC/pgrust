@@ -171,6 +171,10 @@ pub struct SeqScan<'mcx> {
     /// sorted only inside itself, so a marked scan merges its parts' sorted
     /// streams (D4469). EXPLAIN never prints it.
     pub pgrc_merge: &'mcx [i16],
+    /// pgrust-only (planner lone_rows.rs): `[column, 0 or 1, key columns..]`, attnos: nothing above the scan needs a row
+    /// whose boolean `column` holds that value and whose key no other row of the table has. The scan may leave such rows
+    /// out, or not. Empty: every row is needed. EXPLAIN never prints it.
+    pub lone_rows: &'mcx [i16],
 }
 
 #[derive(Default)]

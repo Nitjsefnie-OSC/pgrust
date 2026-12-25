@@ -5480,6 +5480,45 @@ mod window {
         parse
     }
 
+    /// lone_rows.rs: SELECT .. FROM (SELECT c, k IS NULL OR row_number() OVER (PARTITION BY k) IS NOT NULL AS r FROM t LEFT JOIN
+    /// u ..) w WHERE w.c IS DISTINCT FROM w.r. `r` is true for a row alone in its partition, so the scan of `t` may leave such a
+    /// row out where `c` is true; not where the key's equality is not its bytes', nor where the join may give a row twice.
+    #[test]
+    fn a_scan_is_told_the_rows_a_test_above_the_window_drops() {
+        use types_nodes::plannodes::{HashJoin, SeqScan, Sort, WindowAgg};
+        use types_nodes::primnodes::{BoolExpr, BoolExprType, DistinctExpr, NullTest, NullTestType};
+        let marked = |key: u32, unique: bool, test: u32| {
+            let cx = cx();
+            let mcx = cx.mcx();
+            let var = |no, at, typ| Node::mk_var(mcx, no, at, typ, -1, 0, 0).unwrap();
+            let entry = |e, n| Node::mk_target_entry(mcx, e, n, None, false).unwrap();
+            let null = |v, nulltesttype| Node::mk(mcx, NullTest { arg: Some(v), nulltesttype, argisrow: false, location: -1 }).unwrap();
+            let below = || NodeList::make2(mcx, entry(var(1, 3, 16), 1), entry(var(1, 5, key), 2)).unwrap();
+            let mut scan = SeqScan::default();
+            (scan.scan.scanrelid, scan.scan.plan.targetlist) = (1, below());
+            let scan = Node::mk(mcx, scan).unwrap();
+            let mut join = HashJoin::default();
+            (join.join.jointype, join.join.inner_unique) = (types_nodes::jointype::JoinType::JOIN_LEFT, unique);
+            (join.join.plan.lefttree, join.join.plan.targetlist) = (Some(scan), below());
+            let mut sort = Sort::default();
+            (sort.plan.lefttree, sort.plan.targetlist) = (Some(Node::mk(mcx, join).unwrap()), below());
+            let rank = Node::mk(mcx, WindowFunc { winfnoid: ROW_NUMBER, wintype: INT8OID, winref: 1, ..WindowFunc::default() }).unwrap();
+            let either = NodeList::make2(mcx, null(var(1, 5, key), NullTestType::IS_NULL), null(rank, NullTestType::IS_NOT_NULL)).unwrap();
+            let first = Node::mk(mcx, BoolExpr { boolop: BoolExprType::OR_EXPR, args: either, location: -1 }).unwrap();
+            let mut w = WindowAgg { partNumCols: 1, partColIdx: &[2], partOperators: &[96], partCollations: &[0], ..WindowAgg::default() };
+            (w.plan.lefttree, w.plan.targetlist) = (Some(Node::mk(mcx, sort).unwrap()), NodeList::make2(mcx, entry(var(1, 3, 16), 1), entry(first, 2)).unwrap());
+            let args = NodeList::make2(mcx, var(7, 1, 16), var(7, 2, 16)).unwrap();
+            // int4eq stands for booleq, which the tests' catalog lacks: only the operator is read
+            let differs = Node::mk(mcx, DistinctExpr { opno: test, opfuncid: INT4EQ_PROC, opresulttype: 16, args, location: -1, ..DistinctExpr::default() }).unwrap();
+            crate::lone_rows::mark(mcx, Node::mk(mcx, w).unwrap(), 7, &NodeList::make1(mcx, differs).unwrap()).unwrap();
+            scan.as_seq_scan().unwrap().lone_rows.to_vec()
+        };
+        assert_eq!(marked(23, true, 91), [3, 1, 5], "the tested column, the value a lone row is dropped at, the key");
+        assert_eq!(marked(1700, true, 91), [0i16; 0], "equal numerics may differ in their bytes");
+        assert_eq!(marked(23, false, 91), [0i16; 0], "a join that may give a row twice");
+        assert_eq!(marked(23, true, 85), [0i16; 0], "another operator");
+    }
+
     #[test]
     fn window_plans_to_windowagg_over_sort() {
         let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());

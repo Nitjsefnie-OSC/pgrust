@@ -5728,6 +5728,7 @@ pub(crate) fn copy_SeqScan<'d>(mcx: Mcx<'d>, s: &SeqScan<'_>) -> PgResult<SeqSca
         cb_scan_cols: s.cb_scan_cols.as_ref().map(|b| copy_bms(mcx, b)).transpose()?,
         cb_target_cols: s.cb_target_cols.as_ref().map(|b| copy_bms(mcx, b)).transpose()?,
         pgrc_merge: copy_slice(mcx, s.pgrc_merge)?,
+        lone_rows: copy_slice(mcx, s.lone_rows)?,
     })
 }
 

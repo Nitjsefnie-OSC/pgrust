@@ -1,5 +1,5 @@
 use gravity_abi::ctx::lane;
-use gravity_program::{limits, ArenaRef, ArenaVec, DictRef, End, LaneDesc, LaneLife, NumForm, Pipeline, Rep, Reason, SiteDesc, ZoneOp, ZonePred};
+use gravity_program::{limits, ArenaRef, ArenaVec, DictRef, End, LaneDesc, LaneLife, MergeAttnos, NumForm, Pipeline, Rep, Reason, SiteDesc, ZoneOp, ZonePred};
 use types_nodes::list::NodeList;
 use types_nodes::plannodes::{IndexOnlyScan, IndexScan, Plan, SeqScan, ValuesScan};
 use types_nodes::primnodes::{NullTestType, INDEX_VAR};
@@ -660,6 +660,10 @@ pub fn map_seq_scan<'p>(b: &mut Builder<'p, '_>, ss: &'p SeqScan<'p>) -> Result<
     if !merge.is_empty() && !rows_sort {
         merge_lanes(b, &mut site, rel.relid, &atts, merge, k, id)?;
         fires::fire("scan.merged"); // shapecheck fire signal (D4568): a merge mark a reader reads, kept (one merging reader)
+    }
+    if am == Am::Heap && !rel.rows {
+        // past the inline list's length every row is read
+        site.lone = MergeAttnos::of(ss.lone_rows).unwrap_or(MergeAttnos::NONE);
     }
     rowid_lane(&mut site, &atts);
     scan_lanes(b, id, ss.scan.scanrelid, rel.relid, &atts);

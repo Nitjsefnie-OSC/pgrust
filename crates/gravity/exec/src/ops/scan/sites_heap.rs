@@ -56,12 +56,16 @@ fn range(cx: &AdmitCx<'_>) -> AdmitResult {
         return rows_tpl(recipe);
     }
     let recipe = RangeRecipe::from_plan_byref(&heap, cx.attnos, &lane_words(cx.site, gravity_abi::ctx::lane::KIND_BYREF));
+    // an EXPLAIN ANALYZE counts the rows PostgreSQL's plan reads: its scan leaves none out
+    let lone = (!cx.site.lone.is_empty() && !crate::admit::is_instrumented()).then(|| gravity_hosts::LoneRecipe::from_plan(&heap, &cx.site.lone)).transpose();
     heap.close(NoLock)?;
+    let lone = lone?.map(Arc::new); // alloc: Program
     // D3585: a relation-set site reads its twins by the first relation's recipe (each execution resolves their storage)
     let set = (cx.site.set.len() > 1).then(|| cx.site.set.iter().map(|&r| r as Oid).collect::<Arc<[Oid]>>()); // alloc: Program
     let recipe = recipe.map(|mut r| {
         r.set_pruned = set.is_some() && cx.site.set_prune.is_some(); // D3663
         r.set = set;
+        r.lone = lone;
         (r.run_counted, r.seek_counted) = (cx.run_counted, cx.probed); // D3670
         r
     });

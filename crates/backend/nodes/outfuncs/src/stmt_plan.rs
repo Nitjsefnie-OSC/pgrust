@@ -183,6 +183,10 @@ pub(super) fn try_out_node(out: &mut PgString<'_>, node: Node<'_>) -> Option<PgR
                 }
                 w!(out, " :pgrc_merge ");
                 out_attrnumber_array(out, s.pgrc_merge);
+                if !s.lone_rows.is_empty() {
+                    w!(out, " :lone_rows ");
+                    out_attrnumber_array(out, s.lone_rows);
+                }
                 w!(out, "}}");
                 Ok(())
             }

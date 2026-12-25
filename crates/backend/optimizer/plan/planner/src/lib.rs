@@ -38,6 +38,7 @@ pub mod pathnode;
 pub(crate) mod fma_sites;
 pub mod plancat;
 pub mod partprune;
+mod lone_rows;
 pub mod like_support;
 pub mod multirangetypes_selfuncs;
 pub mod network_selfuncs;

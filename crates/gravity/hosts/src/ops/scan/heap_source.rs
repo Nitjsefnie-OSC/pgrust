@@ -29,6 +29,7 @@ use crate::scratch::NodeScratch;
 
 use crate::ops::scan::heap_window::{PAGE_ROWS, PAGE_VALIDITY_WORDS};
 
+pub mod lone;
 mod raw;
 use raw::{collect_visible, normal_line};
 
@@ -76,6 +77,8 @@ pub struct RangeRecipe {
     /// leader's bind counts no scan, and each seek (a re-open's first fetch) counts one, a relation set's for each relation
     /// its walk reaches; a re-open never fetched counts none.
     pub seek_counted: bool,
+    /// The rows this site may leave out (`SiteDesc::lone`).
+    pub lone: Option<Arc<lone::LoneRecipe>>,
 }
 
 impl RangeRecipe {
@@ -170,7 +173,7 @@ impl RangeRecipe {
             missing.push(word);
             atts.push(slot);
         }
-        Ok(RangeRecipe { heap: heap.rd_id, natts: attnos.len(), attnos: Arc::from(attnos), want, atts: Arc::from(atts), heap_natts: heap.rd_att.natts, relam: heap.rd_rel.relam, byref, missing: Arc::from(missing), missing_imgs: Arc::from(imgs), stream: Arc::new(AtomicBool::new(false)), set: None, set_pruned: false, run_counted: false, seek_counted: false }) // alloc: Program
+        Ok(RangeRecipe { heap: heap.rd_id, natts: attnos.len(), attnos: Arc::from(attnos), want, atts: Arc::from(atts), heap_natts: heap.rd_att.natts, relam: heap.rd_rel.relam, byref, missing: Arc::from(missing), missing_imgs: Arc::from(imgs), stream: Arc::new(AtomicBool::new(false)), set: None, set_pruned: false, run_counted: false, seek_counted: false, lone: None }) // alloc: Program
     }
 }
 
@@ -576,6 +579,7 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     /// D3586: the source's registry index (`at_site`; `usize::MAX`: a source built outside a program's registry), which
     /// the bind asks the binding's `Resolved` about (`site_pruned`).
     site: usize,
+    lone: Option<Box<lone::Lone>>,
 }
 
 impl HeapRangeSource {
@@ -598,8 +602,10 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         let natts = recipe.natts;
         let want = recipe.want;
         let columns = types_tuple::ColumnWalk::new(&recipe.atts, &recipe.attnos[..natts]).filter(|w| w.sparse(&recipe.attnos[..natts]));
+        let lone = recipe.lone.as_ref().map(|l| Box::new(lone::Lone::new(Arc::clone(l)))); // alloc: Node
         HeapRangeSource {
             held: HeldCharge::new(),
+            lone,
             recipe,
             sample,
             parked: None,
@@ -844,6 +850,9 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         self.defer_prune.clear();
         self.hi = 0;
         self.block = 0;
+        if let Some(l) = self.lone.as_mut() {
+            l.bind(b.ordinal.is_none() && !self.ssi && self.set.is_none() && self.nblocks >= lone::MIN_BLOCKS);
+        }
         self.bound = true;
         Ok(())
     }
@@ -1154,6 +1163,9 @@ impl<S: SampleFilter> HeapRangeSource<S> {
 
     /// `stage` over the walk's relation's blocks `[block, hi)`.
     fn stage_rel(&mut self, snapshot: &SnapshotData<'_>) -> PgResult<bool> {
+        if self.lone.as_ref().is_some_and(|l| l.waits()) {
+            self.find_lone(snapshot)?;
+        }
         // a page that kept no row is the unit (heapam's page scan checks for interrupts per page): a run of them is as long
         // as the relation
         let mut step = cancelpoll::step("heap_source stage_rel: a page that kept no visible row");
@@ -1190,6 +1202,13 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                 st.1 += self.nvis as u64;
                 if fetches {
                     self.walk_fetched += self.nvis as u64;
+                }
+            }
+            if let Some(l) = self.lone.as_deref_mut().filter(|l| l.on()) {
+                let kept = l.thin(raw::pinned_page(buf), blk, &mut self.vis[..nvis])?;
+                if kept < nvis {
+                    self.nvis = kept;
+                    self.flags &= !(PAGE_ALL_VISIBLE | PAGE_IOTA);
                 }
             }
             self.block += 1;
@@ -1498,6 +1517,9 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             free_access_strategy::call(self.strategy.take());
         }
         self.snapshot = core::ptr::null();
+        if let Some(l) = self.lone.as_mut() {
+            l.bind(false);
+        }
         self.scratch.reset_exec();
         Ok(())
     }
@@ -1655,7 +1677,7 @@ impl<S: SampleFilter> Source for HeapRangeSource<S> {
     /// D3213: the lanes and the deform buffers, kept between statements.
     fn kept_bytes(&self) -> usize {
         use gravity_driver::vec_bytes as v;
-        v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls) + v(&self.sel_rows) + v(&self.defer_prune) + v(&self.tids) + v(&self.set_counts) + v(&self.set_prune)
+        v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls) + v(&self.sel_rows) + v(&self.defer_prune) + v(&self.tids) + v(&self.set_counts) + v(&self.set_prune) + self.lone.as_ref().map_or(0, |l| l.kept_bytes())
     }
 
     fn pins(&self) -> u64 {

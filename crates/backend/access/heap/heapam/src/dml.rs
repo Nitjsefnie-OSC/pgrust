@@ -1076,8 +1076,10 @@ pub(crate) fn DoesMultiXactIdConflict(
             continue;
         }
         if ISUPDATE_from_mxstatus(m.status) {
-            // aborted updaters don't conflict
-            if transam_seams::transaction_id_did_abort::call(m.xid)? {
+            // aborted (or crashed) updaters don't conflict; one still in the proc array does
+            if !procarray_seams::transaction_id_is_in_progress::call(m.xid)?
+                && !transam_seams::transaction_id_did_commit::call(m.xid)?
+            {
                 continue;
             }
         } else if !procarray_seams::transaction_id_is_in_progress::call(m.xid)? {
@@ -3073,14 +3075,15 @@ pub fn heap_update(
                 // Surviving members (our own (sub)xacts, key-share lockers
                 // under NoKeyExclusive) are preserved in the new xmax. An
                 // in-progress updater can't be in the multi anymore after
-                // MultiXactIdWait, so committed-vs-aborted decides.
+                // MultiXactIdWait, so committed or not decides: a crashed one
+                // is not marked aborted.
                 let update_xact = if !HEAP_XMAX_IS_LOCKED_ONLY(oldtup.t_data().t_infomask) {
                     crate::HeapTupleGetUpdateXid(oldtup.t_data())?
                 } else {
                     InvalidTransactionId
                 };
                 if !TransactionIdIsValid(update_xact)
-                    || transam_seams::transaction_id_did_abort::call(update_xact)?
+                    || !transam_seams::transaction_id_did_commit::call(update_xact)?
                 {
                     can_continue = true;
                 }

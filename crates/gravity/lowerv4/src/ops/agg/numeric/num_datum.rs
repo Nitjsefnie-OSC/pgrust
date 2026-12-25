@@ -190,7 +190,7 @@ mod tests {
         let coll = gravity_decompose::catalog::typefacts::KeyColl { oid: 0, bytes_eq: true, bytes_order: true };
         let (trans, dscale_slot) = (trans.map_or(t, Trans::Abi), if companion { 2 } else { NONE });
         let dscales: &[u8] = &[4, 0];
-        AggDecl { aggno: 0, fnoid: 2114, reg, slot: 1, count_slot: NONE, final_, node, scale: 4, filter: None, class: Class::SumNum, trans, mods, coll, dscale_slot, dscales }
+        AggDecl { aggno: 0, fnoid: 2114, reg, slot: 1, count_slot: NONE, home: NONE, final_, node, scale: 4, filter: None, class: Class::SumNum, trans, mods, coll, dscale_slot, dscales }
     }
 
     struct Other;

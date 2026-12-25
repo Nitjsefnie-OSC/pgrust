@@ -5,7 +5,7 @@
 //! combinefn and are `PARALLEL SAFE` keeps the program's widths (a slot per worker ordinal) and merges the plain
 //! aggregate's partials here, combining two held states on the leader before the runner's own fold (`Rec::fold` moves
 //! one state and raises on two); any other runs the program width 1. Created by M6-HOSTS.
-use gravity_abi::breaker::{Breaker, BreakerKind, SlotKind};
+use gravity_abi::breaker::{Breaker, BreakerKind};
 use gravity_driver::{Merge, Partial, Result, State};
 use gravity_hosts::v4::m6::AggArena;
 use gravity_kernels::ops::agg::trans::hosted::{AGG_ORDERED_FED, AGG_PRESORTED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
@@ -165,9 +165,9 @@ impl Merge for Held {
     }
 }
 
-/// Whether pipeline `q` folds into a keyed record that holds hosted states (an owner layout with `AggState` slots).
+/// Whether pipeline `q` folds into a keyed record of hosted states (its owner's layout says so).
 fn holds(q: &gravity_program::Pipeline) -> bool {
-    q.owner.is_some_and(|d| d.layout.slot_kinds().contains(&SlotKind::AggState))
+    q.owner.is_some_and(|d| d.layout.slot_kinds().iter().any(|k| k.is_hosted()))
 }
 
 /// Whether the arena declared on pipeline `k` with Proto argument `arg` is a streamed sorted group's: lowerv4 marked it
@@ -219,7 +219,7 @@ fn arm_run(slot_of: &dyn Fn(usize) -> Option<u8>, consumes: &[u8], k: usize, n: 
 /// (each fold advances its worker's own state; the finals gather a group's states, one thread at a time). D4654: and only
 /// one hop: a reader's own breaker holds the finals' values (each final copies its image out of the arena, kernels
 /// `m6_agg_final`), so its readers reach no hosted state and keep their width (a wide group emit probing a build of an
-/// avg()'s finalized groups). A reader whose product still held states would own an `AggState` record, a seed.
+/// avg()'s finalized groups). A reader whose product still held states would own a hosted record, a seed.
 fn hosted_reach(program: &Program, k: usize, arms: &[usize], keyed: bool, wide: bool, owner: Option<(memledger::Owner, memledger::Kind)>) -> memledger::ChargedVec<bool> {
     let ps = &program.pipelines;
     let (who, kind) = owner.map_or((None, memledger::Kind::Region), |(o, kd)| (Some(o), kd));
@@ -232,7 +232,7 @@ fn hosted_reach(program: &Program, k: usize, arms: &[usize], keyed: bool, wide: 
     }
     if keyed {
         for (q, p) in ps.iter().enumerate() {
-            seed[q] |= p.owner.is_some_and(|d| d.layout.slot_kinds().contains(&SlotKind::AggState));
+            seed[q] |= holds(p);
         }
     }
     let mut on: memledger::ChargedVec<bool> = memledger::ChargedVec::new(who, kind); // alloc: Exec charged who
@@ -372,7 +372,7 @@ mod tests {
         let st = Arena::new(1 << 16);
         let sites = [SiteDesc::range_source(st.handle(), 7, &[1])];
         let layout = Layout { nsites: 1, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
-        let hosted = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::AggState]);
+        let hosted = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::AggHome]);
         let native = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::SumI64]);
         let brk = |k, s| End::Breaker(Breaker::sized(k, 64).in_slot(s));
         let program = |pipes: Vec<Pipeline>| Program::with_pipelines(layout, &sites, &[], WritePlan::SELECT, pipes.into_iter().map(|p| (p, Code::hand(crate::ops::ctescan::raw::test_noop))));
@@ -409,7 +409,7 @@ mod tests {
         let st = Arena::new(1 << 16);
         let sites = [SiteDesc::range_source(st.handle(), 7, &[1])];
         let layout = Layout { nsites: 1, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
-        let hosted = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::AggState]);
+        let hosted = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::AggHome]);
         let native = RecordLayout::new(&[KeyKind::I64, KeyKind::I64], &[SlotKind::Count, SlotKind::SumI64]);
         let brk = |k, s| End::Breaker(Breaker::sized(k, 64).in_slot(s));
         let program = |pipes: Vec<Pipeline>| Program::with_pipelines(layout, &sites, &[], WritePlan::SELECT, pipes.into_iter().map(|p| (p, Code::hand(crate::ops::ctescan::raw::test_noop))));

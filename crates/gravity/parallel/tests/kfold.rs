@@ -29,7 +29,7 @@ fn make_record(buf: &mut [u8; 256], layout: &RecordLayout, keys: &[u64], seed: u
             SlotKind::SumI64 => r.add_i64(j, (seed % 1000) as i64 - 500),
             SlotKind::SumI128 => r.add_i128(j, seed as i128 * 1_000_000_007),
             SlotKind::MinI64 => r.min_i64(j, (seed % 5000) as i64),
-            SlotKind::MaxI64 => r.max_i64(j, (seed % 5000) as i64),
+            SlotKind::MaxI64 | SlotKind::AggHome => r.max_i64(j, (seed % 5000) as i64),
             SlotKind::AvgI128 => r.add_avg(j, (seed % 5000) as i128, 1),
             SlotKind::SumF64 => r.add_f64(j, (seed % 100) as f64 / 7.0).expect("finite"),
             SlotKind::SumF32 => r.add_f32(j, (seed % 100) as f64 / 8.0).expect("finite"),
@@ -369,13 +369,13 @@ fn source_order(layout: &RecordLayout) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// V4R-375: a table holding hosted states (`AggState` slots and the handle's `MaxI64` after them) reads a partition oldest
+/// V4R-375: a table of hosted groups (an `AggHome` slot) reads a partition oldest
 /// first, the files' epochs, then the chains, then the tables' records; every other table keeps its order (the chains and
 /// the tables' records worker by worker, then the files).
 #[test]
 fn a_hosted_table_reads_its_partition_oldest_first_and_every_other_keeps_its_order() {
     let plain = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::SumI64]);
-    let hosted = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::AggState, SlotKind::MaxI64]);
+    let hosted = RecordLayout::new(&[KeyKind::I64], &[SlotKind::Count, SlotKind::AggHome]);
     for (layout, files_first) in [(plain, false), (hosted, true)] {
         let orders = source_order(&layout);
         assert!(orders.iter().any(|o| o.contains(&b'F') && o.contains(&b'C') && o.contains(&b'R')), "the sources have all three kinds");

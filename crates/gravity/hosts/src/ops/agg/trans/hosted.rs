@@ -91,7 +91,7 @@ pub struct AggArena {
 
 /// One shard of the keyed groups' homes: each group's one record (its identity words, then its state slots) in the shard's
 /// blocks, and a table of pointers to them by the identity words. The homes a fresh table's run forgot stay in the blocks to
-/// the arena's end (their records' tags never dangle). `bytes`: the records' and their table entries' (the grant's charge:
+/// the arena's end (their records' addresses never dangle). `bytes`: the records' and their table entries' (the grant's charge:
 /// every state of a wide home).
 /// CONVERT (wave 2, H1): the shard's heap (the blocks, and the table by its capacity) is charged to the keyed fold's slot
 /// owner (`AggArena::owner`), committed by the arena's batch (`AggArena::homes_batch`) and at `AggArena::bytes` (each
@@ -233,7 +233,7 @@ impl AggArena {
         let naggs = aggrefs.len() as u32;
         let n = if parallel { width as usize + 1 } else { 1 };
         let slots = (0..n).map(|_| Slot::new(&specs, parallel, &keep)).collect::<PgResult<Vec<_>>>()?; // alloc: Exec
-        let head = AggHead { magic: AGG_MAGIC, trans: raw::trans_of, final_: raw::final_of, fold: raw::fold_of, combine: raw::combine_of, combine_keep: raw::combine_keep_of, home: raw::home_of, homes_clear: raw::homes_clear_of, direct: 0, given: 0, stable: 0, wide: 1, gather: raw::gather_of };
+        let head = AggHead { magic: AGG_MAGIC, trans: raw::trans_of, final_: raw::final_of, fold: raw::fold_of, combine: raw::combine_of, home: raw::home_of, homes_clear: raw::homes_clear_of, direct: 0, given: 0, stable: 0, wide: 1, gather: raw::gather_of };
         Ok(Box::new(AggArena { head, specs, slots, parallel, keep, kept, naggs, homes: home_cells(), gathered: HashSet::new(), gathered_charge: Charge::NONE, owner: pgsync::OnceLock::new(), catalog, finals: Vec::new(), streamed: false, handed: false, budget: (crate::inputs::work_mem_kb().max(64) as u64) << 10 })) // alloc: Exec
     }
 

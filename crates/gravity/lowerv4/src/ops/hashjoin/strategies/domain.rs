@@ -44,7 +44,7 @@ pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { strategies: &[(JO
 /// The admission of the keyed hash end of pipeline `k` (group `g`, record `rec`) by the build its only reader probes
 /// first, when the shape above holds: the protocol word the runner lays the set behind, and the group key it is probed on.
 pub(crate) fn admit(px: &mut Px<'_, '_>, k: usize, g: &GroupDecl<'_>, rec: &GroupRec<'_, '_>) -> Option<Admit> {
-    if !crate::face::source::on(crate::admit::refusal::Variant::Strategy(JOIN_DOMAIN)) || rec.handle.is_some() || g.set.is_some() {
+    if !crate::face::source::on(crate::admit::refusal::Variant::Strategy(JOIN_DOMAIN)) || rec.hosted || g.set.is_some() {
         return None;
     }
     let gx = px.gx;

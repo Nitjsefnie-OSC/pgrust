@@ -125,10 +125,10 @@ fn bypass_from_open(t: &T1, bits: u8, groups: u64, rec: u64) -> bool {
     (1u64 << bits) * (t1_default_bytes() as u64) > ADAPT_FACTOR * table
 }
 
-/// V4R-375: a layout holding hosted aggregate states (`SlotKind::AggState`): its table never flips to the bypass at run time
+/// V4R-375: a layout holding hosted aggregate states (`SlotKind::is_hosted`): its table never flips to the bypass at run time
 /// (the open's rule, the estimate, the observation), so a state lives per group and partial, never per row.
 fn hosted_layout(l: &RecordLayout) -> bool {
-    l.slot_kinds().contains(&SlotKind::AggState)
+    l.slot_kinds().iter().any(|k| k.is_hosted())
 }
 
 /// The planner's estimate (or the groups the last execution observed) past `est_bypass_load` keys a slot of the table
@@ -190,7 +190,7 @@ crate::contract::host! {
             (*t).flags |= T1_HOLD;
         } else {
             (*t).flags &= !(T1_HOLD | T1_EST);
-            // V4R-375: a hosted table (AggState slots) stays keyed at run time: a record per row keeps a state per row
+            // V4R-375: a hosted table stays keyed at run time: a record per row keeps a state per row
             let hosted = hosted_layout(&*layout);
             if declared || (!hosted && bypass_from_open(&*t, bits, groups, rec)) {
                 (*t).flags |= T1_BYPASS;

@@ -142,15 +142,15 @@ fn the_phase1_and_owner_tables_home_a_key_where_keyhash_does() {
     }
 }
 
-/// V4R-375 (D798 part 1): a hosted table (its layout holds `AggState` slots) never flips to the bypass at run time, so a group
+/// V4R-375 (D798 part 1): a hosted table (its layout holds an `AggHome` slot) never flips to the bypass at run time, so a group
 /// keeps one state per partial, never one per row: not by the open's rule (no estimate), not by the planner's estimate, not by
-/// the observed thrash under forced eviction (the window's counters set hot). The same rows over the layout without the
-/// `AggState` slot take each bypass.
+/// the observed thrash under forced eviction (the window's counters set hot). The same rows over the layout with a
+/// plain word in its place take each bypass.
 #[test]
 fn a_hosted_table_stays_keyed_where_a_plain_one_takes_the_bypass() {
     use gravity_abi::breaker::{adapt_win, T1_EST};
     // the implicit count as the sentinel, as a keyed record's (an opened record reads as used before its first fold)
-    const HOSTED: RecordLayout = RecordLayout::with_sentinel(&[KeyKind::I64], &[SlotKind::AggState, SlotKind::MaxI64], true, None);
+    const HOSTED: RecordLayout = RecordLayout::with_sentinel(&[KeyKind::I64], &[SlotKind::AggHome], true, None);
     const PLAIN: RecordLayout = RecordLayout::with_sentinel(&[KeyKind::I64], &[SlotKind::MaxI64], true, None);
     for (layout, hosted) in [(&HOSTED, true), (&PLAIN, false)] {
         for (groups, what) in [(0u64, "the open's rule"), (5_000_000, "the estimate"), (64, "the observation")] {

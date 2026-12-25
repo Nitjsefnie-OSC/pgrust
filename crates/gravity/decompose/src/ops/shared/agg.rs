@@ -200,6 +200,8 @@ pub struct AggDecl<'p> {
     pub reg: Register,
     pub slot: u16,
     pub count_slot: u16,
+    /// The lowerer's: the place of a hosted state in its group's home, when `slot` holds that home's address; else `NONE`.
+    pub home: u16,
     pub final_: FinalForm,
     pub node: Node<'p>,
     /// The fixed scale of a numeric register's mantissas (`num_scale`'s form); `-1` for every other register.

@@ -418,7 +418,7 @@ mod tests {
         };
         let node = Node::mk(m, Aggref { aggfnoid: fnoid, args, ..Default::default() }).unwrap();
         let mods = Mods { distinct: 0, order: 0, filter: filter.is_some(), direct: 0, split: Split::Simple, star: arg.is_none() };
-        let d = AggDecl { aggno: 0, fnoid, reg, slot: 0, count_slot: NONE, final_, node, scale: NO_SCALE, filter, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] };
+        let d = AggDecl { aggno: 0, fnoid, reg, slot: 0, count_slot: NONE, home: NONE, final_, node, scale: NO_SCALE, filter, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] };
         let c = crate::ops::agg::trans::plain::class_of(&0i32, &d, m);
         let a = Agg { d, class: c, shape: c.shape(&d), args: Vec::new(), filter: None };
         agg_op(&a, kind, &|e: Node<'_>| e.as_var().is_some_and(|v| v.varattno == 1), m)

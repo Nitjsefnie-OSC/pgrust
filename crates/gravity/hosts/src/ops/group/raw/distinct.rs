@@ -8,7 +8,7 @@ use core::ptr::{null_mut, NonNull};
 
 use datum::{Datum, NullableDatum};
 use gravity_abi::limits::{DISTINCT_RUN_CHUNK_MAX_WORDS, DISTINCT_RUN_CHUNK_MIN_WORDS};
-use gravity_kernels::ops::agg::trans::hosted::{STATE_AGGNO, STATE_HOME, STATE_INIT, STATE_VALUE};
+use gravity_kernels::ops::agg::trans::hosted::{STATE_AGGNO, STATE_INIT, STATE_VALUE};
 use mcx::Allocator;
 use tuplesort::{Tuplesort, TUPLESORT_NONE};
 use types_error::{PgError, PgResult};
@@ -192,7 +192,7 @@ impl AggArena {
         }
         let (budget, slot) = (self.budget, &mut self.slots[k]);
         let mut step = cancelpoll::step("combine_sorted: a DISTINCT aggregate's partial run appended");
-        // D3267: `from` is only read (a keyed owner fold's source stays as it was: `combine_keep`), whatever road its chunks took
+        // D3267: `from` is only read (a home's worker state stays as it was: `gather_of`), whatever road its chunks took
         for mut words in chunks(from) {
             while !words.is_empty() {
                 step.tick().map_err(|_| stopped())?;
@@ -213,8 +213,8 @@ impl AggArena {
             return Ok(crate::ops::group::raw::presorted::hand_on(s, out)); // D1596: every row already advanced, in PG's order
         }
         // D1320: the value word is a run only once `collect` / `combine_sorted` opened it (STATE_INIT); a zeroed slot is a
-        // group no row reached. Any other word (a home tag, another form's value) raises by name, never read as a run.
-        if s.add(STATE_HOME).read() != 0 || (s.add(STATE_INIT).read() == 0 && (s.add(STATE_VALUE) as *const u64).read_unaligned() != 0) {
+        // group no row reached. Any other word (another form's value) raises by name, never read as a run.
+        if s.add(STATE_INIT).read() == 0 && (s.add(STATE_VALUE) as *const u64).read_unaligned() != 0 {
             return Err(shape("a DISTINCT aggregate's final over a state its host sort never kept (D1320)"));
         }
         if empty(s) {

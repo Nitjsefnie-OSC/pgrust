@@ -5,8 +5,8 @@
 //! (slots.rs `layout_of`) appends one per hosted transition state (V4R-424: the planner's `aggtransno`, PG's shared
 //! state) after decompose's own, and the end declares the Agg's arena once (`agg.arena`, V4R-269) for the classes to
 //! call through (`Env::agg_arena`). A keyed record holds the slots too
-//! (V4R-375, `keyed_slots`: each record the group opens points at the group's one home state, `home`, which the owner
-//! fold takes); the forms it does not take refuse by name. A top's drain over such a record walks its own copy of the
+//! (V4R-375, `keyed_slots`: a streamed group's record; a table's record has the address of its group's home, `home`,
+//! where the group's states lie in a row); the forms it does not take refuse by name. A top's drain over such a record walks its own copy of the
 //! emit's array (`drain_copy`).
 //! Registers nothing; plain.rs, keyed/hashagg_rec.rs and keyed/emit_group.rs read it.
 use gravity_abi::breaker::{BreakerKind, Budget, HashAgg, RecordLayout, SlotKind, LAYOUT_IMPLICIT_COUNT};
@@ -18,7 +18,7 @@ use gravity_decompose::join::JoinDesc;
 use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, ConvOp, HostFlags, IntBinOp, IntCond, Type, Value};
-use gravity_kernels::ops::agg::trans::hosted::{m6_agg_home, m6_agg_home_open, AGG_ORDERED_FED, AGG_STATE_BYTES, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
+use gravity_kernels::ops::agg::trans::hosted::{m6_agg_home, m6_agg_home_open, AGG_ORDERED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
 use gravity_program::protos::{Proto, ProtoKind};
 use gravity_program::{ArenaRef, ArenaVec, Pipeline};
 use mcx::{CollectIn, GrowIn, PgVec};
@@ -288,9 +288,8 @@ fn own_order(px: &Px<'_, '_>, g: &GroupDecl<'_>) -> bool {
 }
 
 /// V4R-375 (D798 part 1): keyed group `g`'s hosted aggregates checked and laid out after decompose's slots in `l`: one
-/// `AggState` per hosted aggregate (group order), then one `MaxI64` holding the arena's handle (every record the same
-/// word: the owner fold's combine reads it, kernels m6_agg `handle_slot`); `Some(first AggState slot)`, `None` without
-/// one. A hashed or sorted group (runs.group: keyed.hashagg's end), refused by name otherwise. D2649: the planner's
+/// `AggState` per hosted state (group order) in a streamed group's record, which holds them itself, and one `AggHome`
+/// for them all in a table's; `Some(that first slot)`, `None` without one. A hashed or sorted group (runs.group: keyed.hashagg's end), refused by name otherwise. D2649: the planner's
 /// two-pass form too: pass 2 folds each admitted group's rows into its home state in input order, and a group it skips
 /// holds one row (its pass-1 key seen once), whose one transition and final over a Var or Const argument raise nothing
 /// for the built-in order-free aggregates, the only ones the planner admits (gravity_paths.rs `admissible_aggregates`, D451).
@@ -393,20 +392,21 @@ pub(crate) fn keyed_slots(px: &mut Px<'_, '_>, l: &mut RecordLayout, g: &GroupDe
         px.declare_proto(Proto::new(ProtoKind::Volatile, g.producer.0 as u16));
     }
     let implicit = l.flags & LAYOUT_IMPLICIT_COUNT != 0;
-    let (m, n) = (l.nslots() - usize::from(implicit), state_count(g, hosted_kind));
-    let mut slots: ArenaVec<SlotKind> = ArenaVec::with_capacity_in(m + n + 1, a);
+    let m = l.nslots() - usize::from(implicit);
+    let (kind, n) = if streamed { (SlotKind::AggState, state_count(g, hosted_kind)) } else { (SlotKind::AggHome, 1) };
+    let mut slots: ArenaVec<SlotKind> = ArenaVec::with_capacity_in(m + n, a);
     slots.extend_from_slice(&l.slot_kinds()[..m]);
-    slots.extend(core::iter::repeat_n(SlotKind::AggState, n));
-    slots.push(SlotKind::MaxI64);
+    slots.extend(core::iter::repeat_n(kind, n));
     let sentinel = (!implicit).then(|| (0..m).find(|&s| l.slot_off(s) == l.sentinel_off()).expect("the sentinel is a slot"));
     *l = gravity_program::record_layout_at(a, l.key_kinds(), &slots, l.has_validity(), sentinel).partitioned_by(l.pkeys);
     (Some(m as u16), held)
 }
 
-/// V4R-375: hosted aggregate `d`'s slot (its transition state's, V4R-424) in a keyed record whose first `AggState` slot
-/// is `first` (`keyed_slots`).
-pub(crate) fn keyed_slot(g: &GroupDecl<'_>, d: &AggDecl<'_>, first: u16) -> u16 {
-    first + state_index(g, hosted_kind, transno(d)).expect("a hosted aggregate of the group") as u16
+/// V4R-375: where hosted aggregate `d`'s state (its transition state's, V4R-424) is in a keyed record of `l` whose first
+/// hosted slot is `first` (`keyed_slots`): its own slot and `NONE`, or the `AggHome` slot and its place in the home.
+pub(crate) fn keyed_slot(l: &RecordLayout, g: &GroupDecl<'_>, d: &AggDecl<'_>, first: u16) -> (u16, u16) {
+    let i = state_index(g, hosted_kind, transno(d)).expect("a hosted aggregate of the group") as u16;
+    if l.slot_kind(first as usize) == SlotKind::AggHome { (first, i) } else { (first + i, NONE) }
 }
 
 /// V4R-375: the top's drain over a record holding hosted states walks its own copy of the emit's array (`kept` pointers
@@ -443,23 +443,24 @@ pub(crate) fn drain_copy(b: &mut FunctionBuilder<'_>, env: &mut Env, ptrs: Value
     to
 }
 
-/// V4R-375 (D798's bound): keyed record `rec` of `l`, just opened by the table (a new group, or the group again after T1
-/// evicted or scattered its record), points each `AggState` slot at its group's one home state (kernels `m6_agg_home`
-/// over arena `handle` and the record's identity words): a group advances one state in input order however often T1
-/// evicts it, never a state per partial. A raise leaves by the HOST bit.
-pub(crate) fn home(b: &mut FunctionBuilder<'_>, env: &mut Env, l: &RecordLayout, rec: Value, handle: Value, node: i32) {
-    let states: PgVec<'_, usize> = (0..l.nslots()).filter(|&j| l.slot_kind(j) == SlotKind::AggState).collect_in(env.mcx);
-    let first = l.slot_off(states[0]) as usize;
-    if states.iter().enumerate().any(|(i, &j)| l.slot_off(j) as usize != first + i * AGG_STATE_BYTES as usize) {
-        crate::refuse!(node, Reason::Bug { payload: "a keyed record's hosted state slots are not one run" });
-    }
+/// V4R-375 (D798's bound): keyed record `rec` of `l` and group `g`, just opened by the table (a new group, or the group
+/// again after T1 evicted or scattered its record), takes the address of its group's one home (kernels `m6_agg_home`
+/// over the arena at word `word` and the record's identity words): a group advances one state in input order however
+/// often T1 evicts it, never a state per partial. A raise leaves by the HOST bit.
+pub(crate) fn home(b: &mut FunctionBuilder<'_>, env: &mut Env, l: &RecordLayout, g: &GroupDecl<'_>, rec: Value, word: u16, node: i32) {
+    let Some(j) = (0..l.nslots()).find(|&j| l.slot_kind(j) == SlotKind::AggHome) else {
+        crate::refuse!(node, Reason::Bug { payload: "a keyed table's hosted record without its home's slot" });
+    };
+    let handle = b.load(Type::I64, env.params, 8 * word as i32);
     let flags = HostFlags { may_error: true, touches_memory: true, ..HostFlags::default() };
     let f = b.declare_host_once("m6_agg_home", &[Type::Ptr, Type::I64, Type::Ptr, Type::I64, Type::I64, Type::I64], Some(Type::I64), m6_agg_home as *const () as usize, flags);
-    let (nk, at, n) = (b.iconst(Type::I64, l.nkeys() as i64), b.iconst(Type::I64, first as i64), b.iconst(Type::I64, states.len() as i64));
+    let (nk, at, n) = (b.iconst(Type::I64, l.nkeys() as i64), b.iconst(Type::I64, l.slot_off(j) as i64), b.iconst(Type::I64, state_count(g, hosted_kind) as i64));
     let st = b.call_host(f, &[env.ctx, handle, rec, nk, at, n], Some(Type::I64)).expect("m6_agg_home returns its status");
     let (bad, ok, e) = (b.icmp(IntCond::Ne, st, env.zero), b.create_block(&[]), b.iconst(Type::I64, raise::bit(raise::HOST) as i64));
     b.cond_br(bad, (env.l_raise, &[e]), (ok, &[]));
     b.switch_to(ok);
+    let set = b.bconst(true);
+    crate::ops::shared::slots::mark(b, env, rec, crate::ops::shared::slots::slot_valid(l, j as u16), set);
 }
 
 /// V4R-375: right before a keyed hosted table's open (arena word `word`): a table laid out afresh (a new run, a rescan)

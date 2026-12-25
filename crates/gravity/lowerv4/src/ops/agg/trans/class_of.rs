@@ -113,7 +113,7 @@ mod tests {
         let decl = |class: Class, fnoid: u32| {
             let (reg, trans, final_) = fold_of(class, fnoid, false, true);
             let node = Node::mk(ctx.mcx(), Aggref { aggfnoid: fnoid, aggtype: 1700, ..Default::default() }).unwrap();
-            AggDecl { aggno: 0, fnoid, reg, slot: 1, count_slot: NONE, final_, node, scale: 2, filter: None, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] }
+            AggDecl { aggno: 0, fnoid, reg, slot: 1, count_slot: NONE, home: NONE, final_, node, scale: 2, filter: None, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] }
         };
         let v = Varlena(|| &SEES);
         for (class, fnoid, var) in [(Class::SumNum, 2114, Register::SumNumVar), (Class::AvgNum, 2103, Register::AvgNumVar), (Class::Min(Ext::Num), 2146, Register::MinNum)] {

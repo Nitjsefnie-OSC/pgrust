@@ -153,7 +153,7 @@ mod tests {
         for (class, fnoid, var) in [(Class::Min(Ext::Text), 2145, Register::MinVar), (Class::Max(Ext::Text), 2129, Register::MaxVar)] {
             let (reg, trans, final_) = fold_of(class, fnoid, true, true);
             let node = Node::mk(ctx.mcx(), Aggref { aggfnoid: fnoid, aggtype: 25, ..Default::default() }).unwrap();
-            let d = AggDecl { aggno: 0, fnoid, reg, slot: 1, count_slot: NONE, final_, node, scale: NO_SCALE, filter: None, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] };
+            let d = AggDecl { aggno: 0, fnoid, reg, slot: 1, count_slot: NONE, home: NONE, final_, node, scale: NO_SCALE, filter: None, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] };
             let agg = |args: Vec<Arg>| {
                 let c = crate::ops::agg::trans::plain::class_of(&0i32, &d, ctx.mcx());
                 Agg { d, class: c, shape: c.shape(&d), args, filter: None }

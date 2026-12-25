@@ -407,12 +407,6 @@ pub(super) unsafe fn combine_of(h: *mut AggHead, ordinal: u16, aggno: u32, into:
     r.map_err(gravity_fn::stash_error)
 }
 
-/// V4R-375: `combine_of` leaving `from` as it was (a keyed owner fold's read-only source partial).
-pub(super) unsafe fn combine_keep_of(h: *mut AggHead, ordinal: u16, aggno: u32, into: *mut u8, from: *const u8) -> Result<(), ()> {
-    let a = &mut *(h as *mut AggArena);
-    a.slot(ordinal).and_then(|k| a.combine_in(k, aggno, into, from)).map_err(gravity_fn::stash_error)
-}
-
 /// V4R-375: keyed group `keys`'s home, `n` zeroed state slots at its first record (kernels `AggHead.home`); a wide
 /// arena's holds `wide` per aggregate. Only the locked shards are shared: a wide arena's workers open homes at once.
 /// CONVERT (wave 2, H1): the blocks and the table's growth are noted on the shard's charge (`Homes::note`) at each block,

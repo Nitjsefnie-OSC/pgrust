@@ -199,6 +199,10 @@ pub enum SlotKind {
     /// value word, its NULL / noTransValue / held bytes (`AGGSTATE_HELD`), the memory in the statement's aggregate arena.
     /// Never merged by bytes: `move_state` moves the one held state into an empty slot; two held states raise.
     AggState,
+    /// A keyed hosted group's one word: the address of the group's home, its aggregates' states in a row in the
+    /// statement's aggregate arena (kernels ops/agg/trans/hosted.rs `m6_agg_home`). Every record of a group holds the
+    /// same address, so two records merge as `MaxI64` does.
+    AggHome,
     /// `min / max(interval)`: PG's 16-byte Interval image (time i64 at +0, day i32 at +8, month i32 at +12), ordered by
     /// `interval_cmp_value` (time + (month * 30 + day) * USECS_PER_DAY, as an i128). Equal values can print apart ('1 day' /
     /// '24:00:00'), so the merge keeps PG's member: `interval_smaller / larger(into, from)` keep `from` on a tie, so `src` (the
@@ -381,6 +385,11 @@ impl SlotKind {
         self.keeps_later_member() || matches!(self, SlotKind::IntervalSum)
     }
 
+    /// A kind that stands for hosted aggregate states: the state itself, or the address of a group's.
+    pub const fn is_hosted(self) -> bool {
+        matches!(self, SlotKind::AggState | SlotKind::AggHome)
+    }
+
     pub const fn bytes(self) -> u8 {
         match self {
             SlotKind::SumI128 | SlotKind::SumNum | SlotKind::AggState | SlotKind::IntervalMin | SlotKind::IntervalMax => 16,
@@ -453,13 +462,6 @@ pub const F64_ACCUM_TAINT: f64 = f64::INFINITY;
 
 /// `fold_run`'s status for a float merge that overflowed (every other negative is `-1 - folded`, a full table).
 pub const FOLD_OVERFLOW: i64 = i64::MIN;
-/// V4R-375: `fold_run_with`'s status for a hosted combine that raised (the host's error stashed: `raise::HOST`).
-pub const FOLD_HOST: i64 = i64::MIN + 1;
-
-/// V4R-375: a hosted state's combine in an owner fold: `(src, slot, into, from)`, `src` the source record, `into` / `from`
-/// slot `slot`'s `AggState` bytes of the owner's record and of `src` (only read); false when it raised (error stashed).
-pub type StateCombine<'a> = dyn FnMut(&Rec<'_>, usize, *mut u8, *const u8) -> bool + 'a;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AggSlot {
     Count(i64),
@@ -1570,7 +1572,7 @@ impl<'a> Rec<'a> {
             SlotKind::BitAnd => AggSlot::BitAnd(self.i64(j)),
             SlotKind::BitOr => AggSlot::BitOr(self.i64(j)),
             SlotKind::BitXor => AggSlot::BitXor(self.i64(j)),
-            SlotKind::AggState => AggSlot::AggState(self.u64_at(self.off(j))),
+            SlotKind::AggState | SlotKind::AggHome => AggSlot::AggState(self.u64_at(self.off(j))),
             SlotKind::IntervalMin => {
                 let (time, day, month) = self.interval(j);
                 AggSlot::IntervalMin { time, day, month }
@@ -1589,52 +1591,17 @@ impl<'a> Rec<'a> {
     /// function with its overflow check (D244): on `FloatOverflow` the statement raises, the record is garbage.
     #[must_use]
     pub fn fold(&self, src: &Rec<'_>) -> Result<(), FloatOverflow> {
-        self.fold_slots::<false>(src, false)
+        self.fold_slots::<false>(src)
     }
 
     /// `fold` where `src` holds rows later than this record's: an order-key extreme (`LAYOUT_KEY_TIES`) takes `src`'s
     /// word on a tie of value, as numeric_smaller / numeric_larger return their second argument, and never raises.
     #[must_use]
     pub fn fold_newer(&self, src: &Rec<'_>) -> Result<(), FloatOverflow> {
-        self.fold_slots::<true>(src, false)
+        self.fold_slots::<true>(src)
     }
 
-    /// V4R-375: `fold` for a record holding hosted states (a keyed record's owner fold): each `AggState` slot `src` holds
-    /// combines into this record's through `combine(src, slot, into, from)` (the arena's keep-from combine: `from`'s bytes
-    /// are never written, an empty `into` takes PG's copy), every other slot as `fold`. `Err(FOLD_OVERFLOW)`: a float
-    /// merge overflowed; `Err(FOLD_HOST)`: the combine raised (the host's error stashed).
-    pub fn fold_with(&self, src: &Rec<'_>, combine: &mut StateCombine<'_>) -> Result<(), i64> {
-        self.fold_slots::<false>(src, true).map_err(|_| FOLD_OVERFLOW)?;
-        self.combine_states(src, combine)
-    }
-
-    /// V4R-375: every `AggState` slot emptied (held 0: a group's first partial copied into the owner, its states then
-    /// combined in, so the owner never shares a source's state).
-    pub fn clear_states(&self) {
-        for j in (0..self.layout.nslots()).filter(|&j| self.layout.slot_kind(j) == SlotKind::AggState) {
-            let o = self.off(j);
-            self.set_u64(o, 0);
-            self.set_u64(o + 8, 0);
-        }
-    }
-
-    fn combine_states(&self, src: &Rec<'_>, combine: &mut StateCombine<'_>) -> Result<(), i64> {
-        for j in (0..self.layout.nslots()).filter(|&j| self.layout.slot_kind(j) == SlotKind::AggState) {
-            let so = src.off(j);
-            if src.u8_at(so + AGGSTATE_HELD) == 0 {
-                continue;
-            }
-            // SAFETY: slot `j` of both records, `AggState`'s 16 bytes; `src` is only read.
-            let (into, from) = unsafe { (self.p.add(self.off(j)), src.p.add(so) as *const u8) };
-            if !combine(src, j, into, from) {
-                return Err(FOLD_HOST);
-            }
-            self.mark(j);
-        }
-        Ok(())
-    }
-
-    fn fold_slots<const NEWER: bool>(&self, src: &Rec<'_>, hosted: bool) -> Result<(), FloatOverflow> {
+    fn fold_slots<const NEWER: bool>(&self, src: &Rec<'_>) -> Result<(), FloatOverflow> {
         debug_assert_eq!(*self.layout, *src.layout);
         if src.null_seen() {
             self.set_null_seen();
@@ -1650,9 +1617,7 @@ impl<'a> Rec<'a> {
         for j in 0..self.layout.nslots() {
             let key_took = core::mem::take(&mut took);
             if self.layout.slot_kind(j) == SlotKind::AggState {
-                if !hosted {
-                    self.move_state(j, src, j)?;
-                }
+                self.move_state(j, src, j)?;
                 continue;
             }
             if self.layout.slot_kind(j).is_num_side() {
@@ -1716,7 +1681,7 @@ impl<'a> Rec<'a> {
             SlotKind::SumI64 => self.add_i64(j, src.i64(j)),
             SlotKind::SumI128 => self.add_i128(j, src.i128(j)),
             SlotKind::MinI64 => self.min_i64(j, src.i64(j)),
-            SlotKind::MaxI64 => self.max_i64(j, src.i64(j)),
+            SlotKind::MaxI64 | SlotKind::AggHome => self.max_i64(j, src.i64(j)),
             SlotKind::AvgI128 => {
                 let (s, n) = src.avg(j);
                 self.add_avg(j, s, n)
@@ -2162,20 +2127,6 @@ impl HashAgg {
     /// # Safety
     /// `recs` holds `nrecs` whole records of this table's layout, read-only during the fold.
     pub unsafe fn fold_run(&mut self, recs: *const u8, nrecs: usize, split: SubSplit, cand: &mut Candidates) -> i64 {
-        self.fold_run_in(recs, nrecs, split, cand, None)
-    }
-
-    /// V4R-375: `fold_run` over records holding hosted states: a new group copies the source record with its states
-    /// emptied (`clear_states`), then every source's held states combine in (`Rec::fold_with`), the first included, so
-    /// the owner never shares or writes a source's state and a re-read folds the unchanged partials again. `FOLD_HOST`
-    /// when a combine raised.
-    /// # Safety
-    /// `fold_run`'s.
-    pub unsafe fn fold_run_with(&mut self, recs: *const u8, nrecs: usize, split: SubSplit, cand: &mut Candidates, combine: &mut StateCombine<'_>) -> i64 {
-        self.fold_run_in(recs, nrecs, split, cand, Some(combine))
-    }
-
-    unsafe fn fold_run_in(&mut self, recs: *const u8, nrecs: usize, split: SubSplit, cand: &mut Candidates, mut combine: Option<&mut StateCombine<'_>>) -> i64 {
         let layout = self.layout;
         let (rec, nkeys, pkeys) = (layout.size() as usize, layout.nkeys(), layout.partition_keys());
         let mut ring = [KeyHash::word(0); FOLD_PF];
@@ -2200,24 +2151,12 @@ impl HashAgg {
             let Some((j, found)) = self.fold_slot(r.keys(), h) else { return -1 - folded };
             folded += 1;
             let d = self.record(j);
-            match (found, combine.as_deref_mut()) {
+            match found {
                 // NEW-numeric-1 (P): the owner reads an order-key layout's partition oldest first (parallel merge.rs
                 // `fold_sub`: files, chains, then table records), so `r` is the newer
-                (true, None) if d.fold_newer(&r).is_err() => return FOLD_OVERFLOW,
-                (true, None) => {}
-                (false, None) => d.copy_from(&r),
-                (true, Some(c)) => {
-                    if let Err(e) = d.fold_with(&r, c) {
-                        return e;
-                    }
-                }
-                (false, Some(c)) => {
-                    d.copy_from(&r);
-                    d.clear_states();
-                    if let Err(e) = d.combine_states(&r, c) {
-                        return e;
-                    }
-                }
+                true if d.fold_newer(&r).is_err() => return FOLD_OVERFLOW,
+                true => {}
+                false => d.copy_from(&r),
             }
             cand.note(d.as_ptr(), j);
         }

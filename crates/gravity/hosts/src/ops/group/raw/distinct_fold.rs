@@ -314,6 +314,7 @@ unsafe fn fold_slots(a: &Rec<'_>, pair: &RecordLayout, s: &Rec<'_>, ns: usize, b
             SlotKind::AggState => a.move_state(d, s, j)?,
             // N13: an order-key layout (LAYOUT_KEY_TIES) keeps no DISTINCT sibling (decompose settle_keyed: a pair fold is hosted)
             SlotKind::NumSideMin | SlotKind::NumSideMax => unreachable!("an order-key side slot in a DISTINCT pair's riders"),
+            SlotKind::AggHome => unreachable!("a hosted group's home in a DISTINCT pair's riders"),
         }
     }
     Ok(())

@@ -256,7 +256,7 @@ mod tests {
         let coll = gravity_decompose::catalog::typefacts::KeyColl { oid: 0, bytes_eq: true, bytes_order: true };
         let decl = |class: Class, scaled: bool, reg: Option<R>| {
             let (r, trans, final_) = fold_of(class, 2114, false, scaled);
-            AggDecl { aggno: 0, fnoid: 2114, reg: reg.unwrap_or(r), slot: 0, count_slot: NONE, final_, node, scale: if scaled { 6 } else { -1 }, filter: None, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] }
+            AggDecl { aggno: 0, fnoid: 2114, reg: reg.unwrap_or(r), slot: 0, count_slot: NONE, home: NONE, final_, node, scale: if scaled { 6 } else { -1 }, filter: None, class, trans, mods, coll, dscale_slot: NONE, dscales: &[] }
         };
         for (a, k) in [
             (decl(Class::SumNum, true, Some(R::SumNumWide)), KindId::ClassNumWide),

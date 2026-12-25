@@ -1582,7 +1582,7 @@ fn row_count<'p>(b: &Builder<'p, '_>, child: &Open<'p>, sh: &mut Shape<'p>, a: &
         *distinct_key = first;
     }
     fires::fire("agg.pair_count"); // shapecheck fire signal (REGISTRY DC-08)
-    sh.aggs.push(AggDecl { aggno: a.aggno as i16, fnoid: a.aggfnoid, reg: Register::DistinctCount, slot: NONE, count_slot: NONE, final_: FinalForm::PairCount, node, scale: NO_SCALE, filter, class, trans: Trans::Var, mods: Mods { star: true, ..mods }, coll: b.facts.coll(a.inputcollid), dscale_slot: NONE, dscales: &[] });
+    sh.aggs.push(AggDecl { aggno: a.aggno as i16, fnoid: a.aggfnoid, reg: Register::DistinctCount, slot: NONE, count_slot: NONE, home: NONE, final_: FinalForm::PairCount, node, scale: NO_SCALE, filter, class, trans: Trans::Var, mods: Mods { star: true, ..mods }, coll: b.facts.coll(a.inputcollid), dscale_slot: NONE, dscales: &[] });
     Ok(true)
 }
 
@@ -1754,7 +1754,7 @@ fn cell<'p>(b: &Builder<'p, '_>, child: &Open<'p>, node: Node<'p>, sh: &mut Shap
             }
             let final_ = if class == Class::CountAny { FinalForm::PairCount } else { FinalForm::PairFold };
             let reg = if class == Class::CountAny { Register::DistinctCount } else { reg };
-            sh.aggs.push(AggDecl { aggno, fnoid, reg, slot: NONE, count_slot: NONE, final_, node, scale: NO_SCALE, filter, class, trans: Trans::Var, mods, coll: b.facts.coll(a.inputcollid), dscale_slot: NONE, dscales: &[] });
+            sh.aggs.push(AggDecl { aggno, fnoid, reg, slot: NONE, count_slot: NONE, home: NONE, final_, node, scale: NO_SCALE, filter, class, trans: Trans::Var, mods, coll: b.facts.coll(a.inputcollid), dscale_slot: NONE, dscales: &[] });
             return Ok(());
         }
         trans = Trans::Var;
@@ -1813,7 +1813,7 @@ fn cell<'p>(b: &Builder<'p, '_>, child: &Open<'p>, node: Node<'p>, sh: &mut Shap
     };
     let dscales = dscales.filter(|_| dscale_slot != NONE).unwrap_or(&[]);
     // an interval average's N is in its IntervalSum slot: no call takes a count slot here
-    sh.aggs.push(AggDecl { aggno, fnoid, reg, slot, count_slot: NONE, final_, node, scale: scale.map_or(NO_SCALE, |sc| sc as i16), filter, class, trans, mods, coll: b.facts.coll(a.inputcollid), dscale_slot, dscales });
+    sh.aggs.push(AggDecl { aggno, fnoid, reg, slot, count_slot: NONE, home: NONE, final_, node, scale: scale.map_or(NO_SCALE, |sc| sc as i16), filter, class, trans, mods, coll: b.facts.coll(a.inputcollid), dscale_slot, dscales });
     Ok(())
 }
 

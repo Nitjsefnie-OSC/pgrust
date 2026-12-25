@@ -7,9 +7,8 @@
 //! (its own calls and aggcontext), the partial states combined by exec's merge.
 mod raw;
 
-pub use raw::{at_home, m6_agg_combine, m6_agg_final, m6_agg_final_direct, m6_agg_fold, m6_agg_home, m6_agg_home_open, m6_agg_trans, owner_combine, AggHead};
+pub use raw::{m6_agg_combine, m6_agg_final, m6_agg_final_direct, m6_agg_fold, m6_agg_home, m6_agg_home_open, m6_agg_trans, AggHead};
 
-use gravity_abi::breaker::{RecordLayout, SlotKind};
 use gravity_fn::PgError;
 
 /// The `agg.arena` protocol's words: the arena's handle.
@@ -36,13 +35,12 @@ pub const AGG_STREAMED: u64 = 1 << 60;
 /// transition value, whether it is NULL, PG's `noTransValue` (a strict transfn's first input becomes the state), and
 /// whether the slot holds a state at all, and the aggregate's number (`u32`, the merge's key). A zeroed slot is a group
 /// not yet initialized: the first call initializes it (`initialize_aggregate`: the initcond, copied per group when by
-/// reference). V4R-375: a keyed record's slot tagged `STATE_HOME` holds no state: its first word is the address of its
-/// group's one home state (`m6_agg_home`), which every call reads through (`at_home`).
+/// reference). V4R-375: a keyed record holds no state: its `AggHome` slot is the address of its group's home
+/// (`m6_agg_home`), the group's states in a row, and each call names its state there (`home_call`).
 pub const STATE_VALUE: usize = 0;
 pub const STATE_NULL: usize = 8;
 pub const STATE_NOTRANS: usize = 9;
 pub const STATE_INIT: usize = 10;
-pub const STATE_HOME: usize = 11;
 pub const STATE_AGGNO: usize = 12;
 pub const AGG_STATE_BYTES: u32 = 16;
 
@@ -53,100 +51,13 @@ pub const DIRECT_NULL: u8 = 2;
 
 pub const AGG_MAGIC: u64 = 0xa66a_7e4a_a6e0_5ac1;
 
-/// V4R-375: the slot of a keyed hosted record that carries its arena's handle: the `MaxI64` right after the last `AggState`
-/// (lowerv4 fold/hosted.rs's keyed layout); `None` for a layout with no hosted state.
-pub fn handle_slot(l: &RecordLayout) -> Option<usize> {
-    let h = l.slot_kinds().iter().rposition(|&k| k == SlotKind::AggState)? + 1;
-    (l.slot_kinds().get(h) == Some(&SlotKind::MaxI64)).then_some(h)
+/// The `aggno` word of a call on state `at` of the group's home its state argument then names (`m6_agg_home`); a bare
+/// aggregate number is a call on the state slot itself.
+pub const fn home_call(aggno: u16, at: u16) -> u64 {
+    (at as u64 + 1) << 32 | aggno as u64
 }
 
 #[cold]
 fn stale() -> i64 {
     crate::ops::agg::trans::entries::failed(Box::new(PgError::error("gravity: a hosted aggregate call over no live arena"))) // alloc: Cold
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gravity_abi::breaker::Rec;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    // V4R-427: counts `combine_keep` (the combinefn's door); the other entries are never reached by `owner_combine`
-    static KEEPS: AtomicU64 = AtomicU64::new(0);
-    unsafe fn keep(_h: *mut AggHead, _o: u16, _a: u32, _i: *mut u8, _f: *const u8) -> Result<(), ()> {
-        KEEPS.fetch_add(1, Relaxed);
-        Ok(())
-    }
-    unsafe fn trans(_h: *mut AggHead, _o: u16, _a: u32, _s: *mut u8, _x: *const u64, _n: *const u8) -> Result<(), ()> { unreachable!() }
-    unsafe fn fin(_h: *mut AggHead, _o: u16, _a: u32, _s: *mut u8, _out: *mut u64) -> Result<(), ()> { unreachable!() }
-    unsafe fn fold(_h: *mut AggHead, _o: u16, _a: u32, _s: *mut u8) -> Result<(), ()> { unreachable!() }
-    unsafe fn comb(_h: *mut AggHead, _o: u16, _a: u32, _i: *mut u8, _f: *mut u8) -> Result<(), ()> { unreachable!() }
-    unsafe fn home(_h: *mut AggHead, _c: *mut gravity_abi::Ctx, _k: *const u64, _n: usize, _m: usize) -> *mut u8 { unreachable!() }
-    unsafe fn clear(_h: *mut AggHead) { unreachable!() }
-    unsafe fn gather(_h: *mut AggHead, _s: *mut u8) -> *mut u8 { unreachable!() }
-
-    /// A keyed hosted record (`[AggState, MaxI64]`, the handle in the `MaxI64`) whose state slot is tagged on `on` (a
-    /// home) or, with `None`, holds a state of its own.
-    fn record(layout: &RecordLayout, head: *mut AggHead, on: Option<&[u64; 2]>) -> Vec<u64> {
-        let mut r = vec![0u64; (layout.size as usize).div_ceil(8)]; // alloc: Cold
-        let p = r.as_mut_ptr() as *mut u8;
-        // SAFETY: both slots lie inside the record's `size` bytes.
-        unsafe {
-            (p.add(layout.slot_off(1) as usize) as *mut u64).write_unaligned(head as u64);
-            let s = p.add(layout.slot_off(0) as usize);
-            if let Some(h) = on {
-                (s as *mut u64).write_unaligned(h.as_ptr() as u64);
-                s.add(STATE_HOME).write(1);
-            }
-            s.add(STATE_INIT).write(1);
-        }
-        r
-    }
-
-    fn head() -> *mut AggHead {
-        let h = AggHead { magic: AGG_MAGIC, trans, final_: fin, fold, combine: comb, combine_keep: keep, home, homes_clear: clear, direct: 0, given: 0, stable: 0, wide: 1, gather };
-        Box::into_raw(Box::new(h)) // alloc: Cold
-    }
-
-    /// V4R-427 (D1313): a hashed group's partials all point at its one home, so the owner fold takes the tag and never
-    /// calls the combinefn: a group whose aggregate has none (a user or ordered-set one, a float8 state) folds exactly.
-    #[test]
-    fn a_keyed_groups_partials_on_one_home_never_reach_the_combinefn() {
-        let layout = RecordLayout::new(&[], &[SlotKind::AggState, SlotKind::MaxI64]);
-        let (h, (a, b)) = (head(), ([0u64; 2], [0u64; 2]));
-        let (mut r1, mut r2, mut r3) = (record(&layout, h, Some(&a)), record(&layout, h, Some(&a)), record(&layout, h, Some(&b)));
-        let mut into = [0u64; 2];
-        let off = layout.slot_off(0) as usize;
-        let slot = |r: &mut Vec<u64>| unsafe { (r.as_mut_ptr() as *mut u8).add(off) as *const u8 };
-        let before = KEEPS.load(Relaxed);
-        // SAFETY: each record is `layout`'s, its handle a live `AggHead`; `into` is an `AGG_STATE_BYTES` slot.
-        unsafe {
-            let src = |r: &mut Vec<u64>| Rec::at(r.as_mut_ptr() as *mut u8, &layout);
-            assert!(owner_combine(&src(&mut r1), 0, into.as_mut_ptr() as *mut u8, slot(&mut r1)), "an empty slot takes the tag");
-            assert_eq!(into[0], a.as_ptr() as u64);
-            assert!(owner_combine(&src(&mut r2), 0, into.as_mut_ptr() as *mut u8, slot(&mut r2)), "a second partial on the same home");
-            assert!(!owner_combine(&src(&mut r3), 0, into.as_mut_ptr() as *mut u8, slot(&mut r3)), "another home beside it: a named error");
-        }
-        assert_eq!(KEEPS.load(Relaxed), before, "no combinefn call");
-        // SAFETY: made by Box::into_raw in `head`.
-        drop(unsafe { Box::from_raw(h) });
-    }
-
-    /// V4R-427: a keyed hosted source off its home is a Bug the debug build asserts (release still calls the combinefn,
-    /// which raises by name without one: hosts m6_agg `combine_in`).
-    #[test]
-    #[cfg_attr(debug_assertions, should_panic(expected = "V4R-427"))]
-    fn a_keyed_source_off_its_home_is_asserted() {
-        let layout = RecordLayout::new(&[], &[SlotKind::AggState, SlotKind::MaxI64]);
-        let h = head();
-        let mut r = record(&layout, h, None);
-        let mut into = [0u64; 2];
-        let before = KEEPS.load(Relaxed);
-        // SAFETY: as above.
-        unsafe {
-            let from = (r.as_mut_ptr() as *mut u8).add(layout.slot_off(0) as usize) as *const u8;
-            assert!(owner_combine(&Rec::at(r.as_mut_ptr() as *mut u8, &layout), 0, into.as_mut_ptr() as *mut u8, from));
-        }
-        assert_eq!(KEEPS.load(Relaxed), before + 1, "release: the combinefn's door, once");
-    }
 }

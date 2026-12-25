@@ -892,12 +892,12 @@ impl<'g, 'p> Emit<'g, 'p> {
         // count(DISTINCT) emit): a spooled drain's tail declares its own list, its spool slot moved last, where the decompose
         // list's index (`Pipes::consumed_at`) named the spool's region and the gather found no table (kind 2)
         let at = (!drain && k >= gx.pipelines().len()).then(|| (crate::rerun::sets::run_region(px, k, g.slot).unwrap_or_else(|| bug(node, "a group emit inner whose owner does not consume its slot")) as u64, word(px, k, 7)));
-        let copy = drain && (rec.handle.is_some() || gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::GroupRun(_))));
+        let copy = drain && (rec.hosted || gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::GroupRun(_))));
         let bound = sort.as_ref().map_or(0, |(_, f, _)| ((f & 0xffff_ffff) >> FORM_BOUND_SHIFT) as i64);
         let ordered = !drain && late.is_none() && gx.end_need(k) == KindId::RunsTopkGroups;
         let more = (ordered && bound > 1 && (crate::ops::sort::topn::lower::drops(gx, k) || crate::ops::sort::topn::lower::ties_bound(px, k).is_some())).then(|| (word(px, k, W_SORTED), bound - 1));
         let plain = !drain && sort.is_none() && floor.is_none() && at.is_none() && !copy && late.is_none() && more.is_none() && g.two_pass.is_none();
-        let hosted = rec.handle.is_some() || rec.layout.slot_kinds().contains(&gravity_abi::breaker::SlotKind::AggState);
+        let hosted = rec.hosted || rec.layout.slot_kinds().iter().any(|k| k.is_hosted());
         // a rerun set's member (a nest's / SubPlan's / LATERAL call) runs the emit on the leader at each outer row, where a
         // section never pays: it keeps the serial emit. Any other path that runs a wide emit on the leader (a lazy build's
         // width-1 arm, a pull) reads every slice, so the groups it emits never depend on the path (exec runner/plan.rs).

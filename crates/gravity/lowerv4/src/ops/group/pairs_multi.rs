@@ -101,7 +101,7 @@ impl Tagged {
 /// The tagged end (pairs.rs `make` boxes it with its other ends).
 pub(crate) fn make<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, g: &'g GroupDecl<'p>, node: i32) -> MultiEnd<'g, 'p> {
     let mut rec = GroupRec::new(px, g);
-    if rec.handle.is_some() || rec.layout.partition_keys() < rec.layout.nkeys() {
+    if rec.hosted || rec.layout.partition_keys() < rec.layout.nkeys() {
         bug(node, "a tagged DISTINCT group with hosted states or a partitioned record");
     }
     rec.compile_args(px, false);

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use gravity_abi::Datum;
 use gravity_driver::{partition_plan, stream_runs, BatchFold, BorrowedBatch, Error, Flush, IovFn, Merge, Partial, PartitionPlan, Region, Result, SpillFile, State};
 use gravity_abi::buildrows::RowStore;
-use gravity_abi::breaker::{table_kind, Candidates, FloatOverflow, FOLD_HOST, FOLD_OVERFLOW, HashAgg, HashBuild, Owned, OwnerFns, OwnerTop, Rec, RecordLayout, SubSplit, TopK, T1, BUILD_TABLE, SELECT_MAX, TOPK_PAIRS, HASHAGG_HDR, HASHBUILD_ENTRY, HASHBUILD_HDR, MAX_BUILD_PARTS, ORDER_NONE, OWNED_HDR, REDUCE_FLUSH, TABLE_AGG, TABLE_OWNED, TABLE_T1};
+use gravity_abi::breaker::{table_kind, Candidates, FloatOverflow, FOLD_OVERFLOW, HashAgg, HashBuild, Owned, OwnerFns, OwnerTop, Rec, RecordLayout, SubSplit, TopK, T1, BUILD_TABLE, SELECT_MAX, TOPK_PAIRS, HASHAGG_HDR, HASHBUILD_ENTRY, HASHBUILD_HDR, MAX_BUILD_PARTS, ORDER_NONE, OWNED_HDR, REDUCE_FLUSH, TABLE_AGG, TABLE_OWNED, TABLE_T1};
 pub use gravity_abi::breaker::TOPK_TIES;
 
 /// An owner hook's failing status as the statement's error: a raise (a float merge's overflow, D244) keeps its sqlstate,
@@ -209,14 +209,11 @@ fn fold_sub(tp: *mut u8, bytes: usize, layout: &RecordLayout, part: u32, pbits: 
     let stop = core::cell::Cell::new(false);
     // a float merge's overflow (`FOLD_OVERFLOW`, D244): the statement's error, raised once the sources stop
     let ovf = core::cell::Cell::new(false);
-    // V4R-375: a hosted combine raised (`FOLD_HOST`, the host's error stashed): the statement's error once the sources stop
-    let host = core::cell::Cell::new(false);
-    let hosted = layout.slot_kinds().contains(&gravity_abi::breaker::SlotKind::AggState);
     // interval kinds: a merge keeps the later of equal members, or raises as PG's combine in PG's order
     // (`SlotKind::folds_oldest_first`), and an order-key layout's owner fold takes the newer member of a tie
     // (`Rec::fold_newer`), so the partition is read oldest first as a hosted table's is: a W0 group's partials in input
     // order, the member PG's spilled HashAgg keeps, the sum PG's sequential fold reaches
-    let oldest_first = hosted
+    let oldest_first = layout.slot_kinds().iter().any(|k| k.is_hosted())
         || layout.slot_kinds().iter().any(|k| k.folds_oldest_first())
         || layout.flags & gravity_abi::breaker::LAYOUT_KEY_TIES != 0;
     // the candidate list behind the table: the records whose count reached the owner's threshold
@@ -253,23 +250,18 @@ fn fold_sub(tp: *mut u8, bytes: usize, layout: &RecordLayout, part: u32, pbits: 
                 ovf.set(true);
                 return false;
             }
-            if v == FOLD_HOST {
-                host.set(true);
-                return false;
-            }
             n.set(n.get() + if v >= 0 { v } else { -1 - v } as u64);
             v >= 0
         };
         // every owner's epochs of the partition (the flushes), streamed in runs of whole records; a
-        // full table stops the stream (the split re-reads). V4R-375: a table holding hosted states reads a file's records
-        // through the owner's fold (its states combine; never a file's own fold)
+        // full table stops the stream (the split re-reads)
         let files_pass = |run: &mut dyn FnMut(*const u8, usize, Option<(IovFn, usize)>) -> bool| -> Result<()> {
             // bounded("other: one spill file per worker and round, at most the section's 2 * SLOTS + 1 arrays; each run it streams goes through `run`, which ticks the fold's step first")
             for f in files {
                 if full.get() {
                     break;
                 }
-                let own = f.iov().filter(|_| !hosted);
+                let own = f.iov();
                 let r = stream_runs(*f, part, own.map_or(rec, |o| o.1), &mut |ptr: *const u8, recs: usize| {
                     if run(ptr, recs, own) {
                         Ok(())
@@ -335,9 +327,6 @@ fn fold_sub(tp: *mut u8, bytes: usize, layout: &RecordLayout, part: u32, pbits: 
     }
     if ovf.get() {
         return Err(Error::Raised(FloatOverflow::MASK));
-    }
-    if host.get() {
-        return Err(Error::Raised(gravity_abi::status::raise::bit(gravity_abi::status::raise::HOST)));
     }
     if full.get() {
         if groups < est {

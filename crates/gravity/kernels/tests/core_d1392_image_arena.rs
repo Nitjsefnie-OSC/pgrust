@@ -161,6 +161,13 @@ fn the_next_section_over_the_same_region_starts_a_fresh_arena() {
 
 /// D3312: a record of one bigint key, its text kept in its MinCode slot (as lowerv4 `keep_datums` keeps a key's copy), a count.
 const COPY_LAYOUT: RecordLayout = RecordLayout::new_nn(&[KeyKind::I64], &[SlotKind::MinCode, SlotKind::Count]);
+/// The same record of a hosted aggregate: its group's home beside them, a word outside the image arena.
+const HOSTED_COPY_LAYOUT: RecordLayout = RecordLayout::new_nn(&[KeyKind::I64], &[SlotKind::MinCode, SlotKind::Count, SlotKind::AggHome]);
+
+/// Key `k`'s home as its records hold it (no address of this process: only the word is read).
+const fn home(k: u64) -> u64 {
+    (k + 1) << 12
+}
 
 fn key_text(k: u64) -> Vec<u8> {
     format!("key-{k:08}{}", "x".repeat(24)).into_bytes()
@@ -173,16 +180,17 @@ fn pinned_bytes() -> usize {
 /// D3312: 100 turns of 8,000 keys through one claim's table opened at 100 groups (1,024 slots: nearly every row evicts and
 /// re-opens its key), each fresh record copying its key's text into the arena (`agg_image_put`) and keeping the copy in
 /// its MinCode slot; with `named` the slot is named (`agg_copies`). Every record's copy is then checked against its key,
-/// and the counts against the rows. The bytes pinned.
-fn cycle(named: bool) -> usize {
+/// the counts against the rows, and a hosted layout's home words. The bytes pinned.
+fn cycle(layout: &RecordLayout, named: bool) -> usize {
     use gravity_abi::breaker::{IMG_SLOTS_KNOWN, IMG_SLOT_PLAIN, MINCODE_NONE};
     let mut b = Bound::new();
     let before = pinned_bytes();
     let mut st = vec![0u64; AGG_STATE_BYTES as usize / 8 + 2];
     let (ctx, sp) = (b.ctx(), st.as_mut_ptr() as *mut u8);
-    let (rep, count) = (COPY_LAYOUT.slot_off(0) as usize, COPY_LAYOUT.slot_off(1) as usize);
+    let (rep, count) = (layout.slot_off(0) as usize, layout.slot_off(1) as usize);
+    let at = (layout.slot_kind(layout.nslots() - 1) == SlotKind::AggHome).then(|| layout.slot_off(2) as usize);
     unsafe {
-        assert_eq!(agg_open(ctx, sp, &COPY_LAYOUT, 0, 100), 0);
+        assert_eq!(agg_open(ctx, sp, layout, 0, 100), 0);
         if named {
             agg_copies(sp, IMG_SLOTS_KNOWN | IMG_SLOT_PLAIN);
         }
@@ -197,12 +205,15 @@ fn cycle(named: bool) -> usize {
                     let d = agg_image_put(ctx, sp, t.as_ptr(), t.len() as u64);
                     assert_ne!(d, 0, "the image is copied");
                     (r.add(rep) as *mut u64).write_unaligned(d as u64);
+                    if let Some(at) = at {
+                        (r.add(at) as *mut u64).write_unaligned(home(key));
+                    }
                 }
                 *(r.add(count) as *mut u64) += 1;
             }
         }
         let t = &*b.t1();
-        let rec = COPY_LAYOUT.size() as usize;
+        let rec = layout.size() as usize;
         let mut recs: Vec<*mut u8> = t.records().map(|r| r.as_ptr()).collect();
         for part in 0..t.parts() as u32 {
             for blk in t.chain(part) {
@@ -216,6 +227,7 @@ fn cycle(named: bool) -> usize {
             let want = key_text(key);
             assert_eq!((d as *const u32).read_unaligned() as usize >> 2, want.len() + 4, "key {key}: the copy's header (named {named})");
             assert_eq!(std::slice::from_raw_parts(d.add(4), want.len()), want.as_slice(), "key {key}: the copy's bytes (named {named})");
+            assert!(at.is_none_or(|at| (r.add(at) as *const u64).read_unaligned() == home(key)), "key {key}: its home (named {named})");
             rows += (r.add(count) as *const u64).read_unaligned();
         }
         assert_eq!(rows, 800_000, "every row counted once (named {named})");
@@ -228,7 +240,14 @@ fn cycle(named: bool) -> usize {
 /// it (the control) the arena grows with every re-open.
 #[test]
 fn an_in_memory_compact_reclaims_the_dead_key_copies() {
-    let (named, control) = (cycle(true), cycle(false));
+    let (named, control) = (cycle(&COPY_LAYOUT, true), cycle(&COPY_LAYOUT, false));
     assert!(named <= 6 << 20, "the named copy slot's arena: {named} bytes pinned (control {control})");
     assert!(control >= 4 * named, "the control's arena grows with the rows: {control} bytes pinned (named {named})");
+}
+
+/// A hosted aggregate's table compacts in memory as any other: a record keeps its group's home and the reclaim still runs.
+#[test]
+fn an_in_memory_compact_of_hosted_groups_keeps_their_homes_and_reclaims_the_copies() {
+    let pinned = cycle(&HOSTED_COPY_LAYOUT, true);
+    assert!(pinned <= 6 << 20, "{pinned} bytes pinned");
 }

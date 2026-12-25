@@ -316,7 +316,7 @@ fn dense_form(d: &OwnerDesc) -> bool {
 /// A float rider (`sum` / `avg` over float4 / float8): its merge can raise PG's overflow (D244), which the dense walk has no
 /// channel for; such a pair takes `fold_pair`. So does a wide numeric rider (V4R-38: the fold table's 4-bit kinds are full).
 fn float_riders(pair: &RecordLayout) -> bool {
-    pair.slot_kinds().iter().any(|k| matches!(k, SlotKind::SumF64 | SlotKind::SumF32 | SlotKind::F64Accum | SlotKind::SumNumWide | SlotKind::AvgNumWide | SlotKind::AggState | SlotKind::IntervalMin | SlotKind::IntervalMax | SlotKind::IntervalSum | SlotKind::NumSideMin | SlotKind::NumSideMax))
+    pair.slot_kinds().iter().any(|k| matches!(k, SlotKind::SumF64 | SlotKind::SumF32 | SlotKind::F64Accum | SlotKind::SumNumWide | SlotKind::AvgNumWide | SlotKind::AggState | SlotKind::AggHome | SlotKind::IntervalMin | SlotKind::IntervalMax | SlotKind::IntervalSum | SlotKind::NumSideMin | SlotKind::NumSideMax))
 }
 
 /// `distinct_fns` with the group key's domain `(lo, hi)` when the runner has it: the dense round 1 (`DenseArea`).
@@ -504,7 +504,7 @@ fn fold_entry(acc: &RecordLayout, pair: &RecordLayout, j: usize) -> u32 {
         SlotKind::AvgNum => PF_AVGNUM,
         SlotKind::MinI64 => PF_MIN_I64,
         SlotKind::MaxI64 => PF_MAX_I64,
-        SlotKind::SumF64 | SlotKind::SumF32 | SlotKind::F64Accum | SlotKind::SumNumWide | SlotKind::AvgNumWide | SlotKind::AggState | SlotKind::IntervalMin | SlotKind::IntervalMax | SlotKind::IntervalSum | SlotKind::NumSideMin | SlotKind::NumSideMax => {
+        SlotKind::SumF64 | SlotKind::SumF32 | SlotKind::F64Accum | SlotKind::SumNumWide | SlotKind::AvgNumWide | SlotKind::AggState | SlotKind::AggHome | SlotKind::IntervalMin | SlotKind::IntervalMax | SlotKind::IntervalSum | SlotKind::NumSideMin | SlotKind::NumSideMax => {
             unreachable!("a float, wide numeric, hosted, interval or order-key side rider leaves the dense form (float_riders)")
         }
         SlotKind::BitAnd => PF_BIT_AND,
@@ -881,6 +881,7 @@ unsafe fn fold_pair(a: &Rec<'_>, pair: &RecordLayout, s: &Rec<'_>, ns: usize) ->
             SlotKind::AggState => a.move_state(d, s, j)?,
             // N13: an order-key layout (LAYOUT_KEY_TIES) keeps no DISTINCT sibling (decompose settle_keyed: a pair fold is hosted)
             SlotKind::NumSideMin | SlotKind::NumSideMax => unreachable!("an order-key side slot in a DISTINCT pair's riders"),
+            SlotKind::AggHome => unreachable!("a hosted group's home in a DISTINCT pair's riders"),
         }
     }
     Ok(())

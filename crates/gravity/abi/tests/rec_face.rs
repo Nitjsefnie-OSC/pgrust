@@ -66,7 +66,7 @@ fn the_face_offsets_agree_with_the_record_accessors_on_every_kernel_layout() {
                     r.add_i128(j, -(1i128 << 70));
                     assert_eq!(((word(&buf, off + 8) as u128) << 64 | word(&buf, off) as u128) as i128, -(1i128 << 70), "{name} slot {j}");
                 }
-                SlotKind::MinI64 | SlotKind::MaxI64 => {
+                SlotKind::MinI64 | SlotKind::MaxI64 | SlotKind::AggHome => {
                     if matches!(l.slots[j], SlotKind::MinI64) { r.min_i64(j, -3) } else { r.max_i64(j, -3) }
                     assert_eq!(word(&buf, off) as i64, -3, "{name} slot {j}");
                 }

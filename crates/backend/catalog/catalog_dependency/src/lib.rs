@@ -13,6 +13,7 @@ mod find_expr;
 pub use description::getObjectDescription;
 pub use find_expr::{
     eliminate_duplicate_dependencies, find_expr_references, recordDependencyOnExpr,
+    CheckTypeDependencyInExpr,
     CheckUsageOnTypesInExpr,
 };
 

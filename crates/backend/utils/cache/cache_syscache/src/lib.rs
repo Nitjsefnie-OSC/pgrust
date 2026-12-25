@@ -8,7 +8,7 @@ mod tests;
 
 use core::cell::RefCell;
 
-use catcache::{CatCTuple};
+pub use catcache::CatCTuple;
 use datum::Datum;
 use mcx::Mcx;
 use types_core::{uint16, uint32, Oid};

@@ -566,6 +566,9 @@ pub fn ProcedureCreateWithTransforms<'mcx>(
                 ERRCODE_DUPLICATE_FUNCTION,
             ));
         }
+        // DDL that read the function's DEFAULTs (an ALTER TYPE's check) keeps it from being replaced (CVE-2026-6460)
+        lmgr::LockDatabaseObject(PROCEDURE_RELATION_ID, old_oid, 0, types_rel::AccessExclusiveLock)?;
+
         if !aclchk::object_ownercheck(PROCEDURE_RELATION_ID, old_oid, a.proowner)? {
             aclchk::aclcheck_error(
                 aclchk::ACLCHECK_NOT_OWNER,

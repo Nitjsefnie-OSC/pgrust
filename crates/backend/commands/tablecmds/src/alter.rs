@@ -24,6 +24,8 @@ use types_rel::{
 use types_scan::scankey::{BTEqualStrategyNumber, ScanKeyData};
 use types_tuple::{MaxHeapAttributeNumber, TupleDescData, ATTNULLABLE_VALID};
 
+use crate::typedeps::find_composite_type_dependencies_rel;
+
 const AT_NUM_PASSES: usize = 12;
 const AT_PASS_DROP: usize = 0;
 const AT_PASS_ALTER_TYPE: usize = 1;
@@ -2021,6 +2023,10 @@ fn ATRewriteTableOne<'mcx>(
     if !types_rel::RELKIND_HAS_STORAGE(tab.relkind) {
         return Ok(());
     }
+    // a new access method, persistence or part layout changes no value of the rowtype (18.7)
+    let changes_rowtype = !tab.newvals.is_empty()
+        || (tab.rewrite & (AT_REWRITE_DEFAULT_VAL | AT_REWRITE_COLUMN_REWRITE) != 0
+            && tab.relkind != types_rel::RELKIND_SEQUENCE);
     // Added and dropped columns are metadata-only when PostgreSQL's heap's are: the parts keep their columns and
     // readers fill the added ones from attmissingval. Before any verify scan, which reads the new schema.
     if tab.relkind == RELKIND_RELATION || tab.relkind == types_rel::RELKIND_MATVIEW {
@@ -2038,7 +2044,7 @@ fn ATRewriteTableOne<'mcx>(
             tab.rewrite |= AT_REWRITE_COLUMN_REWRITE;
         }
     }
-    if !tab.newvals.is_empty() || tab.rewrite > 0 {
+    if changes_rowtype {
         let rel = table::table_open(mcx, tab.relid, NoLock)?;
         find_composite_type_dependencies_rel(mcx, rel.rd_rel.reltype, &rel)?;
         rel.close(NoLock)?;
@@ -8598,147 +8604,6 @@ fn drop_parent_dependency_on_class<'mcx>(
         catalog_indexing::CatalogTupleDelete(&dep_rel, tid)?;
     }
     dep_rel.close(types_rel::RowExclusiveLock)
-}
-// find_composite_type_dependencies (tablecmds.c).
-pub(crate) enum CompositeDepOrigin {
-    TypeName(String),
-    Relation { relname: String, relkind: u8 },
-}
-
-pub fn find_composite_type_dependencies<'mcx>(
-    mcx: Mcx<'mcx>,
-    type_oid: Oid,
-    orig_type_name: &str,
-) -> PgResult<()> {
-    find_composite_type_dependencies_impl(
-        mcx,
-        type_oid,
-        &CompositeDepOrigin::TypeName(orig_type_name.to_string()),
-    )
-}
-
-pub(crate) fn find_composite_type_dependencies_rel<'mcx>(
-    mcx: Mcx<'mcx>,
-    type_oid: Oid,
-    orig_rel: &Relation<'mcx>,
-) -> PgResult<()> {
-    find_composite_type_dependencies_impl(
-        mcx,
-        type_oid,
-        &CompositeDepOrigin::Relation {
-            relname: orig_rel.name().to_string(),
-            relkind: orig_rel.rd_rel.relkind,
-        },
-    )
-}
-
-fn find_composite_type_dependencies_impl<'mcx>(
-    mcx: Mcx<'mcx>,
-    type_oid: Oid,
-    origin: &CompositeDepOrigin,
-) -> PgResult<()> {
-    // C tablecmds.c:6945 (find_composite_type_dependencies).
-    stack_depth::check_stack_depth()?;
-    let dep_rel = table::table_open(mcx, pg_depend::DependRelationId, types_rel::AccessShareLock)?;
-    const Anum_pg_depend_classid: usize = 1;
-    const Anum_pg_depend_objid: usize = 2;
-    const Anum_pg_depend_objsubid: usize = 3;
-    const Anum_pg_depend_refclassid: usize = 4;
-    const Anum_pg_depend_refobjid: usize = 5;
-    let keys = [
-        oid_scankey(Anum_pg_depend_refclassid, TYPE_RELATION_ID),
-        oid_scankey(Anum_pg_depend_refobjid, type_oid),
-    ];
-    let mut scan = genam::systable_beginscan(
-        mcx,
-        &dep_rel,
-        pg_depend::DependReferenceIndexId,
-        true,
-        None,
-        &keys,
-    )?;
-    let desc = dep_rel.descr();
-    while let Some(tup) = genam::systable_getnext(mcx, &mut scan)? {
-        let get = |anum: usize| {
-            let mut isnull = false;
-            // SAFETY: fixed NOT NULL pg_depend columns under its descriptor.
-            unsafe { types_tuple::heap_getattr(tup, anum as i32, desc, &mut isnull) }
-        };
-        let classid = get(Anum_pg_depend_classid).as_oid();
-        let objid = get(Anum_pg_depend_objid).as_oid();
-        let objsubid = get(Anum_pg_depend_objsubid).as_i32();
-        if classid == TYPE_RELATION_ID {
-            find_composite_type_dependencies_impl(mcx, objid, origin)?;
-            continue;
-        }
-        if classid != RELATION_RELATION_ID {
-            continue;
-        }
-        let rel = relation_seams::relation_open::call(mcx, objid, types_rel::AccessShareLock)?;
-        let natts = rel.rd_att.natts as i32;
-        let mut attname: Option<String> = None;
-        if objsubid > 0 && objsubid <= natts {
-            let att = rel.rd_att.attr(objsubid as usize - 1);
-            attname = Some(
-                core::str::from_utf8(att.attname.name_str())
-                    .expect("attname UTF-8")
-                    .into(),
-            );
-        } else {
-            for attno in 1..=natts {
-                let att = rel.rd_att.attr(attno as usize - 1);
-                if att.atttypid == type_oid && !att.attisdropped {
-                    attname = Some(
-                        core::str::from_utf8(att.attname.name_str())
-                            .expect("attname UTF-8")
-                            .into(),
-                    );
-                    break;
-                }
-            }
-            if attname.is_none() {
-                rel.close(types_rel::AccessShareLock)?;
-                continue;
-            }
-        }
-        if types_rel::RELKIND_HAS_STORAGE(rel.rd_rel.relkind)
-            || matches!(rel.rd_rel.relkind, b'p' | b'I')
-        {
-            let relname = rel.name().to_string();
-            let colname = attname.expect("column resolved above");
-            let msg = match origin {
-                CompositeDepOrigin::TypeName(name) => format!(
-                    "cannot alter type \"{name}\" because column \
-                     \"{relname}.{colname}\" uses it"
-                ),
-                CompositeDepOrigin::Relation {
-                    relname: origname,
-                    relkind,
-                } => match *relkind {
-                    types_rel::RELKIND_COMPOSITE_TYPE => format!(
-                        "cannot alter type \"{origname}\" because column \
-                         \"{relname}.{colname}\" uses it"
-                    ),
-                    types_rel::RELKIND_FOREIGN_TABLE => format!(
-                        "cannot alter foreign table \"{origname}\" because column \
-                         \"{relname}.{colname}\" uses its row type"
-                    ),
-                    _ => format!(
-                        "cannot alter table \"{origname}\" because column \
-                         \"{relname}.{colname}\" uses its row type"
-                    ),
-                },
-            };
-            return Err(Box::new(
-                PgError::new(ERROR, msg).with_sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED),
-            ));
-        } else if rel.rd_rel.reltype != InvalidOid {
-            find_composite_type_dependencies_impl(mcx, rel.rd_rel.reltype, origin)?;
-        }
-        rel.close(types_rel::AccessShareLock)?;
-    }
-    genam::systable_endscan(mcx, scan)?;
-    dep_rel.close(types_rel::AccessShareLock)
 }
 
 // ATExecGenericOptions (tablecmds.c): ALTER FOREIGN TABLE ... OPTIONS (...).

@@ -10,7 +10,7 @@ use types_core::{
 };
 use types_error::{PgError, PgResult, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_TABLE, ERROR};
 use types_rel::{
-    AccessExclusiveLock, AccessShareLock, Relation, RelationData, RowExclusiveLock,
+    AccessExclusiveLock, AccessShareLock, NoLock, Relation, RelationData, RowExclusiveLock,
     RELKIND_COMPOSITE_TYPE, RELKIND_HAS_STORAGE, RELKIND_HAS_TABLESPACE, RELKIND_HAS_TABLE_AM,
     RELKIND_RELATION, RELKIND_VIEW,
 };
@@ -234,7 +234,8 @@ pub fn CheckAttributeType<'mcx>(
                 flags & !CHKATYPE_IS_PARTKEY,
             )?;
         }
-        rel.close(AccessShareLock)?;
+        // kept until commit: the type is not altered before our dependency on it is seen (CVE-2026-6460)
+        rel.close(NoLock)?;
         containing_rowtypes.pop();
     } else if att_typtype == lsyscache::typ::TYPTYPE_RANGE {
         CheckAttributeType(

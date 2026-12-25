@@ -508,6 +508,37 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for FindExprRefs<'_, 'mcx> {
     }
 }
 
+fn single_rel_expr_refs<'mcx>(
+    mcx: Mcx<'mcx>,
+    expr: types_nodes::Node<'mcx>,
+    rel_id: Oid,
+) -> PgResult<mcx::PgVec<'mcx, ObjectAddress>> {
+    let mut addrs: mcx::PgVec<'mcx, ObjectAddress> = mcx::PgVec::new_in(mcx);
+    nodes_core::NodeWalker::visit(&mut FindExprRefs { mcx, rel_id, addrs: &mut addrs }, expr)?;
+    Ok(addrs)
+}
+
+// The expression's result type, or its list's (18.7): an index, partition key or statistics
+// object stores values of it.
+fn push_result_types(addrs: &mut mcx::PgVec<'_, ObjectAddress>, expr: types_nodes::Node<'_>) {
+    match expr.as_list() {
+        Some(l) => addrs.extend(l.iter().map(|e| ObjectAddress::set(TYPE_CLASS, nodes_core::expr_type(e)))),
+        None => addrs.push(ObjectAddress::set(TYPE_CLASS, nodes_core::expr_type(expr))),
+    }
+}
+
+// CheckTypeDependencyInSingleRelExpr (dependency.c, 18.7): does an expression over one relation
+// depend on the type?
+pub fn CheckTypeDependencyInSingleRelExpr<'mcx>(
+    mcx: Mcx<'mcx>,
+    expr: types_nodes::Node<'mcx>,
+    rel_id: Oid,
+    type_id: Oid,
+) -> PgResult<bool> {
+    let refs = single_rel_expr_refs(mcx, expr, rel_id)?;
+    Ok(refs.iter().any(|r| r.classId == TYPE_CLASS && r.objectId == type_id))
+}
+
 // recordDependencyOnSingleRelExpr (dependency.c) over the committed
 // expression node set.
 pub fn recordDependencyOnSingleRelExpr<'mcx>(
@@ -519,8 +550,8 @@ pub fn recordDependencyOnSingleRelExpr<'mcx>(
     self_behavior: DependencyType,
     reverse_self: bool,
 ) -> PgResult<()> {
-    let mut addrs: mcx::PgVec<'mcx, ObjectAddress> = mcx::PgVec::new_in(mcx);
-    nodes_core::NodeWalker::visit(&mut FindExprRefs { mcx, rel_id, addrs: &mut addrs }, expr)?;
+    let mut addrs = single_rel_expr_refs(mcx, expr, rel_id)?;
+    push_result_types(&mut addrs, expr);
     eliminate_duplicate_dependencies(&mut addrs);
 
     if (behavior != self_behavior || reverse_self) && !addrs.is_empty() {
@@ -598,8 +629,8 @@ pub fn CheckUsageOnTypesInSingleRelExpr<'mcx>(
     rel_id: Oid,
     roleid: Oid,
 ) -> PgResult<()> {
-    let mut addrs: mcx::PgVec<'mcx, ObjectAddress> = mcx::PgVec::new_in(mcx);
-    nodes_core::NodeWalker::visit(&mut FindExprRefs { mcx, rel_id, addrs: &mut addrs }, expr)?;
+    let mut addrs = single_rel_expr_refs(mcx, expr, rel_id)?;
+    push_result_types(&mut addrs, expr);
     eliminate_duplicate_dependencies(&mut addrs);
     check_usage_on_types(&addrs, roleid)
 }

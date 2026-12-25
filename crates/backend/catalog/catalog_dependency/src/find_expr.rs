@@ -65,6 +65,16 @@ pub fn CheckUsageOnTypesInExpr<'mcx>(
     pg_depend::check_usage_on_types(&refs, roleid)
 }
 
+// CheckTypeDependencyInExpr (dependency.c, 18.7): does the expression depend on the type?
+pub fn CheckTypeDependencyInExpr<'mcx>(
+    expr: Node<'mcx>,
+    rtable: &NodeList<'mcx>,
+    type_id: Oid,
+) -> PgResult<bool> {
+    let refs = find_expr_references(expr, rtable)?;
+    Ok(refs.iter().any(|r| r.classId == TYPE_RELATION_ID && r.objectId == type_id))
+}
+
 pub fn find_expr_references<'mcx>(
     expr: Node<'mcx>,
     rtable: &NodeList<'mcx>,

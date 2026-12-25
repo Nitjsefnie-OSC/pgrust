@@ -41,6 +41,7 @@ objectaccess = { path = "../objectaccess" }
 fmgr_core = { path = "../../utils/fmgr/fmgr_core" }
 dfmgr = { path = "../../utils/fmgr/dfmgr" }
 syscache_seams = { path = "../../utils/cache/syscache_seams" }
+lmgr = { path = "../../storage/lmgr/lmgr" }
 lsyscache = { path = "../../utils/cache/lsyscache" }
 xact = { path = "../../access/transam/xact" }
 funcapi = { path = "../../utils/fmgr/funcapi" }

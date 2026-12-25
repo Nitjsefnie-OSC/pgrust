@@ -14,8 +14,9 @@ mod partition;
 mod rename;
 mod setrelopts;
 mod truncate;
+mod typedeps;
 pub use alter::{
-    find_composite_type_dependencies, AlterTable, AlterTableGetLockLevel, AlterTableInternal,
+    AlterTable, AlterTableGetLockLevel, AlterTableInternal,
     AlterTableLookupRelation, AlterTableMoveAll,
 };
 pub use constraints::cook_default;
@@ -30,6 +31,7 @@ pub use oncommit::{
 pub use partition::SetRelationHasSubclass;
 pub use rename::{renameatt, RenameConstraint, RenameRelation, RenameRelationInternal};
 pub use truncate::{ExecuteTruncate, ExecuteTruncateGuts};
+pub use typedeps::find_composite_type_dependencies;
 
 pub fn init_seams() {
     tablecmds_seams::rename_relation_internal::set(RenameRelationInternal);

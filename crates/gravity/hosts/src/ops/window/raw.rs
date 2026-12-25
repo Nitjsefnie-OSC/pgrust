@@ -217,9 +217,10 @@ impl Store {
         core::ptr::copy_nonoverlapping(p, at, self.rw);
         let nulls = at.add(ncols) as *mut u8;
         // bounded("other: one cell per stored column of a row: the child's columns and the node's window function arguments, which the query text bounds; PG's spool stores the same row with no poll per column")
-        for c in 0..ncols {
-            let (typlen, byval) = self.cols[c];
-            if byval || nulls.add(c).read() != 0 {
+        for i in 0..self.byref.len() {
+            let c = self.byref[i];
+            let typlen = self.cols[c].0;
+            if nulls.add(c).read() != 0 {
                 continue;
             }
             let d = Datum::from_u64(at.add(c).read());
@@ -316,6 +317,7 @@ impl Frame {
 /// Stored row `at`'s cell `c`: its datum word and its NULL byte (the row's layout: `ncols` datum words, then the NULL
 /// bytes). Every caller passes a stored row's address (`Store::at` of a row below `nrows`, its positions inside the
 /// partition) and a cell `c < ncols`; a chunk never moves while the store lives.
+#[inline]
 pub(super) fn cell_at(at: *const u64, ncols: usize, c: usize) -> (u64, u8) {
     // SAFETY: as above: `at` points at a stored row of `ncols` datum words and `ncols` NULL bytes, `c` one of its cells.
     unsafe { (at.add(c).read(), (at.add(ncols) as *const u8).add(c).read()) }

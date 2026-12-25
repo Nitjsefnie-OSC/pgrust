@@ -7,7 +7,7 @@
 //! An argument or FILTER is read from its stored cell, its error raised there as PG evaluates it. Created by M10-WINDOW.
 use std::ffi::CString;
 
-use datum::NullableDatum;
+use datum::{Datum, NullableDatum};
 use mcx::MemoryContext;
 use types_core::fmgr::AggFnArgTypes;
 use types_core::Oid;
@@ -23,6 +23,56 @@ const PROCEDURE_RELATION_ID: Oid = 1255;
 pub(super) const AGGMODIFY_READ_ONLY: i8 = b'r' as i8;
 const OBJECT_FUNCTION: i32 = types_nodes::parsenodes::ObjectType::OBJECT_FUNCTION as i32;
 pub(super) type Frame = LocalFcinfo<{ types_core::FUNC_MAX_ARGS }>;
+
+/// A builtin transition over by-value words that raises nothing, folded without its call (`Rt::fold_whole`).
+#[derive(Clone, Copy)]
+enum Fold {
+    Max8,
+    Min8,
+    Max4,
+    Min4,
+    /// int8inc, int8inc_any: a count's state starts at 0, never NULL.
+    Count,
+    /// int4_sum: a NULL state is the first value.
+    Sum4,
+}
+
+impl Fold {
+    /// By the transition function's pg_proc OID.
+    fn of(transfn: Oid) -> Option<Fold> {
+        Some(match transfn {
+            // int8, timestamptz, timestamp: larger, smaller
+            1236 | 1196 | 2036 => Fold::Max8,
+            1237 | 1195 | 2035 => Fold::Min8,
+            // int4, date: larger, smaller
+            768 | 1138 => Fold::Max4,
+            769 | 1139 => Fold::Min4,
+            1219 | 2804 => Fold::Count,
+            1841 => Fold::Sum4,
+            _ => return None,
+        })
+    }
+
+    /// The state behind one more row whose arguments are not NULL, the (first) argument's word `x`.
+    #[inline]
+    fn step(self, t: NullableDatum, x: u64) -> NullableDatum {
+        let (s, first) = (t.value.as_u64(), t.isnull);
+        let v = match self {
+            Fold::Max8 if first => x,
+            Fold::Min8 if first => x,
+            Fold::Max8 => (s as i64).max(x as i64) as u64,
+            Fold::Min8 => (s as i64).min(x as i64) as u64,
+            Fold::Max4 if first => Datum::from_i32(x as i32).as_u64(),
+            Fold::Min4 if first => Datum::from_i32(x as i32).as_u64(),
+            Fold::Max4 => Datum::from_i32((s as i32).max(x as i32)).as_u64(),
+            Fold::Min4 => Datum::from_i32((s as i32).min(x as i32)).as_u64(),
+            Fold::Count => s.wrapping_add(1),
+            Fold::Sum4 if first => x as i32 as i64 as u64,
+            Fold::Sum4 => (s as i64).wrapping_add(x as i32 as i64) as u64,
+        };
+        NullableDatum { value: Datum::from_u64(v), isnull: false }
+    }
+}
 
 /// One aggregate (WindowStatePerAggData).
 struct Agg {
@@ -44,12 +94,16 @@ struct Agg {
     count: i64,
     result: NullableDatum,
     restart: bool,
+    /// Its transition's fold without the call.
+    fold: Option<Fold>,
     /// The argument types the bound functions' `fn_expr` points at (build_aggregate_*fn_expr's carriers).
     _carriers: Vec<(Box<AggFnArgTypes>, Box<[Oid]>)>, // alloc: Exec
 }
 
 pub(crate) struct Aggs {
     v: Vec<Agg>, // alloc: Exec
+    /// Every aggregate has its `fold`.
+    folds: bool,
     /// PG's `aggregatedbase` / `aggregatedupto` (partition positions).
     base: i64,
     upto: i64,
@@ -85,11 +139,22 @@ impl Aggs {
                 v.push(Agg::new(s, i, &keep, root)?); // alloc: Exec
             }
         }
-        Ok(Aggs { v, base: 0, upto: 0, _keep: keep, call_cx: root.new_child_wholesale("gravity window aggregate call") })
+        let folds = v.iter().all(|a: &Agg| a.fold.is_some());
+        Ok(Aggs { v, folds, base: 0, upto: 0, _keep: keep, call_cx: root.new_child_wholesale("gravity window aggregate call") })
     }
 
     pub(crate) fn any(&self) -> bool {
         !self.v.is_empty()
+    }
+
+    /// Whether the partition's results, once worked out, stand for its every row: whole frames, by-value results.
+    pub(crate) fn stand(&self) -> bool {
+        self.v.iter().all(|a| a.resbyval)
+    }
+
+    /// The rows the current partition's aggregates have read.
+    pub(crate) fn read(&self) -> i64 {
+        self.upto
     }
 
     pub(crate) fn begin_partition(&mut self) {
@@ -193,6 +258,7 @@ impl Agg {
             count: 0,
             result: NullableDatum::null(),
             restart: false,
+            fold: Fold::of(transfn).filter(|_| transbyval),
             _carriers: carriers,
         })
     }
@@ -322,6 +388,56 @@ impl Rt {
         (0..n).map(|k| self.cell(r, base + k)).collect::<PgResult<Vec<_>>>().map(Some) // alloc: Exec
     }
 
+    /// `eval_windowaggregates`' walk over the rows stored so far where every frame is the whole partition and every
+    /// aggregate a `Fold`: each row put to the partition (`spool`'s test) and folded, in order. It ends before a row that
+    /// needs the general walk: a key compared by its call, a cell with an error or left to its evaluation.
+    fn fold_whole(&mut self) -> PgResult<()> {
+        let store = self.store.clone();
+        let s = store.borrow();
+        let (ncols, first) = (self.spec.cols.len(), s.at(self.f.pstart));
+        let mut pos = self.aggs.upto;
+        while self.f.pstart + (pos as u64) < s.nrows {
+            if pos & 1023 == 1023 {
+                cancelpoll::interrupts::check()?;
+            }
+            let rec = s.at(self.f.pstart + pos as u64);
+            if pos >= self.f.n {
+                if self.f.spooled {
+                    break;
+                }
+                match self.same_words(first, rec) {
+                    Some(true) => self.f.n = pos + 1,
+                    Some(false) => {
+                        self.f.spooled = true;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            let cell = |c: usize| crate::ops::window::raw::cell_at(rec, ncols, c);
+            // bounded("other: the WindowAgg node's aggregates and their arguments, one read each: the query text bounds them, as PG's eval_windowaggregates walks the same aggregates per row with no poll")
+            let plain = self.aggs.v.iter().all(|a| {
+                let (base, n, filter) = self.spec.args[a.fno];
+                filter.map_or(true, |c| cell(c).1 <= 1) && (base..base + n).all(|c| cell(c).1 <= 1)
+            });
+            if !plain {
+                break;
+            }
+            // bounded("other: the WindowAgg node's aggregates, one step each: the query text bounds them, as PG's eval_windowaggregates walks the same aggregates per row with no poll")
+            for a in self.aggs.v.iter_mut() {
+                let (base, n, filter) = self.spec.args[a.fno];
+                let taken = filter.map_or(true, |c| matches!(cell(c), (v, 0) if Datum::from_u64(v).as_bool()));
+                if let Some(f) = a.fold.filter(|_| taken && (base..base + n).all(|c| cell(c).1 == 0)) {
+                    a.trans = f.step(a.trans, if n > 0 { cell(base).0 } else { 0 });
+                    a.count += 1;
+                }
+            }
+            pos += 1;
+            self.aggs.upto = pos;
+        }
+        Ok(())
+    }
+
     /// PG `eval_windowaggregates`.
     pub(crate) fn eval_windowaggregates(&mut self) -> PgResult<()> {
         let fo = self.f.fo;
@@ -383,7 +499,15 @@ impl Rt {
         if nrestart > 0 && self.aggs.upto != fh {
             self.aggs.upto = fh;
         }
-        while self.has(self.aggs.upto)? {
+        // the partition's first row alone reads it: every state starts at row 0
+        let fold = self.f.whole && self.aggs.folds && nrestart == na && fh == 0;
+        loop {
+            if fold {
+                self.fold_whole()?;
+            }
+            if !self.has(self.aggs.upto)? {
+                break;
+            }
             let pos = self.aggs.upto;
             let ret = self.row_is_in_frame(pos)?;
             if ret < 0 {

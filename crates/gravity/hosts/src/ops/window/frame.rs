@@ -99,6 +99,8 @@ pub(crate) struct Frame {
     pub(crate) head_ptr: bool,
     pub(crate) tail_ptr: bool,
     pub(crate) gt_ptr: bool,
+    /// Every row's frame is its whole partition, none excluded.
+    pub(crate) whole: bool,
 }
 
 fn keys(n: i32, cols: &[i16], ops: &[Oid], colls: &[Oid]) -> PgResult<Vec<Key>> {
@@ -161,6 +163,8 @@ impl Frame {
             head_ptr: groups_or_range && (fo & FRAMEOPTION_START_CURRENT_ROW != 0 && has_ord || fo & FRAMEOPTION_START_OFFSET != 0),
             tail_ptr: groups_or_range && (fo & FRAMEOPTION_END_CURRENT_ROW != 0 && has_ord || fo & FRAMEOPTION_END_OFFSET != 0),
             gt_ptr: fo & (FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES) != 0 && has_ord,
+            // with no ORDER BY every row is the current row's peer
+            whole: fo & FRAMEOPTION_START_UNBOUNDED_PRECEDING != 0 && fo & FRAMEOPTION_EXCLUSION == 0 && (fo & FRAMEOPTION_END_UNBOUNDED_FOLLOWING != 0 || groups_or_range && !has_ord && fo & FRAMEOPTION_END_CURRENT_ROW != 0),
         })
     }
 
@@ -287,6 +291,25 @@ impl Rt {
             }
         }
         Ok(())
+    }
+
+    /// Whether the row at `rec` is in the partition of the row at `first` (`keys_match`'s answer), where every key's words
+    /// say so; `None`: a key takes its call.
+    #[inline]
+    pub(crate) fn same_words(&self, first: *const u64, rec: *const u64) -> Option<bool> {
+        let ncols = self.spec.cols.len();
+        // bounded("key-columns: one compare per partition key of two rows, at most MaxTupleAttributeNumber (1664) keys")
+        for k in &self.f.part {
+            let Same::Word(bits) = k.same else { return None };
+            let ((x, nx), (y, ny)) = (crate::ops::window::raw::cell_at(first, ncols, k.col), crate::ops::window::raw::cell_at(rec, ncols, k.col));
+            if nx > 1 || ny > 1 {
+                return None;
+            }
+            if nx != ny || nx == 0 && (x ^ y) & bits != 0 {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// PG `window_gettupleslot`'s test: partition position `pos` holds a row (spooled to it first). D3575: its

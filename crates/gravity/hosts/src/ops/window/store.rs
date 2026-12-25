@@ -43,6 +43,8 @@ pub(crate) struct Store {
     on: bool,
     /// Every stored cell's `(typlen, byval)` (the spec's).
     pub(crate) cols: memledger::ChargedVec<(i16, bool)>,
+    /// The cells among them `put` copies the value of.
+    pub(super) byref: Vec<usize>, // alloc: Exec
     /// D3584: per cell, whether the object can evaluate it at a read (`WinSpec::lazy_cells`): `put` keeps such a cell's
     /// wide value (`wide`) as `CELL_LAZY` instead of copying it.
     pub(crate) defer: memledger::ChargedVec<bool>,
@@ -94,7 +96,8 @@ enum SegMem {
 impl Store {
     pub(crate) fn new(cols: memledger::ChargedVec<(i16, bool)>, defer: memledger::ChargedVec<bool>, copies: MemoryContext) -> Store {
         let budget = (crate::inputs::work_mem_kb().max(64) as usize) << 10;
-        Store { charge: Charge::NONE, charged: 0, pool_charge: Charge::NONE, pool_charged: 0, pool: false, owned: false, on: false, rw: abi::record_bytes(cols.len()) / 8, cols, defer, chunks: VecDeque::new(), base: 0, nrows: 0, released: 0, segs: VecDeque::new(), heap: 0, pooled: 0, budget, mapped: 0, spare: None, copies, pending: Vec::new(), errs: HashMap::new(), want: u64::MAX } // alloc: Exec
+        let byref = cols.iter().enumerate().filter(|(_, c)| !c.1).map(|(i, _)| i).collect(); // alloc: Exec
+        Store { byref, charge: Charge::NONE, charged: 0, pool_charge: Charge::NONE, pool_charged: 0, pool: false, owned: false, on: false, rw: abi::record_bytes(cols.len()) / 8, cols, defer, chunks: VecDeque::new(), base: 0, nrows: 0, released: 0, segs: VecDeque::new(), heap: 0, pooled: 0, budget, mapped: 0, spare: None, copies, pending: Vec::new(), errs: HashMap::new(), want: u64::MAX } // alloc: Exec
     }
 
     /// Whether the store still waits for its owner (`own`): the first `m10_win_put`'s caller reads it, so the lookup is once.

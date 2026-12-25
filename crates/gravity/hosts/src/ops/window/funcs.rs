@@ -125,6 +125,12 @@ impl Rt {
             None if j != 0 => return Err(bad("m10_win_row: rows out of order")),
             _ => {}
         }
+        // the results stand for the partition's every row, and the row before had them in the object's cells
+        if self.stands && self.status == Status::Run && self.f.spooled && !self.f.next_partition && j > self.f.pstart && j < self.f.pstart + self.f.n as u64 && self.aggs.read() == self.f.n {
+            self.f.cur += 1;
+            self.last = Some((j, abi::ROW_EMIT, None));
+            return Ok(abi::ROW_EMIT);
+        }
         if j >= self.store.borrow().nrows {
             return Err(bad("m10_win_row: a row past the stored rows"));
         }

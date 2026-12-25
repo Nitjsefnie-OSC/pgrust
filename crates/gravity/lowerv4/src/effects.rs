@@ -5,6 +5,7 @@
 //! found as the executor finds them (through the operator's opfamily, never by the operator's OID: D1371-R6 S2). `Ok`
 //! means no user code is reached, not the key's semantics: a row still compares with the resolved FUNCTION 1, collation
 //! and NULLS order (D2051). G2 adds `acts()` and `volatile_order()` to this file.
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::catalog::typefacts::FIRST_NORMAL_OID;
 use types_core::catalog::{RECORDARRAYOID, RECORDOID};
 use gravity_decompose::ops::shared::agg::{AGG_HASHED, AGG_MIXED, AGG_SORTED};
@@ -904,7 +905,7 @@ fn user_code_of(gx: &Gx<'_, '_>, at: usize, p: &gravity_decompose::PipelineNode<
             Op::Project(l) => any(l),
             Op::Srf(d) => d.functions.iter().any(|f| gx.fx(f.node).user_calls()) || any(d.tlist),
             Op::Sort(s) => s.keys.iter().any(|k| user_op(k.opno) || k.own_family) || any(s.tlist) || matches!(&s.form, SortForm::TopK { count, offset, .. } | SortForm::Walk { count, offset, .. } if bound(count) || bound(offset)),
-            Op::Window(w) => {
+            Op::Window(w) | Op::Running(RunningDesc { win: w, .. }) => {
                 let offsets = [w.plan.startOffset, w.plan.endOffset];
                 w.functions.iter().any(|f| user_op(f.func.winfnoid) || gx.fx(f.node).user_calls()) || any(w.tlist) || any(w.run_condition) || offsets.into_iter().flatten().any(|n| gx.fx(n).user_calls())
                     || w.plan.partOperators.iter().chain(w.plan.ordOperators.iter()).chain([&w.plan.startInRangeFunc, &w.plan.endInRangeFunc]).any(|&o| user_op(o))
@@ -1003,7 +1004,7 @@ pub(crate) fn nest_step_quiet(op: &Op<'_>, q: &dyn Fn(Node<'_>) -> bool, acts: b
 /// its run condition or a frame offset may call what acts (`a`), or a partition or order equality operator is a user's
 /// (`user_op`). The ranking functions over built-in keys (row_number, rank, dense_rank, ..) call nothing; any other op acts.
 pub(crate) fn window_acts(op: &Op<'_>, a: &dyn Fn(Node<'_>) -> bool, user_op: &dyn Fn(u32) -> bool) -> bool {
-    let Op::Window(w) = op else { return true };
+    let (Op::Window(w) | Op::Running(RunningDesc { win: w, .. })) = op else { return true };
     let offsets = [w.plan.startOffset, w.plan.endOffset];
     w.volatile_args || w.volatile_proj || w.functions.iter().any(|f| a(f.node)) || w.run_condition.iter().any(a) || offsets.into_iter().flatten().any(a)
         || w.plan.partOperators.iter().chain(w.plan.ordOperators.iter()).any(|&o| user_op(o))
@@ -1096,7 +1097,7 @@ fn hides_in(gx: &Gx<'_, '_>, b: usize, windows: bool, draws: bool, fed: bool) ->
             Op::Join(JoinDesc::Probe { keys, qual, .. }) => keys.iter().chain(qual.iter()).any(|n| hidden(n)),
             Op::Join(JoinDesc::Build { keys, .. }) => keys.iter().any(|n| hidden(n)),
             Op::Srf(d) => d.functions.iter().any(|f| hidden(f.node)),
-            Op::Window(_) if windows => window_calls(op, &calls),
+            Op::Window(_) | Op::Running(_) if windows => window_calls(op, &calls),
             // D3566: what moves rows and evaluates nothing (a union's feed, arm marker or emit with no run-time pruning, a
             // Material's spool write, D3893: a hash join's drain of the build rows no probe matched) hides no call; a sort
             // evaluates its target list and compares through its keys' operators (`op_user_code`); a merge join its clauses,
@@ -1227,7 +1228,7 @@ fn nest_inner_calls(gx: &Gx<'_, '_>, at: usize, p: &gravity_decompose::graph::Pi
             Op::Join(JoinDesc::Memo { keys, ops, colls, binary, .. }) => memo_calls(gx, keys, ops, colls, *binary, &calls),
             Op::Join(JoinDesc::Merge { clauses, qual, families, .. }) => families.iter().any(|&f| f >= FIRST_NORMAL_OID) || clauses.iter().chain(qual.iter()).any(|n| calls(n)),
             Op::Sort(sd) => !sort_settled(sd) || sd.tlist.iter().any(|n| calls(n)) || sd.keys.iter().any(|k| op_user_code(gx, k.opno)),
-            Op::Window(_) if windows => window_calls(op, &calls),
+            Op::Window(_) | Op::Running(_) if windows => window_calls(op, &calls),
             Op::SubPlan(d) => !quiet.contains(&d.plan_id),
             Op::SetOp(gravity_decompose::ops::shared::setop::SetDesc::Iter(it)) => it.term_volatile || !it.early_quiet || it.dedup.iter().any(|k| op_user_code(gx, k.opno)),
             Op::Append(AppendDesc::Feed { .. } | AppendDesc::Arm { prune: None, .. }) | Op::Join(JoinDesc::Spool | JoinDesc::Drain { .. }) => false,

@@ -273,6 +273,13 @@ fn pipeline<'p>(cx: &mut Cx<'_>, g: &PipelineGraph<'p>, i: Option<usize>, p: &Pi
                 }
                 row = Row { scan: None, breaker: true, outer: ArenaVec::new_in(cx.arena), _p: core::marker::PhantomData };
             }
+            // a running window hands its input row on, then its functions' values
+            Op::Running(r) => {
+                for f in r.win.functions.iter() {
+                    let o = out(cx, &row, f.node);
+                    row.outer.push(o);
+                }
+            }
             // past a streamed union's marker the row is the union's, read as an emit over its slot read it
             Op::Append(crate::ops::shared::append::AppendDesc::Arm { .. }) => {
                 row = Row { scan: None, breaker: true, outer: ArenaVec::new_in(cx.arena), _p: core::marker::PhantomData };

@@ -453,7 +453,7 @@ impl<'a: 'm, 'm> Oracle<'a, 'm> {
                 Op::Sort(_) | Op::Join(_) => break,
                 // an identity set's marker changes no row of its pipeline (setops_shapes.rs models the set over the sides' rows)
                 Op::SetOp(gravity_decompose::ops::shared::setop::SetDesc::Identity { .. }) => {}
-                Op::Window(_) | Op::SetOp(_) | Op::SubPlan(_) | Op::Append(_) | Op::Write(_) | Op::Lock(_) | Op::Srf(_) | Op::FirstOfRun(_) | Op::GroupRun(_) => return out,
+                Op::Window(_) | Op::SetOp(_) | Op::SubPlan(_) | Op::Append(_) | Op::Write(_) | Op::Lock(_) | Op::Srf(_) | Op::FirstOfRun(_) | Op::GroupRun(_) | Op::Running(_) => return out,
             }
         }
         for g in gates.iter_mut() {

@@ -342,7 +342,7 @@ fn copy_entry(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> usize {
 /// loop hands each output row on as it comes and holds the opened sets across a stop inside the input row
 /// (srf/project_set.rs, H17 c); the recheck enters past it.
 pub(crate) fn subquery_own(o: &Op<'_>) -> bool {
-    matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::FirstOfRun(_) | Op::Window(_) | Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, .. }))
+    matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::FirstOfRun(_) | Op::Window(_) | Op::Running(_) | Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, .. }))
         || matches!(o, Op::Srf(d) if matches!(d.place, SrfPlace::From { .. } | SrfPlace::TargetList))
         || matches!(crate::graph::step_kind(o), KindId::StepLimit | KindId::SetopSetop)
 }

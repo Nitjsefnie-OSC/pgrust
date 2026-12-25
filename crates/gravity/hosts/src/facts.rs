@@ -386,6 +386,9 @@ impl Facts for RelcacheFacts<'_> {
     /// D4565 / D4567: an on-by-default decompose road (`gravity_decompose::ROADS_DEFAULT_ON`): on unless this session's
     /// `pgrust.gravity_road_off` names it off plainly (residency.rs, as `scan_mergefree` reads its road).
     fn default_on_road_on(&self, road: &str) -> bool {
+        if road == gravity_decompose::ops::window::running::ROAD && !windows::run() {
+            return false;
+        }
         !crate::ops::scan::pgrc::residency::road_named_off(road)
     }
 
@@ -1110,6 +1113,63 @@ pub(crate) fn proc_parallel(funcid: Oid) -> PgResult<Option<Parallel>> {
 fn layout_read(relid: u32) -> bool {
     gravity_deps::note_stats(relid as Oid);
     true
+}
+
+/// Road `win.running`'s way back: a plan refused with a window step that keeps no partition is admitted again with every
+/// window's buffer, the form it had before the road.
+pub mod windows {
+    use core::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Free,
+        /// A window took the road in this admission.
+        Taken,
+        Buffered,
+    }
+
+    leader_tls::leader_tls! {
+        thread_local! {
+            static STATE: Cell<State> = const { Cell::new(State::Free) };
+        }
+    }
+
+    /// One admission: windows may take the road until `buffer`; the enclosing statement's state is back at the drop.
+    pub struct Scope(State);
+
+    impl Scope {
+        pub fn enter() -> Scope {
+            Scope(STATE.with(|s| s.replace(State::Free)))
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            STATE.with(|s| s.set(self.0));
+        }
+    }
+
+    /// Whether a window may take the road; one that asks takes it.
+    pub(super) fn run() -> bool {
+        STATE.with(|s| s.get() != State::Buffered && (s.set(State::Taken), true).1)
+    }
+
+    /// After a refusal: whether a window had taken the road; none does for the rest of the admission.
+    pub fn buffer() -> bool {
+        STATE.with(|s| s.get() == State::Taken && (s.set(State::Buffered), true).1)
+    }
+
+    #[test]
+    fn a_refused_window_road_is_closed_once_for_its_admission() {
+        let outer = Scope::enter();
+        assert!(!buffer() && run() && run());
+        let inner = Scope::enter();
+        assert!(!buffer(), "a nested admission has asked nothing yet");
+        drop(inner);
+        assert!(buffer() && !run() && !buffer());
+        drop(outer);
+        assert!(run());
+    }
 }
 
 impl<'m> RelcacheFacts<'m> {

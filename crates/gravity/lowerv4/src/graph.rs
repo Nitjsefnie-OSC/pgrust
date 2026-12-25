@@ -160,7 +160,7 @@ pub fn step_kind(op: &Op<'_>) -> KindId {
         Op::Join(JoinDesc::Nest { .. }) => KindId::NestLoop,
         Op::Join(JoinDesc::Memo { .. }) => KindId::NestMemo,
         Op::Join(JoinDesc::Spool) => KindId::NestSpool,
-        Op::Window(_) => KindId::WindowAgg,
+        Op::Window(_) | Op::Running(_) => KindId::WindowAgg,
         Op::SetOp(SetDesc::Iter(_)) => KindId::SetopRecursive,
         Op::SetOp(_) => KindId::SetopSetop,
         Op::SubPlan(_) => KindId::NestSubplan,

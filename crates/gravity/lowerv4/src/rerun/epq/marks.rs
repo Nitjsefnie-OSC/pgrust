@@ -36,6 +36,7 @@
 //! nest keeps the refusal it had).
 use gravity_abi::ctx::{site_off, POS_ROW, POS_VALID};
 use gravity_abi::site::site;
+use gravity_decompose::ops::window::running::RunningDesc;
 use gravity_decompose::catalog::typefacts::{self, TypeFacts};
 use gravity_decompose::ops::shared::modifytable::RowMark;
 use gravity_decompose::ops::shared::append::AppendDesc;
@@ -1468,7 +1469,7 @@ fn wco_sets<'g>(gx: &Gx<'g, '_>, k: usize) -> PgVec<'g, usize> {
         Op::Filter(n) | Op::Gate(n) => refers(*n, id),
         Op::Project(l) => refers_list(l, id),
         Op::Join(j) => j.qual().is_some_and(|l| refers_list(l, id)) || j.keys().is_some_and(|l| refers_list(l, id)),
-        Op::Window(wd) => wd.functions.iter().any(|f| refers_list(&f.func.args, id)),
+        Op::Window(wd) | Op::Running(RunningDesc { win: wd, .. }) => wd.functions.iter().any(|f| refers_list(&f.func.args, id)),
         Op::Srf(s) => refers_list(s.tlist, id) || s.functions.iter().any(|f| refers(f.node, id)),
         // an upsert's or MERGE's own lists: not a check option's alone
         Op::Write(d) => d.on_conflict.is_some() || d.merge.is_some(),

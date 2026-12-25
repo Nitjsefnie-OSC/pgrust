@@ -32,6 +32,7 @@ use types_nodes::Node;
 
 use crate::cell::{At, Cell, CellHome, CellLife, Nullable, Row};
 use crate::face::kinds::{Face, KindId};
+use crate::face::strategy::WIN_RUNNING;
 use crate::face::step::{ExprMech, StepMech};
 use crate::frame::env::Env;
 use crate::frame::frame::{Next, StepMaker};
@@ -509,6 +510,9 @@ struct WinStep<'g> {
 }
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
+    if let Op::Running(d) = &px.gx.pipelines()[k].ops[j] {
+        return (crate::frame::iface::need_strategy::<StepMaker>(&d.win.plan.plan.plan_node_id, WIN_RUNNING).0)(px, k, j);
+    }
     let (d, node) = desc_of(px, k);
     let w = at_of(px, k);
     if j != w {

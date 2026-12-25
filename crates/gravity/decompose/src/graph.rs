@@ -116,6 +116,9 @@ pub enum Op<'p> {
     /// V4R-147: DISTINCT ON over an input ordered by its keys (a Unique whose output reads a column outside them): the
     /// first row of each run of equal keys (the plan's `uniqOperators`, two NULLs equal) passes, the run's rest drops.
     FirstOfRun(crate::ops::TieDesc),
+    /// A WindowAgg over an input in its order whose functions need the last row alone (ops/window/running.rs): each row goes
+    /// on with its values, no partition buffered.
+    Running(crate::ops::window::running::RunningDesc<'p>),
     /// D1071: a sorted GroupAggregate whose aggregate arguments or FILTER call something VOLATILE, over its ordered input:
     /// group `PipelineGraph::streams[i]`, one open group at a time, each handed on when the next group's first row comes
     /// (or the input ends) before that row's arguments run, as nodeAgg's agg_retrieve_direct advances them.

@@ -5,13 +5,13 @@ use mcx::{Mcx, PgVec};
 use types_error::PgResult;
 use types_nodes::parsenodes::Query;
 use types_pathnodes::{
-    EcId, JoinlistNode, RelId, Relids, RinfoId, SpecialJoinInfo, UniqueRelInfo, JOIN_INNER,
-    JOIN_LEFT, JOIN_SEMI, RELOPT_BASEREL, RTE_CTE, RTE_RELATION, RTE_SUBQUERY,
+    EcId, JoinlistNode, RelId, Relids, RinfoId, SpecialJoinInfo, UniqueRelInfo, JOIN_FULL,
+    JOIN_INNER, JOIN_LEFT, JOIN_SEMI, RELOPT_BASEREL, RELOPT_JOINREL, RTE_CTE, RTE_RELATION, RTE_SUBQUERY,
 };
 
 use crate::relnode::{
-    find_base_rel, pgvec_clone_shallow, relids_add_member, relids_copy, relids_del_member,
-    relids_equal, relids_intersect, relids_is_empty, relids_is_member, relids_is_subset,
+    find_base_rel, find_base_rel_ignore_join, pgvec_clone_shallow, relids_add_member, relids_copy,
+    relids_del_member, relids_empty, relids_equal, relids_intersect, relids_is_empty, relids_is_member, relids_is_subset,
     relids_members, relids_num_members, relids_singleton, relids_singleton_member,
     relids_singleton_member_strict, relids_union,
 };
@@ -543,6 +543,9 @@ pub fn reduce_unique_semijoins(run: &mut PlannerRun<'_>) -> PgResult<()> {
 
 fn rel_supports_distinctness(run: &PlannerRun<'_>, rel: RelId) -> bool {
     let rel = run.root.rel(rel);
+    if rel.reloptkind == RELOPT_JOINREL {
+        return true;
+    }
     if rel.reloptkind != RELOPT_BASEREL {
         return false;
     }
@@ -577,6 +580,9 @@ fn rel_is_distinct_for<'mcx>(
     clause_list: &[RinfoId],
     extra_clauses: Option<&mut PgVec<'mcx, RinfoId>>,
 ) -> PgResult<bool> {
+    if run.root.rel(rel).reloptkind == RELOPT_JOINREL && extra_clauses.is_none() {
+        return join_is_distinct_for(run, rel, clause_list);
+    }
     if run.root.rel(rel).reloptkind != RELOPT_BASEREL {
         return Ok(false);
     }
@@ -597,6 +603,49 @@ fn rel_is_distinct_for<'mcx>(
             return Ok(false);
         };
         return query_is_distinct_over(run, subquery, relid, clause_list);
+    }
+    Ok(false)
+}
+
+/// `rel_is_distinct_for` a join (ours: PostgreSQL proves base relations only, and so never sees that a table joined to its
+/// own lookup tables still has one row a key): one member that no outer join fills with NULLs is distinct for its clauses,
+/// and every other one adds at most one row to those before it, as the search found when it joined them
+/// (`unique_for_rels`).
+fn join_is_distinct_for(run: &mut PlannerRun<'_>, rel: RelId, clause_list: &[RinfoId]) -> PgResult<bool> {
+    let mcx = run.mcx;
+    let relids = relids_copy(mcx, &run.root.rel(rel).relids);
+    // the outer joins' own relids are no members
+    let (mut members, mut joins): (PgVec<'_, (u32, RelId)>, _) = (PgVec::new_in(mcx), relids_empty());
+    for m in relids_members(&relids) {
+        match find_base_rel_ignore_join(run, m as i32) {
+            Some(base) => members.push((m as u32, base)),
+            None => joins = relids_add_member(mcx, &joins, m as u32),
+        }
+    }
+    for &(first, base) in members.iter() {
+        let mut own: PgVec<'_, RinfoId> = PgVec::new_in(mcx);
+        for &rid in clause_list {
+            let ri = run.root.rinfo(rid);
+            let inner = if ri.outer_is_left { &ri.right_relids } else { &ri.left_relids };
+            if relids_equal(inner, &run.root.rel(base).relids) {
+                own.push(rid);
+            }
+        }
+        let filled = run.root.join_info_list.iter().any(|sj| {
+            relids_is_member(first as i32, &sj.syn_righthand) || sj.jointype == JOIN_FULL && relids_is_member(first as i32, &sj.syn_lefthand)
+        });
+        if own.is_empty() || filled || !rel_supports_distinctness(run, base) || !rel_is_distinct_for(run, base, &own, None)? {
+            continue;
+        }
+        let mut seen = relids_add_member(mcx, &joins, first);
+        while let Some(&(next, _)) = members.iter().find(|&&(m, base)| {
+            !relids_is_member(m as i32, &seen) && run.root.rel(base).unique_for_rels.iter().any(|u| !u.self_join && relids_is_subset(&u.outerrelids, &seen))
+        }) {
+            seen = relids_add_member(mcx, &seen, next);
+        }
+        if relids_equal(&seen, &relids) {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

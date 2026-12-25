@@ -1634,6 +1634,18 @@ fn examine_expression_index_stats<'mcx>(
                     expr = r.arg;
                 }
                 if types_nodes::equal(node, expr) {
+                    // CVE-2026-120148: built by an older release, with another session's record typmods.
+                    let exprtype = nodes_core::node_funcs::expr_type(expr);
+                    if lsyscache::get_typtype(exprtype)? == lsyscache::TYPTYPE_PSEUDO {
+                        return Err(Box::new(
+                            types_error::PgError::error(format!(
+                                "cannot interpret statistics on an expression of pseudo-type {}",
+                                format_type::format_type_be(exprtype)?
+                            ))
+                            .with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED)
+                            .with_hint("The extended statistics object should be dropped."),
+                        ));
+                    }
                     let stat_oid = info.stat_oid;
                     // Keyed by statistics object, not (rel, att): not memoized
                     // (rare path); arena-leaked so the ref shape is uniform.

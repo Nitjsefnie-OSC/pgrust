@@ -491,6 +491,19 @@ pub fn statext_mcv_deserialize<'mcx>(mcx: Mcx<'mcx>, data: &[u8]) -> PgResult<MC
         *t = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
         off += 4;
     }
+    // CVE-2026-120148: a list built on a pseudo-type by an older release can't be interpreted.
+    for &t in types.iter().take(ndims) {
+        if lsyscache::get_typtype(t)? == lsyscache::TYPTYPE_PSEUDO {
+            return Err(Box::new(
+                PgError::error(format!(
+                    "cannot interpret statistics on an expression of pseudo-type {}",
+                    format_type::format_type_be(t)?
+                ))
+                .with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED)
+                .with_hint("The extended statistics object should be dropped."),
+            ));
+        }
+    }
 
     struct DimInfo {
         nvalues: usize,
@@ -649,6 +662,8 @@ mod tests {
     use super::*;
 
     fn blob(nitems: u32, index: u16) -> Vec<u8> {
+        static TYPTYPE: std::sync::Once = std::sync::Once::new();
+        TYPTYPE.call_once(|| syscache_seams::pg_type_typtype::set(|_| Ok(Some(b'b' as i8))));
         let mut b = Vec::new();
         b.extend_from_slice(&STATS_MCV_MAGIC.to_ne_bytes());
         b.extend_from_slice(&STATS_MCV_TYPE_BASIC.to_ne_bytes());

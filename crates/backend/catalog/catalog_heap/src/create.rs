@@ -177,8 +177,11 @@ pub fn CheckAttributeType<'mcx>(
             || (atttypid == types_core::catalog::RECORDARRAYOID && flags & CHKATYPE_ANYRECORD != 0))
         {
             let tname = format_type::format_type_be(atttypid)?;
+            // An empty attname is an expression with no column name (C passes NULL).
             let msg = if flags & CHKATYPE_IS_PARTKEY != 0 {
                 format!("partition key column {attname} has pseudo-type {tname}")
+            } else if attname.is_empty() {
+                format!("expression has pseudo-type {tname}")
             } else {
                 format!("column \"{attname}\" has pseudo-type {tname}")
             };
@@ -283,6 +286,8 @@ pub fn CheckAttributeType<'mcx>(
             format!(
                 "no collation was derived for partition key column {attname} with collatable type {tname}"
             )
+        } else if attname.is_empty() {
+            format!("no collation was derived for expression with collatable type {tname}")
         } else {
             format!(
                 "no collation was derived for column \"{attname}\" with collatable type {tname}"

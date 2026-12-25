@@ -1768,6 +1768,18 @@ pub fn pg_get_statisticsobjdef_expressions_worker(
     let node = readfuncs::stringToNode(mcx, &src)?;
     let mut out = Vec::new();
     for expr in node.as_list().expect("stxexprs is a List").iter() {
+        // CVE-2026-120148: pg_stats_ext_exprs reads the statistics along with this result.
+        let exprtype = nodes_core::node_funcs::expr_type(expr);
+        if lsyscache::get_typtype(exprtype)? == lsyscache::TYPTYPE_PSEUDO {
+            return Err(Box::new(
+                PgError::error(format!(
+                    "cannot interpret statistics on an expression of pseudo-type {}",
+                    format_type::format_type_be(exprtype)?
+                ))
+                .with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED)
+                .with_hint("The extended statistics object should be dropped."),
+            ));
+        }
         out.push(deparse_expression_pretty(mcx, expr, stxrelid, false, PRETTYFLAG_INDENT)?);
     }
     Ok(Some(out))

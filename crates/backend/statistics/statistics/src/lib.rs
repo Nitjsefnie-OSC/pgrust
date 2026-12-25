@@ -319,6 +319,25 @@ pub fn BuildRelationExtStatistics<'mcx, F: ExprStatsCompute<'mcx>>(
     for stat in statslist.iter() {
         let bcx = mcx::MemoryContext::new("BuildRelationExtStatistics");
         let bmcx = bcx.mcx();
+        // CVE-2026-120148: an object made before the check in CREATE STATISTICS can't be read back.
+        for &e in stat.exprs.iter() {
+            if lsyscache::get_typtype(nodes_core::node_funcs::expr_type(e))? == lsyscache::TYPTYPE_PSEUDO {
+                let nsp = lsyscache::get_namespace_name(bmcx, onerel.rd_rel.relnamespace)?
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or_default();
+                return Err(Box::new(
+                    types_error::PgError::error(format!(
+                        "statistics object \"{}.{}\" could not be computed for relation \"{}.{}\"",
+                        core::str::from_utf8(&stat.schema).unwrap_or("?"),
+                        core::str::from_utf8(&stat.name).unwrap_or("?"),
+                        nsp,
+                        onerel.name(),
+                    ))
+                    .with_sqlstate(types_error::ERRCODE_INVALID_OBJECT_DEFINITION)
+                    .with_hint("The extended statistics object should be dropped."),
+                ));
+            }
+        }
         let Some(stats) =
             lookup_var_attr_stats(mcx, bmcx, &stat.columns, &stat.exprs, colstats, expr_compute)?
         else {

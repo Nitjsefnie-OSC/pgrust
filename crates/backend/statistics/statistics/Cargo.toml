@@ -28,6 +28,7 @@ detoast = { path = "../../access/common/detoast" }
 typcache = { path = "../../utils/cache/typcache" }
 guc_tables = { path = "../../utils/misc/guc_tables" }
 lsyscache = { path = "../../utils/cache/lsyscache" }
+format_type = { path = "../../utils/adt/format_type" }
 elog = { path = "../../utils/error/elog" }
 statscmds = { path = "../../commands/statscmds" }
 types_nodes = { path = "../../../_support/types/nodes" }
@@ -45,3 +46,6 @@ backend_progress = { path = "../../utils/activity/backend_progress" }
 init_small = { path = "../../utils/init/init_small" }
 miscinit = { path = "../../utils/init/miscinit" }
 postgres_seams = { path = "../../tcop/postgres_seams" }
+
+[dev-dependencies]
+syscache_seams = { path = "../../utils/cache/syscache_seams" }

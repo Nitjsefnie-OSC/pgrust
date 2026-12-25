@@ -370,8 +370,17 @@ pub fn CreateStatistics<'mcx>(
                     }
                 }
             }
+            let atttype = nodes_core::node_funcs::expr_type(expr);
+            // CVE-2026-120148: a record's typmod is only valid in the session that built the statistics.
+            catalog_heap::CheckAttributeType(
+                mcx,
+                "",
+                atttype,
+                nodes_core::node_funcs::expr_collation(expr),
+                &mut PgVec::new_in(mcx),
+                0,
+            )?;
             if stmt.exprs.len() > 1 {
-                let atttype = nodes_core::node_funcs::expr_type(expr);
                 let entry = typcache::lookup_type_cache(atttype, typcache::TYPECACHE_LT_OPR)?;
                 if entry.lt_opr() == InvalidOid {
                     let typname = format_type::format_type_be(atttype)?;

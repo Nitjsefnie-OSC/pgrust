@@ -499,6 +499,9 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
                     return Ok(l);
                 }
                 let a = self.node(c.arg)?;
+                if let (Some(leaf), Some(region)) = (host::leaf_to_text(&self.p.sites[c.out.0 as usize], &self.p.sites[c.inp.0 as usize]), self.row.region) {
+                    return self.to_text(c, a, &leaf, region);
+                }
                 let text = if c.direct { a } else { self.call(c.out, &[a], false)? };
                 let ioparam = self.b.iconst(Type::I64, c.ioparam as i64);
                 let typmod = self.b.iconst(Type::I64, -1);
@@ -904,6 +907,46 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
     }
 
+    /// A leaf host over argument words: whether it answered, and its value.
+    fn leaf(&mut self, leaf: &host::Leaf, args: &[Value], region: Value) -> (Value, Value) {
+        let tmp = self.b.declare_stack_slot(8, 8);
+        let out = self.b.stack_addr(tmp);
+        let m = self.row.scratch;
+        let (mut params, mut vals) = (mcx::reserved_in(args.len() + 2, m), mcx::reserved_in(args.len() + 2, m));
+        for &a in args {
+            params.push_in(Type::I64);
+            vals.push_in(a);
+        }
+        for p in [leaf.region.then_some(region), Some(out)].into_iter().flatten() {
+            params.push_in(Type::Ptr);
+            vals.push_in(p);
+        }
+        let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
+        let h = self.b.declare_host_once(leaf.name, &params, Some(Type::I64), leaf.addr, quiet);
+        let status = self.b.call_host(h, &vals, Some(Type::I64)).unwrap();
+        let hit = self.b.icmp(IntCond::Eq, status, self.zero);
+        (hit, self.b.load(Type::I64, out, 0))
+    }
+
+    /// `CoerceViaIO` to text behind its leaf (`host::leaf_to_text`); a miss takes the two calls.
+    fn to_text(&mut self, c: &crate::nodes::cast::CoerceViaIO, a: Lowered, leaf: &host::Leaf, region: Value) -> Result<Lowered, EmitError> {
+        let [l_call, l_miss] = [(); 2].map(|_| self.b.create_block(&[]));
+        let l_join = self.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+        let (z, f, t) = (self.zero, self.f, self.t);
+        let go = self.go_fresh(a.valid, a.err);
+        self.b.cond_br(go, (l_call, &[]), (l_join, &[z, f, a.err]));
+        self.b.switch_to(l_call);
+        let (hit, value) = self.leaf(leaf, &[a.value], region);
+        self.b.cond_br(hit, (l_join, &[value, t, z]), (l_miss, &[]));
+        self.b.switch_to(l_miss);
+        let text = self.call(c.out, &[Lowered { value: a.value, valid: t, err: z }], false)?;
+        let r = self.call(c.inp, &[text], false)?;
+        self.b.br(l_join, &[r.value, r.valid, r.err]);
+        self.b.switch_to(l_join);
+        let ps = self.b.block_params(l_join);
+        Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
+    }
+
     /// The site over evaluated arguments: tier A in line, tier B / C through the cell.
     pub(super) fn call(&mut self, site: SiteId, args: &[Lowered], word_root: bool) -> Result<Lowered, EmitError> {
         let call: &Call = &self.p.sites[site.0 as usize];
@@ -948,21 +991,8 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         }
         self.b.switch_to(l_call);
         if let Some(leaf) = host::leaf(call) {
-            let tmp = self.b.declare_stack_slot(8, 8);
-            let out = self.b.stack_addr(tmp);
-            let m = self.row.scratch;
-            let (mut params, mut vals) = (mcx::reserved_in(args.len() + 1, m), mcx::reserved_in(args.len() + 1, m));
-            for a in args {
-                params.push_in(Type::I64);
-                vals.push_in(a.value);
-            }
-            params.push_in(Type::Ptr);
-            vals.push_in(out);
-            let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
-            let h = self.b.declare_host_once(leaf.name, &params, Some(Type::I64), leaf.addr, quiet);
-            let status = self.b.call_host(h, &vals, Some(Type::I64)).unwrap();
-            let hit = self.b.icmp(IntCond::Eq, status, z);
-            let value = self.b.load(Type::I64, out, 0);
+            let vals: PgVec<'_, Value> = args.iter().map(|a| a.value).collect_in(self.row.scratch);
+            let (hit, value) = self.leaf(&leaf, &vals, region);
             let l_miss = self.b.create_block(&[]);
             let t = self.t;
             self.b.cond_br(hit, (l_join, &[value, t, z]), (l_miss, &[]));

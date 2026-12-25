@@ -47,6 +47,7 @@ arrayfuncs = { path = "../../backend/utils/adt/arrayfuncs" }
 arrayutils = { path = "../../backend/utils/adt/arrayutils" }
 adt_jsonb = { path = "../../backend/utils/adt/jsonb" }
 hstore_subs_seams = { path = "../../backend/executor/hstore_subs_seams" }
+adt_uuid = { path = "../../backend/utils/adt/uuid" }
 numutils = { path = "../../backend/utils/adt/numutils" }
 adt_numeric = { path = "../../backend/utils/adt/numeric" }
 adt_float = { path = "../../backend/utils/adt/float" }

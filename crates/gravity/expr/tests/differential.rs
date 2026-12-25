@@ -1396,6 +1396,10 @@ fn cases() -> Vec<Case> {
                 }
             }
         }
+        for n in [0, 1, 4, 5, 11, 400, -1, -4, i32::MIN] {
+            let a = a.clone();
+            v.push(one(format!("right [{i}] {n}"), move |m| funcexpr(m, 3061, TEXTOID, C_COLLATION, &[text_const(m, &a, true), int4(m, Some(n))])));
+        }
         for (l, list) in [&[Some(""), Some("hello"), Some("hello world")][..], &[Some("b"), Some("a")], &[Some("ab"), None], &[None, None], &[Some("a")]].into_iter().enumerate() {
             for (not, short) in [(false, false), (false, true), (true, false), (true, true)] {
                 let a = a.clone();
@@ -1410,6 +1414,20 @@ fn cases() -> Vec<Case> {
             let a = a.clone();
             v.push(one(format!("textlike %l% [{i}] short={short}"), move |m| opexpr(m, 850, BOOLOID, C_COLLATION, &[text_const(m, &a, short), text_const(m, "%l%", false)])));
         }
+    }
+    // --- casts to text by a leaf (`host::leaf_to_text`), alone and under a concatenation ---
+    let uuids = ["00000000-0000-0000-0000-000000000000", "01234567-89ab-cdef-fedc-ba9876543210", "ffffffff-ffff-ffff-ffff-ffffffffffff"];
+    for a in uuids {
+        v.push(one(format!("uuid->text {a}"), move |m| coerce_via_io(m, lit(m, UUIDOID, a), TEXTOID)));
+        v.push(one(format!("uuid->text || int4->text {a}"), move |m| {
+            opexpr(m, 1258, TEXTOID, C_COLLATION, &[coerce_via_io(m, lit(m, UUIDOID, a), TEXTOID), coerce_via_io(m, int4(m, Some(-70)), TEXTOID)])
+        }));
+    }
+    for (name, t, p) in [("int2", i2, &i16d), ("int4", i4, &i32d), ("int8", i8, &i64d)] {
+        for (i, &a) in p.iter().enumerate() {
+            v.push(one(format!("{name}->text [{i}]"), move |m| coerce_via_io(m, konst(m, t.0, t.1, t.2, Some(a)), TEXTOID)));
+        }
+        v.push(one(format!("{name}->text NULL"), move |m| coerce_via_io(m, konst(m, t.0, t.1, t.2, None), TEXTOID)));
     }
     for not in [false, true] {
         v.push(one(format!("text in: NULL scalar not={not}"), move |m| text_in(m, not, konst(m, TEXTOID, -1, false, None), &[Some("a"), Some("b")])));

@@ -161,26 +161,48 @@ pub fn leaf_images(p: &Program<'_>, call: &Call) -> bool {
 }
 
 /// A leaf host: `(argument words.., out) -> status`, the value in `out` where the status is `STATUS_OK`; any other status
-/// is a miss, the site's own road (its shim) taken for the row.
+/// is a miss, the site's own road (its shim) taken for the row. `region`: the result is an image in the row's region,
+/// which the host takes ahead of `out`.
 pub struct Leaf {
     pub name: &'static str,
     pub addr: usize,
+    pub region: bool,
 }
 
 /// The leaf host a site tries before its cell: a shim called once a row over two texts or a numeric whose answer a few
 /// instructions read off the images where they lie, against the cell road's views, landing pad and dynamic entry (about
 /// 200). Text equality only where the bytes decide it (`varlena::bytes_decide_equality`: the site's constant collation).
 pub fn leaf(call: &Call) -> Option<Leaf> {
-    let How::Shim { shim, byref: false, .. } = call.how else { return None };
+    let How::Shim { shim, .. } = call.how else { return None };
     if !call.strict {
         return None;
     }
+    let by_value = |name, addr| Some(Leaf { name, addr, region: false });
     match shim.name {
-        "texteq" if varlena::bytes_decide_equality(call.collation) => Some(Leaf { name: "gravity_expr::text_eq", addr: text_eq as *const () as usize }),
-        "textne" if varlena::bytes_decide_equality(call.collation) => Some(Leaf { name: "gravity_expr::text_ne", addr: text_ne as *const () as usize }),
-        "numeric_float8" => Some(Leaf { name: "gravity_expr::numeric_f8", addr: numeric_f8 as *const () as usize }),
+        "texteq" if varlena::bytes_decide_equality(call.collation) => by_value("gravity_expr::text_eq", text_eq as *const () as usize),
+        "textne" if varlena::bytes_decide_equality(call.collation) => by_value("gravity_expr::text_ne", text_ne as *const () as usize),
+        "numeric_float8" => by_value("gravity_expr::numeric_f8", numeric_f8 as *const () as usize),
+        "textcat" => Some(Leaf { name: "gravity_expr::text_cat", addr: text_cat as *const () as usize, region: true }),
+        "text_right" => Some(Leaf { name: "gravity_expr::text_right", addr: text_right as *const () as usize, region: true }),
         _ => None,
     }
+}
+
+/// The leaf host of a cast to text through the output function `out` and `textin`: the text's image written at once,
+/// without the cstring between them.
+pub fn leaf_to_text(out: &Call, inp: &Call) -> Option<Leaf> {
+    let (How::Shim { shim: o, .. }, How::Shim { shim: i, .. }) = (&out.how, &inp.how) else { return None };
+    if i.name != "textin" || !out.strict || !inp.strict {
+        return None;
+    }
+    let (name, addr) = match o.name {
+        "uuid_out" => ("gravity_expr::uuid_text", uuid_text as *const () as usize),
+        "int2out" => ("gravity_expr::int2_text", int2_text as *const () as usize),
+        "int4out" => ("gravity_expr::int4_text", int4_text as *const () as usize),
+        "int8out" => ("gravity_expr::int8_text", int8_text as *const () as usize),
+        _ => return None,
+    };
+    Some(Leaf { name, addr, region: true })
 }
 
 /// Whether the site's leaf is an equality of texts (`leaf_ne`: their inequality), so that `text_in` answers for a list of them.
@@ -229,6 +251,88 @@ gravity_abi::host! {
     /// # Safety — as `text_eq`.
     pub unsafe fn text_ne(a: u64, b: u64, out: u64) -> u64 {
         bytes_eq(a, b, out, true)
+    }
+}
+
+/// A text of `n` payload bytes in `region`, its header written and its address in `out`: where the payload goes; `None`: no room.
+/// # Safety — `region` is a live `Region`, `out` a live word.
+#[inline(always)]
+unsafe fn new_text(region: u64, n: usize, out: u64) -> Option<*mut u8> {
+    let p = (*(region as *mut Region)).reserve(n + 4)?;
+    p.cast::<[u8; 4]>().write_unaligned(datum::set_varsize_4b(n + 4));
+    *(out as *mut i64) = p as i64;
+    Some(p.add(4))
+}
+
+gravity_abi::host! {
+    /// `textcat`'s leaf (`leaf`).
+    /// # Safety — `a` and `b` are non-null text datums; `region` a live `Region`; `out` a live word.
+    pub unsafe fn text_cat(a: u64, b: u64, region: u64, out: u64) -> u64 {
+        let (Some(a), Some(b)) = (payload(a as *const u8), payload(b as *const u8)) else { return STATUS_NULL as u64 };
+        let Some(p) = new_text(region, a.len() + b.len(), out) else { return STATUS_NULL as u64 };
+        core::ptr::copy_nonoverlapping(a.as_ptr(), p, a.len());
+        core::ptr::copy_nonoverlapping(b.as_ptr(), p.add(a.len()), b.len());
+        STATUS_OK as u64
+    }
+}
+
+gravity_abi::host! {
+    /// `right`'s leaf (`leaf`): the last `n` bytes, where they are ASCII and so `n` characters in every server encoding.
+    /// # Safety — `a` is a non-null text datum; `region` a live `Region`; `out` a live word.
+    pub unsafe fn text_right(a: u64, n: u64, region: u64, out: u64) -> u64 {
+        let (Some(a), Ok(n)) = (payload(a as *const u8), usize::try_from(n as i32)) else { return STATUS_NULL as u64 };
+        let tail = &a[a.len().saturating_sub(n)..];
+        if !tail.is_ascii() {
+            return STATUS_NULL as u64;
+        }
+        let Some(p) = new_text(region, tail.len(), out) else { return STATUS_NULL as u64 };
+        core::ptr::copy_nonoverlapping(tail.as_ptr(), p, tail.len());
+        STATUS_OK as u64
+    }
+}
+
+gravity_abi::host! {
+    /// A uuid's text (`leaf_to_text`).
+    /// # Safety — `v` points at a uuid's 16 bytes; `region` a live `Region`; `out` a live word.
+    pub unsafe fn uuid_text(v: u64, region: u64, out: u64) -> u64 {
+        let Some(p) = new_text(region, adt_uuid::UUID_OUT_LEN, out) else { return STATUS_NULL as u64 };
+        adt_uuid::uuid_out_into(&*(v as *const adt_uuid::PgUuid), &mut *p.cast());
+        STATUS_OK as u64
+    }
+}
+
+/// An integer's text in `region`, as `new_text`.
+/// # Safety — as `new_text`.
+#[inline(always)]
+unsafe fn int_text(v: i64, region: u64, out: u64) -> u64 {
+    let mut buf = [0u8; 24];
+    let n = numutils::pg_lltoa(v, &mut buf);
+    let Some(p) = new_text(region, n, out) else { return STATUS_NULL as u64 };
+    core::ptr::copy_nonoverlapping(buf.as_ptr(), p, n);
+    STATUS_OK as u64
+}
+
+gravity_abi::host! {
+    /// An int2's text (`leaf_to_text`).
+    /// # Safety — `region` is a live `Region`, `out` a live word.
+    pub unsafe fn int2_text(v: u64, region: u64, out: u64) -> u64 {
+        int_text(v as i16 as i64, region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// An int4's text.
+    /// # Safety — as `int2_text`.
+    pub unsafe fn int4_text(v: u64, region: u64, out: u64) -> u64 {
+        int_text(v as i32 as i64, region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// An int8's text.
+    /// # Safety — as `int2_text`.
+    pub unsafe fn int8_text(v: u64, region: u64, out: u64) -> u64 {
+        int_text(v as i64, region, out)
     }
 }
 

@@ -8119,6 +8119,7 @@ dependencies = [
  "adt_jsonpath_exec",
  "adt_numeric",
  "adt_timestamp",
+ "adt_uuid",
  "adt_xml",
  "arrayfuncs",
  "arrayutils",

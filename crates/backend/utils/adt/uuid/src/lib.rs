@@ -235,27 +235,25 @@ pub fn uuid_in(source: &[u8], escontext: Option<&mut SoftErrorContext>) -> PgRes
     Ok(uuid)
 }
 
+#[inline]
 pub fn uuid_out_into(uuid: &PgUuid, buf: &mut [u8; UUID_OUT_LEN]) -> usize {
-    const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
-    // Const-offset group writes: the C loop's data-dependent cursor defeats
-    // bounds-check elision here (uuid_out lane measured 1.44x ns).
-    #[inline(always)]
-    fn put<const N: usize>(dst: &mut [u8], src: &[u8]) {
-        let dst: &mut [u8; N] = dst.try_into().unwrap();
-        for i in 0..N / 2 {
-            dst[2 * i] = HEX_CHARS[(src[i] >> 4) as usize];
-            dst[2 * i + 1] = HEX_CHARS[(src[i] & 0x0F) as usize];
-        }
+    let mut hex = [0u8; 2 * UUID_LEN];
+    for (h, b) in hex.chunks_exact_mut(2).zip(uuid) {
+        h[0] = b >> 4;
+        h[1] = b & 0x0F;
     }
-    put::<8>(&mut buf[0..8], &uuid[0..4]);
-    buf[8] = b'-';
-    put::<4>(&mut buf[9..13], &uuid[4..6]);
-    buf[13] = b'-';
-    put::<4>(&mut buf[14..18], &uuid[6..8]);
-    buf[18] = b'-';
-    put::<4>(&mut buf[19..23], &uuid[8..10]);
-    buf[23] = b'-';
-    put::<12>(&mut buf[24..36], &uuid[10..16]);
+    // every digit at once, no table: the loop becomes vector code
+    for h in &mut hex {
+        *h += b'0' + (b'a' - b'0' - 10) * (*h > 9) as u8;
+    }
+    buf[0..8].copy_from_slice(&hex[0..8]);
+    buf[9..13].copy_from_slice(&hex[8..12]);
+    buf[14..18].copy_from_slice(&hex[12..16]);
+    buf[19..23].copy_from_slice(&hex[16..20]);
+    buf[24..36].copy_from_slice(&hex[20..32]);
+    for i in [8, 13, 18, 23] {
+        buf[i] = b'-';
+    }
     UUID_OUT_LEN
 }
 

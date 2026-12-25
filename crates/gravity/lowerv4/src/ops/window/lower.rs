@@ -144,6 +144,15 @@ pub(crate) fn host(b: &mut FunctionBuilder<'_>, name: &str, params: &[Type], add
     b.declare_host_once(name, params, Some(Type::I64), addr, HostFlags { touches_memory: true, may_error: true, ..HostFlags::default() })
 }
 
+/// The object's `entries::Known` at `which` read for row `j`: its cell, `j`'s place in it, and whether it covers `j`.
+pub(crate) fn known(b: &mut FunctionBuilder<'_>, h: Value, which: usize, j: Value) -> (Value, Value, Value) {
+    let hp = b.conv(gravity_ir::ConvOp::IntToPtr, Type::Ptr, h);
+    let lo = b.load(Type::I64, hp, (which + abi::KNOWN_LO) as i32);
+    let n = b.load(Type::I64, hp, (which + abi::KNOWN_N) as i32);
+    let k = b.int_bin(IntBinOp::Sub, j, lo);
+    (hp, k, b.icmp(IntCond::Ult, k, n))
+}
+
 /// Leaves with the host's stashed error when `st` is below zero: through the row's raise block inside a row.
 pub(crate) fn raise_below_zero(b: &mut FunctionBuilder<'_>, env: &Env, row: Option<&RowVals>, st: Value) {
     let (bad, l_bad, l_ok) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]), b.create_block(&[]));
@@ -588,6 +597,12 @@ impl StepMech for WinStep<'_> {
             None => load_handle(b, env, self.h),
         };
         self.fill_cells(b, env, row, h);
+        if self.fill.is_empty() && self.runcond.is_empty() {
+            let l_ask = b.create_block(&[]);
+            let (_, _, known) = known(b, h, abi::WIN_EMITS, row.at);
+            b.cond_br(known, (l_have, &[]), (l_ask, &[]));
+            b.switch_to(l_ask);
+        }
         let f = host(b, "m10_win_row", &[Type::Ptr, Type::I64, Type::I64], gravity_abi::host_words!(abi::m10_win_row(ctx, h, j)));
         let st = b.call_host(f, &[env.ctx, h, row.at], Some(Type::I64)).expect("m10_win_row returns its status");
         raise_below_zero(b, env, Some(row), st);

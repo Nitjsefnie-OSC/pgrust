@@ -337,10 +337,10 @@ fn sign_ops() {
 
 #[test]
 fn int_conversions() {
-    assert_eq!(out(&int4_numeric(42)), "42");
-    assert_eq!(out(&int4_numeric(-2147483648)), "-2147483648");
-    assert_eq!(out(&int8_numeric(i64::MIN)), "-9223372036854775808");
-    assert_eq!(out(&int2_numeric(-32768)), "-32768");
+    assert_eq!(out(&int64_to_numeric(42)), "42");
+    assert_eq!(out(&int64_to_numeric(-2147483648)), "-2147483648");
+    assert_eq!(out(&int64_to_numeric(i64::MIN)), "-9223372036854775808");
+    assert_eq!(out(&int64_to_numeric(-32768)), "-32768");
     assert_eq!(numeric_int4(n("42.4").num()).unwrap(), 42);
     assert_eq!(numeric_int4(n("42.5").num()).unwrap(), 43);
     assert_eq!(numeric_int4(n("-42.5").num()).unwrap(), -43);

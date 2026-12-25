@@ -450,6 +450,14 @@ impl NumericImage {
         }
     }
 
+    /// A whole image's words, its varlena header among them.
+    pub(crate) fn from_words(words: &[u16]) -> NumericImage {
+        let mut out = NumericImage::empty();
+        out.words.clear();
+        out.words.extend_from_slice(words);
+        out
+    }
+
     // Callers write every payload word; only the varlena header is set here.
     // Retained capacity is reused (rule 7) — the engine's fc layer holds one
     // image per resolved call site, C pallocs per call.

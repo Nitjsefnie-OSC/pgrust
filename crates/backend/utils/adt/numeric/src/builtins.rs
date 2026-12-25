@@ -347,15 +347,15 @@ unsafe fn num_arg_detoasted(fcinfo: &Fcinfo, i: usize) -> PgResult<Datum> {
 }
 
 pub fn fc_int2_numeric(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    img_result(fcinfo, &crate::int2_numeric(fcinfo.arg_i16(0)))
+    img_result(fcinfo, &crate::int64_to_numeric(fcinfo.arg_i16(0) as i64))
 }
 
 pub fn fc_int4_numeric(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    img_result(fcinfo, &crate::int4_numeric(fcinfo.arg_i32(0)))
+    img_result(fcinfo, &crate::int64_to_numeric(fcinfo.arg_i32(0) as i64))
 }
 
 pub fn fc_int8_numeric(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    img_result(fcinfo, &crate::int8_numeric(fcinfo.arg_i64(0)))
+    img_result(fcinfo, &crate::int64_to_numeric(fcinfo.arg_i64(0)))
 }
 
 pub fn fc_float4_numeric(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {

@@ -5,7 +5,7 @@
 use crate::var::{make_result_into, NumericImage, VarView};
 use crate::{
     numeric_can_be_short, select_div_scale, NumericDigit, DEC_DIGITS, NBASE, NUMERIC_DSCALE_MAX,
-    NUMERIC_NEG, NUMERIC_POS,
+    NUMERIC_NEG, NUMERIC_POS, NUMERIC_SHORT, NUMERIC_SHORT_SIGN_MASK,
 };
 
 const E16: u128 = 10_000_000_000_000_000;
@@ -65,8 +65,48 @@ fn put(out: &mut NumericImage, neg: bool, mag: u128, exp: i32, dscale: i32) -> b
     make_result_into(VarView { ndigits: digits.len() as i32, weight, sign, dscale, digits }, out)
 }
 
-pub(crate) fn int(val: i64, out: &mut NumericImage) {
-    put(out, val < 0, val.unsigned_abs() as u128, 0, 0);
+/// An integer's image, always the short form, in place.
+pub struct IntImage {
+    words: [u16; 8],
+    n: usize,
+}
+
+impl IntImage {
+    pub(crate) fn words(&self) -> &[u16] {
+        &self.words[..self.n]
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        let w = self.words();
+        // SAFETY: the words' own bytes
+        unsafe { core::slice::from_raw_parts(w.as_ptr().cast::<u8>(), 2 * w.len()) }
+    }
+}
+
+#[inline]
+pub fn int_image(val: i64) -> IntImage {
+    let mut buf = [0u16; 8];
+    let mut rest = val.unsigned_abs();
+    // the digits, lowest first, without the zeros below them
+    let (mut digits, mut n, mut len) = ([0u16; 5], 0, 0);
+    while rest != 0 {
+        let d = (rest % NBASE as u64) as u16;
+        rest /= NBASE as u64;
+        if n > 0 || d != 0 {
+            digits[n] = d;
+            n += 1;
+        }
+        len += 1;
+    }
+    let bytes = (((6 + 2 * n) as u32) << 2).to_ne_bytes();
+    buf[0] = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    buf[1] = u16::from_ne_bytes([bytes[2], bytes[3]]);
+    buf[2] = if val < 0 { NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK } else { NUMERIC_SHORT } | (len as u16).saturating_sub(1);
+    for i in 0..n {
+        buf[3 + i] = digits[n - 1 - i];
+    }
+    IntImage { words: buf, n: 3 + n }
 }
 
 /// `val` times 10 to the -`scale` at display scale `dscale`, which no digit of it lies past; `None`: past the format or
@@ -175,10 +215,9 @@ mod tests {
             r.dscale = dscale;
             assert!(scaled_image(v, scale, dscale) == Some(image(&r)), "{v} at {scale}");
         }
-        for v in [0, 1, -1, 9999, 10_000, -10_000, 120_000_000, i64::MAX, i64::MIN] {
-            let mut out = NumericImage::empty();
-            int(v, &mut out);
-            assert!(out == image(&crate::var::int64_to_var(v)), "{v}");
+        let near = |v: i64| [v, -v, v - 1, 1 - v, v + 1];
+        for v in (0..19).flat_map(|p| near(10i64.pow(p))).chain([0, 120_000_000, 100_010_000, i64::MAX, i64::MIN]).chain((0..10_000).map(|i| (next() >> (i % 64)) as i64)) {
+            assert!(crate::int64_to_numeric(v) == image(&crate::var::int64_to_var(v)), "{v}");
         }
     }
 }

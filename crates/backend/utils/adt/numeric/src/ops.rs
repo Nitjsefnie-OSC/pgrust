@@ -1,6 +1,7 @@
 use types_error::{ereturn, PgError, PgResult, SoftErrorContext, ERRCODE_FEATURE_NOT_SUPPORTED};
 
 use crate::arith::{add_var, cmp_var, cmp_var_common, div_var, mul_var, select_div_scale, sub_var};
+use crate::short::{int_image, IntImage};
 use crate::var::{
     int64_to_var, make_result, make_result_into, make_result_opt_error, set_var_from_int64,
     var_to_int32, var_to_int64, NumericImage, NumericVar, CONST_ONE, CONST_ZERO,
@@ -664,21 +665,19 @@ fn out_of_range(target: &str) -> PgError {
 }
 
 pub fn int64_to_numeric(val: i64) -> NumericImage {
-    let mut out = NumericImage::empty();
-    crate::short::int(val, &mut out);
-    out
+    NumericImage::from_words(crate::int_image(val).words())
 }
 
-pub fn int4_numeric(val: i32) -> NumericImage {
-    int64_to_numeric(val as i64)
+pub fn int4_numeric(val: i32) -> IntImage {
+    int_image(val as i64)
 }
 
-pub fn int8_numeric(val: i64) -> NumericImage {
-    int64_to_numeric(val)
+pub fn int8_numeric(val: i64) -> IntImage {
+    int_image(val)
 }
 
-pub fn int2_numeric(val: i16) -> NumericImage {
-    int64_to_numeric(val as i64)
+pub fn int2_numeric(val: i16) -> IntImage {
+    int_image(val as i64)
 }
 
 pub fn numeric_int4(num: Num<'_>) -> PgResult<i32> {

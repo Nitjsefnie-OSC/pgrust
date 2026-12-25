@@ -902,7 +902,7 @@ impl<'a, 'x, 'mcx: 'a> ExecCtx<'a, 'x, 'mcx> {
                         );
                     }
                 }
-                let img = adt_numeric::int8_numeric(val);
+                let img = adt_numeric::int64_to_numeric(val);
                 let v = JbV::Numeric(leak_numeric(self.mcx, &img)?);
                 res = self.execute_next_item(Some(jsp), None, &v, found)?;
             }
@@ -1092,7 +1092,7 @@ impl<'a, 'x, 'mcx: 'a> ExecCtx<'a, 'x, 'mcx> {
                         );
                     }
                 }
-                let img = adt_numeric::int4_numeric(val);
+                let img = adt_numeric::int64_to_numeric(val as i64);
                 let v = JbV::Numeric(leak_numeric(self.mcx, &img)?);
                 res = self.execute_next_item(Some(jsp), None, &v, found)?;
             }
@@ -2659,11 +2659,11 @@ fn json_item_from_datum<'mcx>(
             Ok(JbV::Numeric(leak_numeric(mcx, &img)?))
         }
         INT4OID => {
-            let img = adt_numeric::int4_numeric(val.as_i32());
+            let img = adt_numeric::int64_to_numeric(val.as_i32() as i64);
             Ok(JbV::Numeric(leak_numeric(mcx, &img)?))
         }
         INT8OID => {
-            let img = adt_numeric::int8_numeric(val.as_i64());
+            let img = adt_numeric::int64_to_numeric(val.as_i64());
             Ok(JbV::Numeric(leak_numeric(mcx, &img)?))
         }
         FLOAT4OID => {

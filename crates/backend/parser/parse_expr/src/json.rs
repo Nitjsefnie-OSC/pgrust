@@ -524,7 +524,8 @@ fn makeJsonConstructorExpr<'mcx>(
     absent_on_null: bool,
     location: ParseLoc,
 ) -> PgResult<Node<'mcx>> {
-    // CaseTestExpr placeholder carries the pre-coercion json[b] value.
+    // CaseTestExpr placeholder carries the pre-coercion json[b] value; JSON_SERIALIZE's is its argument as it is
+    // (PostgreSQL ebe2505).
     let placeholder = match fexpr {
         Some(f) => Node::mk(
             mcx,
@@ -537,7 +538,9 @@ fn makeJsonConstructorExpr<'mcx>(
         None => Node::mk(
             mcx,
             CaseTestExpr {
-                typeId: if returning.format.expect("format").format_type
+                typeId: if matches!(ctor_type, JsonConstructorType::JSCTOR_JSON_SERIALIZE) {
+                    expr_type(args.nth(0))
+                } else if returning.format.expect("format").format_type
                     == JsonFormatType::JS_FORMAT_JSONB
                 {
                     JSONBOID

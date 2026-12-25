@@ -4766,46 +4766,37 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
         .seal_ref(),
     );
 
-    // A non-empty targetList here is a trigger-updatable view target: its
-    // wholerow Var (over the expanded view) is nullable when the target is on
-    // the join's inner side (C prepjointree.c:304-315).
-    if !parse.targetList.is_nil()
-        && matches!(jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL)
-    {
-        let copy = copyfuncs::copy_object(
-            mcx,
-            Node::mk_list(mcx, parse.targetList.clone_in(mcx)?)?,
-        )?;
-        add_source_nulling(mcx, copy, &types_nodes::Bitmapset::make_singleton(mcx, parse.mergeTargetRelation)?, joinrti)?;
-        parse.targetList = copy.as_list().expect("List").clone_in(mcx)?;
-    }
-
-    // With the source on the join's nullable side, its Vars above the join —
-    // in the retained join condition, the actions, and RETURNING — carry the
-    // join's nulling bit; the copies leave the in-join condition untouched
-    // (C prepjointree.c:325-357).
+    // The relations the join can null: with a source that is a join, those below it too; the target only as a
+    // trigger-updatable view, whose rows are read from the expanded view, a table's come from ModifyTable (C
+    // prepjointree.c; PostgreSQL b9a7d9b, a7373be, 5d3b55b).
+    let mut nullable = types_nodes::Bitmapset::empty();
     if matches!(jointype, JoinType::JOIN_LEFT | JoinType::JOIN_FULL) {
-        // a source that is a join: Vars of the relations below it too (PostgreSQL b9a7d9b)
-        let mut sourcerelids = types_nodes::Bitmapset::empty();
-        get_relids_in_jointree(mcx, source, &mut sourcerelids)?;
-        let null_source = |node: Node<'mcx>| -> PgResult<Node<'mcx>> {
-            let copy = copyfuncs::copy_object(mcx, node)?;
-            add_source_nulling(mcx, copy, &sourcerelids, joinrti)?;
-            Ok(copy)
-        };
-        if let Some(jc) = parse.mergeJoinCondition {
-            parse.mergeJoinCondition = Some(null_source(jc)?);
+        get_relids_in_jointree(mcx, source, &mut nullable)?;
+    }
+    if matches!(jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL)
+        && parse.mergeTargetRelation != parse.resultRelation
+    {
+        nullable.add_member(mcx, parse.mergeTargetRelation)?;
+    }
+    let null_vars = |node: Node<'mcx>| -> PgResult<Node<'mcx>> {
+        let copy = copyfuncs::copy_object(mcx, node)?;
+        add_source_nulling(mcx, copy, &nullable, joinrti)?;
+        Ok(copy)
+    };
+    let null_list = |l: &NodeList<'mcx>| -> PgResult<NodeList<'mcx>> {
+        if l.is_nil() {
+            return Ok(NodeList::nil());
         }
+        null_vars(Node::mk_list(mcx, l.clone_in(mcx)?)?)?.as_list().expect("List").clone_in(mcx)
+    };
+    // Their Vars above the join carry its nulling bit: the targetlist (empty but for a trigger-updatable view's
+    // whole-row Var), the actions and RETURNING.
+    if !nullable.is_empty() {
+        parse.targetList = null_list(&parse.targetList)?;
         for action_node in &parse.mergeActionList {
             let action = action_node.as_merge_action().expect("mergeActionList cell");
-            let new_qual = match action.qual {
-                None => None,
-                Some(q) => Some(null_source(q)?),
-            };
-            let new_tlist = null_source(Node::mk_list(mcx, action.targetList.clone_in(mcx)?)?)?
-                .as_list()
-                .expect("List")
-                .clone_in(mcx)?;
+            let new_qual = action.qual.map(null_vars).transpose()?;
+            let new_tlist = null_list(&action.targetList)?;
             // SAFETY: parse tree is planner-owned; no derived refs live.
             unsafe {
                 action_node.with_mut::<types_nodes::primnodes::MergeAction, _>(|a| {
@@ -4815,13 +4806,7 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
             }
             .expect("MergeAction");
         }
-        if !parse.returningList.is_nil() {
-            parse.returningList =
-                null_source(Node::mk_list(mcx, parse.returningList.clone_in(mcx)?)?)?
-                    .as_list()
-                    .expect("List")
-                    .clone_in(mcx)?;
-        }
+        parse.returningList = null_list(&parse.returningList)?;
     }
 
     if by_source {
@@ -4837,9 +4822,8 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
             .nth(sourcerti as usize - 1)
             .as_range_tbl_entry()
             .expect("rtable cell");
-        let mut wrv =
+        let wrv =
             nodes_core::makefuncs::make_whole_row_var(mcx, srte, sourcerti as u32, 0, false)?;
-        wrv.varnullingrels.add_member(mcx, joinrti)?;
         let ntest = Node::mk(
             mcx,
             types_nodes::primnodes::NullTest {
@@ -4849,7 +4833,8 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
                 location: -1,
             },
         )?;
-        parse.mergeJoinCondition = Some(match parse.mergeJoinCondition {
+        // A copy with the nulling bit, for use above the join; the condition inside it stays as it is.
+        parse.mergeJoinCondition = Some(null_vars(match parse.mergeJoinCondition {
             None => ntest,
             Some(jc) => Node::mk(
                 mcx,
@@ -4864,7 +4849,7 @@ pub fn transform_MERGE_to_join<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) ->
                     location: -1,
                 },
             )?,
-        });
+        })?);
     } else {
         // Without BY SOURCE actions the executor never rechecks the join
         // condition (C drops it).
@@ -5317,12 +5302,14 @@ fn replace_vars_in_jointree_expand<'mcx>(
             let j = node.as_join_expr().expect("JoinExpr");
             let larg = replace_vars_in_jointree_expand(mcx, rtable, j.larg, varno, tlist, phc)?;
             let rarg = replace_vars_in_jointree_expand(mcx, rtable, j.rarg, varno, tlist, phc)?;
-            // No REPLACE_WRAP_VARFREE here: expand_virtual_generated_columns
-            // applies pullup_replace_vars through the generic query mutator
-            // (prepjointree.c:1083), not replace_vars_in_jointree, so a
-            // var-free generation expression in a FULL-join qual stays bare
-            // (and C then rejects the join as non-mergeable, 0A000).
+            // A var-free generation expression in a FULL JOIN's qual is wrapped, or the clause names one side alone and
+            // no merge or hash join can be made (PostgreSQL f2e284f).
+            let save_wrap = phc.wrap_option.get();
+            if j.jointype == types_nodes::JoinType::JOIN_FULL {
+                phc.wrap_option.set(WRAP_VARFREE);
+            }
             let quals = replace_opt(mcx, j.quals, varno, tlist, false, Some(phc))?;
+            phc.wrap_option.set(save_wrap);
             Node::mk(
                 mcx,
                 types_nodes::JoinExpr {

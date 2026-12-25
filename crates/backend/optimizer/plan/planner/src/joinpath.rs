@@ -1128,8 +1128,8 @@ fn get_memoize_path<'mcx>(
         let serials = {
             if run.root.path(inner_path).base().param_info.is_none() {
                 return Ok(None);
-            };
-            crate::relnode::relids_copy(run.mcx, &pi.ppi_serials)
+            }
+            crate::pathnode::get_param_path_clause_serials(run, inner_path)
         };
         for &rid in restrictlist {
             if !crate::relnode::relids_is_member(run.root.rinfo(rid).rinfo_serial, &serials) {

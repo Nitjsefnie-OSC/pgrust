@@ -1331,6 +1331,22 @@ pub fn get_param_path_clause_serials<'mcx>(
         PathNode::HashPath(p) => Some(&p.jpath),
         _ => None,
     };
+    // A path that only wraps another enforces no clause of its own, and its copy of a join's or an Append's
+    // ParamPathInfo does not say what they enforce.
+    let wrapped = match node {
+        PathNode::MaterialPath(p) => p.subpath,
+        PathNode::MemoizePath(p) => p.subpath,
+        PathNode::ProjectionPath(p) => p.subpath,
+        PathNode::SortPath(p) => p.subpath,
+        PathNode::IncrementalSortPath(p) => p.spath.subpath,
+        PathNode::UniquePath(p) => p.subpath,
+        PathNode::AggPath(p) => p.subpath,
+        PathNode::GroupingSetsPath(p) => p.subpath,
+        _ => None,
+    };
+    if let Some(sub) = wrapped {
+        return get_param_path_clause_serials(run, sub);
+    }
     if let Some(jpath) = jpath {
         let outer = jpath.outerjoinpath.expect("join path has an outer input");
         let inner = jpath.innerjoinpath.expect("join path has an inner input");
@@ -3415,13 +3431,15 @@ pub fn create_append_path<'mcx>(
     }));
     match single {
         // A single child whose parallel awareness matches makes the Append a
-        // no-op that setrefs removes: inherit its size, cost and pathkeys.
+        // no-op that setrefs removes: inherit its size, cost, disabled
+        // nodes and pathkeys.
         Some(child_id) => {
-            let (c_aware, c_rows, c_startup, c_total, c_keys) = {
+            let (c_aware, c_rows, c_disabled, c_startup, c_total, c_keys) = {
                 let c = run.root.path(child_id).base();
                 (
                     c.parallel_aware,
                     c.rows,
+                    c.disabled_nodes,
                     c.startup_cost,
                     c.total_cost,
                     types_pathnodes::relids::pgvec_clone_shallow(run.mcx, &c.pathkeys),
@@ -3430,6 +3448,7 @@ pub fn create_append_path<'mcx>(
             if c_aware == parallel_aware {
                 let p = run.root.path_mut(id).base_mut();
                 p.rows = c_rows;
+                p.disabled_nodes = c_disabled;
                 p.startup_cost = c_startup;
                 p.total_cost = c_total;
             } else {

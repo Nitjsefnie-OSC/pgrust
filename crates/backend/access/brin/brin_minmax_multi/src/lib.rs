@@ -312,6 +312,8 @@ pub fn brin_minmax_multi_union(
     }
 
     col_a.bv_values[0] = brin_range_serialize(mcx, &mut ranges_a)?;
+    // the expanded ranges lack what `b` brought: brin_form_tuple would serialize them over the merged value
+    col_a.bv_mem_value = None;
     Ok(())
 }
 

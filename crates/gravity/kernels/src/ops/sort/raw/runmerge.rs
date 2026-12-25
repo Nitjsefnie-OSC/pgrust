@@ -199,7 +199,7 @@ unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16,
     core::ptr::write_bytes(own, 0, fixed);
     let m = &mut *(own as *mut RunMerge);
     let vo = var.unwrap_or(0).to_le_bytes();
-    *m = RunMerge { nruns: nruns as u32, rec: rec as u32, buf: buf as u32, heap_len: 0, emitted: 0, _pad: [nkey as u8, (nkey != 0 || own_protocol) as u8, var.is_some() as u8, vo[0], vo[1], (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, _pad2: [0; 2], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
+    *m = RunMerge { nruns: nruns as u32, rec: rec as u32, buf: buf as u32, heap_len: 0, emitted: 0, _pad: [nkey as u8, (nkey != 0 || own_protocol) as u8, var.is_some() as u8, vo[0], vo[1], (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, based: 0, _pad2: [0; 1], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
     let curs = own.add(hdr) as *mut RunCur;
     let tree = own.add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
     for r in 0..nruns {
@@ -382,6 +382,9 @@ unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) ->
         // handle | offset (32 bits) | cap (16 bits): a fill reads at most 64 kB, the loop tops the buffer up
         let cap = (c.cap - c.len).min(0xffff) as i64;
         let n = if c.big == 0 {
+            if m.based != 0 && spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
+                return Err(ERROR);
+            }
             spill(ctx, SPILL_RUN_FILL, c.handle as i64 | ((c.off + c.len as i64) << 16) | (cap << 48))
         } else {
             fill_big(ctx, own, c, cap)

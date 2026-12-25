@@ -89,3 +89,30 @@ fn a_spilled_sort_feeding_a_fold_merges_in_its_consumed_region() {
         assert!(region[SORTRUN_HDR / 8..].iter().any(|&w| w != 0));
     }
 }
+
+/// A merge declares where its fills land when it fills, not at every row, and declares it again after another reader's
+/// fills were based elsewhere between two of its rows.
+#[test]
+fn a_consumed_merge_bases_its_fills_and_not_its_rows() {
+    let mut rig = Rig::new(programs::par_sort_with(Oids::T_A, 64, 0, &[1, 2]), vec![]);
+    unsafe {
+        produce(&mut rig, 50);
+        let ctx = rig.ctx();
+        let mut region = vec![0u64; 1 << 7]; // alloc: Cold
+        HashAgg::arm(region.as_mut_ptr() as *mut u8, (region.len() * 8) as u32);
+        let (mut fold, mut other) = (vec![0u64; 1 << 12], vec![0u64; 1 << 12]); // alloc: Cold
+        consume(&mut rig, region.as_mut_ptr() as *mut u8, &mut fold);
+        assert_eq!(sort_begin_at(ctx, SORT_TBL.as_ptr(), 0, 3), SORT_MODE_MERGE);
+        let (opened, based) = (rig.host.run_ops.1, rig.host.base_ops);
+        for i in 0..100 {
+            rig.host.fill_base = other.as_mut_ptr() as *mut u8;
+            let p = sort_next_at(ctx, SORT_TBL.as_ptr(), SORT_MODE_MERGE as u64, i, 0, 3);
+            assert!(!p.is_null() && p as i64 >= 0);
+            assert_eq!(*(p as *const u64).add(2), i);
+        }
+        let fills = rig.host.run_ops.1 - opened;
+        assert!(fills >= 6 && fills < 50, "{fills} fills: buffers of a few rows");
+        assert_eq!(rig.host.base_ops - based, fills);
+        assert!(fold.iter().chain(&other).all(|&w| w == 0), "every fill in the merge's own region");
+    }
+}

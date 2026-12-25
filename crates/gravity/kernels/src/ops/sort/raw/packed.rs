@@ -164,25 +164,67 @@ fn shared(x: &[u8], y: &[u8]) -> usize {
 /// From this many words on a radix digit takes 11 bits, below it 8 (its counts cost more than the pass it saves).
 const WIDE_ROWS: usize = 1 << 14;
 
-/// `a`'s words ascending, `bits` key bits above their indexes: as they stand (rows that came ordered), by an LSD radix
-/// where its passes are fewer than half the compares' depth, else by std's sort (polled past `SORT_RUN` words).
+/// A group of words equal in their leading digits is put right by insertion up to this many, sorted anew past it.
+const GROUP: usize = 20;
+
+/// `a`'s words ascending, `bits` key bits above their indexes: as they stand (rows that came ordered); by their two leading
+/// digits where those tell most of them apart (`spread`), each group that ties in them by what is below; by an LSD radix
+/// where its passes are fewer than half the compares' depth; else by std's sort (polled past `SORT_RUN` words).
 fn order_words(a: &mut [u128], b: &mut [u128], bits: u32, poll: &mut Poll<'_>) -> Result<(), Stopped> {
     if a.is_sorted() {
         return Ok(());
     }
     let digit = if a.len() < WIDE_ROWS { 8 } else { 11 };
+    if a.len() >= RADIX_ROWS && bits > 3 * digit && spread(a, INDEX + bits - 2 * digit) {
+        let lo = bits - 2 * digit;
+        radix_by(digit, a, b, lo, bits, poll)?;
+        for t in a.chunk_by_mut(|x, y| x >> (INDEX + lo) == y >> (INDEX + lo)).filter(|t| t.len() > 1) {
+            if t.len() <= GROUP {
+                insertion(t);
+            } else {
+                order_words(t, &mut b[..spare(t.len())], lo, poll)?;
+            }
+        }
+        return Ok(());
+    }
     if a.len() < RADIX_ROWS || 2 * bits.div_ceil(digit) > a.len().ilog2() {
         return sort_by(poll, a, b, |x, y| x.cmp(y));
     }
-    if digit == 8 { radix::<8, 256>(a, b, bits, poll) } else { radix::<11, 2048>(a, b, bits, poll) }
+    radix_by(digit, a, b, 0, bits, poll)
 }
 
-/// The digits' counts of one pass over the words, then a pass a digit from the lowest on, `D` bits (`N` values) each.
-fn radix<const D: u32, const N: usize>(a: &mut [u128], b: &mut [u128], bits: u32, poll: &mut Poll<'_>) -> Result<(), Stopped> {
+/// Whether the words' bits from `from` on tell them apart: of 256 words at even distances at most 4 share them with
+/// another, so the groups that do are small (words of 8,000 values or fewer would show 4 pairs).
+fn spread(a: &[u128], from: u32) -> bool {
+    let mut w = [0u32; RADIX_ROWS];
+    let step = a.len() / w.len();
+    w.iter_mut().zip(a.iter().step_by(step)).for_each(|(w, x)| *w = (x >> from) as u32);
+    w.sort_unstable();
+    w.windows(2).filter(|w| w[0] == w[1]).count() <= 4
+}
+
+fn insertion(t: &mut [u128]) {
+    for i in 1..t.len() {
+        let (x, mut j) = (t[i], i);
+        while j > 0 && t[j - 1] > x {
+            t[j] = t[j - 1];
+            j -= 1;
+        }
+        t[j] = x;
+    }
+}
+
+fn radix_by(digit: u32, a: &mut [u128], b: &mut [u128], lo: u32, hi: u32, poll: &mut Poll<'_>) -> Result<(), Stopped> {
+    if digit == 8 { radix::<8, 256>(a, b, lo, hi, poll) } else { radix::<11, 2048>(a, b, lo, hi, poll) }
+}
+
+/// The digits' counts of one pass over the words, then a pass a digit from the lowest on, `D` bits (`N` values) each: the
+/// words in the order of key bits `lo..hi`, equal ones as they came.
+fn radix<const D: u32, const N: usize>(a: &mut [u128], b: &mut [u128], lo: u32, hi: u32, poll: &mut Poll<'_>) -> Result<(), Stopped> {
     const PASSES: usize = KEY.div_ceil(8) as usize;
-    let passes = bits.div_ceil(D) as usize;
+    let passes = (hi - lo).div_ceil(D) as usize;
     let mut at = [[0u32; N]; PASSES];
-    let digit = |x: u128, p: usize| (x >> (INDEX + p as u32 * D)) as usize & (N - 1);
+    let digit = |x: u128, p: usize| (x >> (INDEX + lo + p as u32 * D)) as usize & (N - 1);
     for part in a.chunks(SORT_RUN) {
         poll.tick()?;
         for &x in part {
@@ -344,6 +386,42 @@ mod tests {
             want.sort();
             want.sort_by(|&x, &y| unsafe { rc.cmp(base.add(x as usize * rb), base.add(y as usize * rb)) });
             assert!(got == want, "round {round}, {n} rows: the row compare");
+        }
+    }
+
+    /// Words by their leading digits, the ties behind: random ones, few values in front of random bits, values that share
+    /// their leading digits in groups of every size, and one far value that hides groups the sample cannot see.
+    #[test]
+    fn words_order_by_their_leading_digits_first() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let never = || false;
+        for n in [256usize, 300, 5000, 16_384, 60_000] {
+            for (kind, bits) in [(0, 64u32), (1, 96), (2, 60), (3, 60), (4, 37), (5, 64)] {
+                let mut a: Vec<u128> = (0..n)
+                    .map(|i| {
+                        let r = rnd() as u128;
+                        let key = match kind {
+                            0 => r,
+                            1 => r << 32 | (rnd() >> 32) as u128,
+                            2 => (r % 7) << 50 | (rnd() >> 14) as u128,
+                            3 => (r % (n as u128 / 30 + 1)).wrapping_mul(0x1f_3a5b_7c91) % (1 << 40) << 20 | (rnd() % 5) as u128,
+                            4 => (r % 60_000) << 20 | (rnd() % 3000) as u128,
+                            _ => if i % 50 == 1 { 7 << 60 | (rnd() >> 8) as u128 } else { r },
+                        };
+                        (key & (u128::MAX >> (128 - bits))) << INDEX | i as u128
+                    })
+                    .collect();
+                let (mut want, mut b) = (a.clone(), vec![0u128; spare(n)]);
+                want.sort();
+                assert_eq!(order_words(&mut a, &mut b, bits, &mut Poll::new(&never)), Ok(()));
+                assert!(a == want, "{n} words of kind {kind}");
+            }
         }
     }
 

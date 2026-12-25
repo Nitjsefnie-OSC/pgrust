@@ -1000,3 +1000,14 @@ fn a_second_claim_sees_none_of_the_first_claims_entries() {
     .join()
     .unwrap();
 }
+
+// CVE-2026-116306
+#[test]
+fn a_field_store_of_another_type_is_refused() {
+    install();
+    assert!(check_field_store_type(COMPOSITE_OID, 1, INT4OID, INT4OID).is_ok());
+    let err = check_field_store_type(InvalidOid, 1, InvalidOid, 424242).unwrap_err();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_DATATYPE_MISMATCH);
+    assert_eq!(err.message(), "attribute 1 of type 0 has wrong type");
+    assert_eq!(err.detail(), Some("Attribute has type 0, but query expects 424242."));
+}

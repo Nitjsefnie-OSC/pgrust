@@ -3543,6 +3543,19 @@ fn alloc_state<'mcx, T>(mcx: Mcx<'mcx>, v: T) -> PgResult<NonNull<T>> {
     Ok(p)
 }
 
+// A step's own descriptor, in the plan mcx.
+fn alloc_tupdesc<'mcx>(mcx: Mcx<'mcx>, desc: TupleDescData<'mcx>) -> PgResult<NonNull<TupleDescData<'static>>> {
+    let layout = core::alloc::Layout::new::<TupleDescData<'static>>();
+    let p: NonNull<TupleDescData<'static>> =
+        mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?.cast();
+    // SAFETY: fresh allocation of the exact layout; the plan mcx outlives
+    // every eval of the step, so the 'static restamp never escapes it.
+    unsafe {
+        p.write(core::mem::transmute::<TupleDescData<'mcx>, TupleDescData<'static>>(desc));
+    }
+    Ok(p)
+}
+
 // The state's resmcx field is the first-arm target of arm_result_mcx.
 fn register_alloc_state<'mcx, T>(
     state: &mut ExprState<'mcx>,
@@ -4090,8 +4103,8 @@ fn assgn_needs_old(expr: Node<'_>) -> bool {
 }
 
 // C ExecInitExprRec T_FieldStore (EEOP_FIELDSTORE_DEFORM + per-field
-// subexpressions + EEOP_FIELDSTORE_FORM); the blessed tupdesc is
-// compile-resolved (C: rowcache on first eval).
+// subexpressions + EEOP_FIELDSTORE_FORM) over the compile's copy of the
+// rowtype's descriptor.
 fn init_field_store<'mcx>(
     node: Node<'mcx>,
     state: &mut ExprState<'mcx>,
@@ -4104,6 +4117,7 @@ fn init_field_store<'mcx>(
     let fstore = node.as_field_store().unwrap();
     let desc = ::typcache::lookup_rowtype_tupdesc_copy(mcx, fstore.resulttype, -1)?;
     let ncolumns = desc.natts;
+    let tupdesc = alloc_tupdesc(mcx, desc)?;
     let columns: NonNull<::datum::NullableDatum> = alloc_array(mcx, ncolumns as usize)?;
 
     let frame_ix = state.frames.len() as u32;
@@ -4114,14 +4128,7 @@ fn init_field_store<'mcx>(
         .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
     state.frames.push(frame);
 
-    let fs = crate::steps::FieldStoreState {
-        resulttype: fstore.resulttype,
-        ncolumns: ncolumns as u16,
-        columns,
-        cached: None,
-        tupdesc_id: 0,
-    };
-    let fsp = alloc_state(mcx, fs)?;
+    let fsp = alloc_state(mcx, crate::steps::FieldStoreState { tupdesc, columns })?;
 
     init_expr_rec(fstore.arg, state, mcx, out, agg, params, sub)?;
     push_step(
@@ -4141,6 +4148,9 @@ fn init_field_store<'mcx>(
             ))
             .into());
         }
+        // SAFETY: written above; fieldnum was checked against natts.
+        let atttype = unsafe { tupdesc.as_ref() }.attr((fieldnum - 1) as usize).atttypid;
+        ::typcache::check_field_store_type(fstore.resulttype, fieldnum, atttype, expr_type(e))?;
         // The old field value passes down via the CaseTestExpr mechanism
         // (C innermost_caseval); the column slot doubles as caseval source
         // and result address, safe because DEFORM/FORM evaluate arg first.
@@ -4380,19 +4390,7 @@ fn init_row_expr<'mcx>(
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
     }
 
-    let desc_layout = core::alloc::Layout::new::<TupleDescData<'static>>();
-    let desc_ptr: NonNull<TupleDescData<'static>> = mcx
-        .allocate(desc_layout)
-        .map_err(|_| mcx.oom(desc_layout.size()))?
-        .cast();
-    // SAFETY: fresh allocation of the exact layout; the plan mcx outlives
-    // every eval of this step, so the 'static restamp never escapes it.
-    unsafe {
-        desc_ptr.as_ptr().write(core::mem::transmute::<
-            TupleDescData<'mcx>,
-            TupleDescData<'static>,
-        >(desc));
-    }
+    let desc_ptr = alloc_tupdesc(mcx, desc)?;
 
     Ok(Step::RowExprStep {
         elems,

@@ -3378,26 +3378,6 @@ fn convert_rowtype_tupdesc(
 // the deformed column datums stay live through FIELDSTORE_FORM.
 #[inline(never)]
 #[cold]
-// get_cached_rowtype (execUtils.c) for the FieldStore rowcache: the typcache
-// descriptor, re-fetched when its tupDesc_identifier changed.
-fn field_store_tupdesc(
-    st: &mut crate::steps::FieldStoreState,
-) -> PgResult<&::types_tuple::TupleDescData<'static>> {
-    let e = ::typcache::lookup_type_cache(st.resulttype, ::typcache::TYPECACHE_TUPDESC)?;
-    if st.cached.is_none() || st.tupdesc_id != e.tupdesc_identifier() {
-        let Some(td) = e.tupdesc() else {
-            let name = format_type::format_type_be(st.resulttype)
-                .unwrap_or_else(|_| format!("{}", st.resulttype));
-            return Err(::types_error::PgError::error(format!("type {name} is not composite"))
-                .with_sqlstate(::types_error::ERRCODE_WRONG_OBJECT_TYPE)
-                .into());
-        };
-        st.tupdesc_id = e.tupdesc_identifier();
-        st.cached = Some(core::mem::ManuallyDrop::new(td));
-    }
-    Ok(st.cached.as_deref().map(|rc| &**rc).expect("refreshed above"))
-}
-
 fn eval_field_store_deform(
     frames: &mut [crate::steps::FuncFrame<'_>],
     st: &mut crate::steps::FieldStoreState,
@@ -3405,8 +3385,10 @@ fn eval_field_store_deform(
     r: NullableDatum,
 ) -> PgResult<()> {
     use ::types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
-    let n = st.ncolumns as usize;
-    // SAFETY: compile-allocated workspace of ncolumns slots, sole live access.
+    // SAFETY: the compile's descriptor, live for the plan.
+    let desc = unsafe { st.tupdesc.as_ref() };
+    let n = desc.natts as usize;
+    // SAFETY: compile-allocated workspace of natts slots, sole live access.
     let columns = unsafe { core::slice::from_raw_parts_mut(st.columns.as_ptr(), n) };
     if r.isnull {
         for c in columns {
@@ -3437,15 +3419,6 @@ fn eval_field_store_deform(
             ::types_core::InvalidOid,
         )
     };
-    let desc = field_store_tupdesc(st)?;
-    if desc.natts as usize > n {
-        return Err(::types_error::PgError::error(format!(
-            "too many columns in composite type {}",
-            st.resulttype
-        ))
-        .with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR)
-        .into());
-    }
     let mut values: ::mcx::PgVec<'_, Datum> = ::mcx::vec_with_capacity_in(mcx, n)?;
     let mut nulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, n)?;
     values.resize(n, Datum::null());
@@ -3473,7 +3446,9 @@ fn eval_field_store_form(
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
-    let n = st.ncolumns as usize;
+    // SAFETY: the compile's descriptor, live for the plan.
+    let desc = unsafe { st.tupdesc.as_ref() };
+    let n = desc.natts as usize;
     // SAFETY: workspace written by DEFORM + the per-field steps just executed.
     let src = unsafe { core::slice::from_raw_parts(st.columns.as_ptr(), n) };
     let mut values: ::mcx::PgVec<'_, Datum> = ::mcx::vec_with_capacity_in(mcx, n)?;
@@ -3482,7 +3457,6 @@ fn eval_field_store_form(
         values.push(nd.value);
         nulls.push(nd.isnull);
     }
-    let desc = field_store_tupdesc(st)?;
     let tuple = ::heaptuple::heap_form_tuple(mcx, desc, &values, &nulls)?;
     if tuple.has_external() {
         return ::detoast_seams::toast_flatten_tuple_to_datum::call(mcx, &tuple, desc);

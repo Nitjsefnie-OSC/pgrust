@@ -898,17 +898,12 @@ pub struct JsonCoercionState {
     pub mcx: Mcx<'static>,
 }
 
-// Blessed tupdesc compile-resolved (C: rowcache on first eval); `columns` is
-// the values/nulls workspace shared by DEFORM, the per-field subexpressions,
-// and FORM.
+// `columns` is the values/nulls workspace shared by DEFORM, the per-field
+// subexpressions, and FORM, a slot per attribute of `tupdesc`: the compile's
+// copy, so an ALTER by a subexpression changes neither (CVE-2026-116306).
 pub struct FieldStoreState {
-    pub resulttype: Oid,
-    pub ncolumns: u16,
+    pub tupdesc: NonNull<::types_tuple::TupleDescData<'static>>,
     pub columns: NonNull<NullableDatum>,
-    // C rowcache: the typcache descriptor pin, refreshed when its
-    // tupDesc_identifier changes (get_cached_rowtype on every eval).
-    pub cached: Option<core::mem::ManuallyDrop<std::rc::Rc<::types_tuple::TupleDescData<'static>>>>,
-    pub tupdesc_id: u64,
 }
 
 pub struct ConvertRowtypeState {

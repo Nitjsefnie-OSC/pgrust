@@ -276,6 +276,10 @@ pub fn compile_field_store<'mcx>(b: &mut Builder<'_, 'mcx>, f: &FieldStoreTree<'
         }
         b.prog.oids.push_in(fnum as Oid);
     }
+    for (fnum, e) in f.fieldnums.iter().zip(f.newvals.iter()) {
+        let atttype = b.state.descs[desc as usize].desc.as_ref().unwrap().attrs[fnum as usize - 1].atttypid;
+        typcache::check_field_store_type(f.resulttype, fnum, atttype, nodes_core::expr_type(e))?;
+    }
     let newvals = b.kids(&f.newvals)?;
     if newvals.len as usize != f.fieldnums.len() {
         return unsupported(Kind::FieldStore);

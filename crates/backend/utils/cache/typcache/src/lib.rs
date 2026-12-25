@@ -1341,6 +1341,20 @@ fn type_not_composite(type_id: Oid) -> Box<PgError> {
     )
 }
 
+/// ExecInitExprRec T_FieldStore: the plan's new value for attribute `fieldnum`
+/// of rowtype `typ` against the rowtype as it is now (CVE-2026-116306).
+pub fn check_field_store_type(typ: Oid, fieldnum: i32, atttype: Oid, etype: Oid) -> PgResult<()> {
+    if etype == atttype {
+        return Ok(());
+    }
+    let f = |o: Oid| format_type::format_type_be(o).unwrap_or_else(|_| o.to_string());
+    Err(Box::new(
+        PgError::error(format!("attribute {fieldnum} of type {} has wrong type", f(typ)))
+            .with_sqlstate(types_error::ERRCODE_DATATYPE_MISMATCH)
+            .with_detail(format!("Attribute has type {}, but query expects {}.", f(atttype), f(etype))),
+    ))
+}
+
 #[track_caller]
 #[cold]
 fn record_type_not_registered() -> Box<PgError> {

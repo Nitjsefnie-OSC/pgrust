@@ -93,6 +93,7 @@ pub fn query_planner<'mcx>(
 
     crate::initsplan::match_foreign_keys_to_quals(run)?;
 
+    crate::own_row::imply(run)?;
     crate::orclauses::extract_restriction_or_clauses(run)?;
 
     crate::inherit::add_other_rels_to_query(run)?;

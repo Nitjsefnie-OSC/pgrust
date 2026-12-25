@@ -33,6 +33,7 @@ pub mod pathkeys;
 pub mod placeholder;
 pub mod planagg;
 pub mod orclauses;
+mod own_row;
 pub mod pathnode;
 pub(crate) mod fma_sites;
 pub mod plancat;

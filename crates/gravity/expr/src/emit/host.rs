@@ -127,6 +127,91 @@ pub fn leaf_images(p: &Program<'_>, call: &Call) -> bool {
     p.convs[convs as usize..convs as usize + n].iter().zip(args).all(|(c, &k)| c.kind == ArgKind::V || leaf(p, k))
 }
 
+/// A leaf host: `(argument words.., out) -> status`, the value in `out` where the status is `STATUS_OK`; any other status
+/// is a miss, the site's own road (its shim) taken for the row.
+pub struct Leaf {
+    pub name: &'static str,
+    pub addr: usize,
+}
+
+/// The leaf host a site tries before its cell: a shim called once a row over two texts or a numeric whose answer a few
+/// instructions read off the images where they lie, against the cell road's views, landing pad and dynamic entry (about
+/// 200). Text equality only where the bytes decide it (`varlena::bytes_decide_equality`: the site's constant collation).
+pub fn leaf(call: &Call) -> Option<Leaf> {
+    let How::Shim { shim, byref: false, .. } = call.how else { return None };
+    if !call.strict {
+        return None;
+    }
+    match shim.name {
+        "texteq" if varlena::bytes_decide_equality(call.collation) => Some(Leaf { name: "gravity_expr::text_eq", addr: text_eq as *const () as usize }),
+        "textne" if varlena::bytes_decide_equality(call.collation) => Some(Leaf { name: "gravity_expr::text_ne", addr: text_ne as *const () as usize }),
+        "numeric_float8" => Some(Leaf { name: "gravity_expr::numeric_f8", addr: numeric_f8 as *const () as usize }),
+        _ => None,
+    }
+}
+
+/// The payload of a varlena that lies whole at `p` (a 4-byte uncompressed or a short header); `None`: compressed or external.
+/// # Safety — `p` is a live varlena image, live while the slice is read.
+#[inline(always)]
+unsafe fn payload<'a>(p: *const u8) -> Option<&'a [u8]> {
+    use types_tuple::varatt;
+    let head = if varatt::varatt_is_4b_u(p) {
+        4
+    } else if varatt::varatt_is_1b(p) && !varatt::varatt_is_1b_e(p) {
+        1
+    } else {
+        return None;
+    };
+    Some(core::slice::from_raw_parts(p.add(head), varatt::varsize_any(p) - head))
+}
+
+/// `STATUS_OK` with whether the two texts' bytes are equal (`ne`: differ) in `out`, else a miss.
+/// # Safety — `a` and `b` are live varlena images; `out` a live word.
+#[inline(always)]
+unsafe fn bytes_eq(a: u64, b: u64, out: u64, ne: bool) -> u64 {
+    let (Some(x), Some(y)) = (payload(a as *const u8), payload(b as *const u8)) else { return STATUS_NULL as u64 };
+    *(out as *mut i64) = ((x == y) != ne) as i64;
+    STATUS_OK as u64
+}
+
+gravity_abi::host! {
+    /// `texteq`'s leaf (`leaf`).
+    /// # Safety — `a` and `b` are non-null text datums; `out` a live word.
+    pub unsafe fn text_eq(a: u64, b: u64, out: u64) -> u64 {
+        bytes_eq(a, b, out, false)
+    }
+}
+
+gravity_abi::host! {
+    /// `textne`'s leaf (`leaf`).
+    /// # Safety — as `text_eq`.
+    pub unsafe fn text_ne(a: u64, b: u64, out: u64) -> u64 {
+        bytes_eq(a, b, out, true)
+    }
+}
+
+gravity_abi::host! {
+    /// `numeric_float8`'s leaf (`leaf`): a finite value whose digits decide the double in one operation.
+    /// # Safety — `a` is a non-null numeric datum; `out` a live word.
+    pub unsafe fn numeric_f8(a: u64, out: u64) -> u64 {
+        let Some(mut p) = payload(a as *const u8) else { return STATUS_NULL as u64 };
+        // a short header leaves the digits at any address: they are read as words, so from an aligned copy (126 bytes at most)
+        let mut words = [core::mem::MaybeUninit::<u64>::uninit(); 16];
+        if p.as_ptr() as usize % 2 != 0 {
+            let q = words.as_mut_ptr().cast::<u8>();
+            core::ptr::copy_nonoverlapping(p.as_ptr(), q, p.len());
+            p = core::slice::from_raw_parts(q, p.len());
+        }
+        match adt_numeric::numeric_float8_exact(p) {
+            Some(v) => {
+                *(out as *mut f64) = v;
+                STATUS_OK as u64
+            }
+            None => STATUS_NULL as u64,
+        }
+    }
+}
+
 pub const STATUS_OK: i64 = 0;
 pub const STATUS_NULL: i64 = 1;
 pub const STATUS_ERROR: i64 = -1;

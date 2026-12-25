@@ -323,7 +323,7 @@ pub(super) fn bytes_of<'a>(r: crate::sink::Region) -> &'a [u8] {
 /// node/raw.rs `lent` lends it to a kernel call's (D3887): the pool's wait for a draw past the grant (`take_wait`) and the
 /// other long host loops stop on the statement's cancel (`cancelpoll::canceled`). C9: a raise or a host's error after such
 /// a stop is the statement's cancel when the stop is still the statement's to raise (`crate::stopped_error`): an owner
-/// fold's hosted combine (merge.rs `FOLD_HOST`), an owner reduce's raise, the leader's fold of a partial.
+/// reduce's raise, the leader's fold of a partial.
 pub(super) fn lend_cancel<T>(ctx: *mut gravity_abi::Ctx, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let (r, stopped) = lend_cancel_seen(ctx, f);
     match r {

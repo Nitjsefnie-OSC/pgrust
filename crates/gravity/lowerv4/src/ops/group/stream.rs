@@ -444,7 +444,7 @@ impl StepMech for Stream<'_, '_> {
 pub(crate) fn finals_of<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, rec: Value, row: &RowVals) -> AggRow<'e> {
     let n = r.aggs.len() as u32;
     // D3024: a packed numeric final is read lazily (`packed`): its raw words in its entry, its valid word past the record's
-    let packed = |a: &crate::table::rec::Agg<'_>| a.class.packed_num(&r.decl(a)).filter(|_| r.layout.slot_kind(a.d.slot as usize) != SlotKind::AggState && !a.class.deferred_code());
+    let packed = |a: &crate::table::rec::Agg<'_>| a.class.packed_num(&r.decl(a)).filter(|_| !r.layout.slot_kind(a.d.slot as usize).is_hosted() && !a.class.deferred_code());
     let m = r.aggs.iter().filter(|a| packed(a).is_some()).count() as u32;
     let slot = b.declare_stack_slot(16 * n + 8 + 8 * m, 8);
     let area = b.stack_addr(slot);
@@ -460,7 +460,7 @@ pub(crate) fn finals_of<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, e
     }
     // D1371: every host-sorted aggregate's sort and transitions before the group's first final, as finalize_aggregates
     for &n in r.ahead.iter() {
-        if let Some(a) = r.aggs.iter().find(|a| a.d.aggno == n && r.layout.slot_kind(a.d.slot as usize) == SlotKind::AggState) {
+        if let Some(a) = r.aggs.iter().find(|a| a.d.aggno == n && r.layout.slot_kind(a.d.slot as usize).is_hosted()) {
             a.class.fold_ahead(b, env, &r.decl(a), r.slot(rec, a.d.slot));
         }
     }
@@ -483,8 +483,8 @@ pub(crate) fn finals_of<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, e
         let (v, null) = match (r.share(a), r.layout.slot_kind(a.d.slot as usize)) {
             (Some(s), _) => a.class.finish_shared(b, env, &r.decl(a), r.slot(rec, s.d.slot), r.slot(rec, a.d.slot)),
             (None, kind) => match (kind, direct(r, b, env, a, row)) {
-                (SlotKind::AggState, None) => a.class.finish(b, env, &r.decl(a), r.slot(rec, a.d.slot)), // V4R-375
-                (SlotKind::AggState, Some(d)) => a.class.finish_direct(b, env, &r.decl(a), r.slot(rec, a.d.slot), &d[..]),
+                (SlotKind::AggState | SlotKind::AggHome, None) => a.class.finish(b, env, &r.decl(a), r.slot(rec, a.d.slot)), // V4R-375
+                (SlotKind::AggState | SlotKind::AggHome, Some(d)) => a.class.finish_direct(b, env, &r.decl(a), r.slot(rec, a.d.slot), &d[..]),
                 _ => crate::ops::sort::topn::strategies::parted::finish(r, b, env, a, rec),
             },
         };

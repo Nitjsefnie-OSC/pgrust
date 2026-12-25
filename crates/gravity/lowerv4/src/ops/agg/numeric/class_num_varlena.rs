@@ -12,7 +12,7 @@ use gravity_decompose::ops::shared::agg::{AggDecl, NONE};
 use gravity_decompose::catalog::typefacts;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, Type, Value};
-use gravity_kernels::ops::agg::trans::hosted::{DIRECT_BOUND, DIRECT_NULL};
+use gravity_kernels::ops::agg::trans::hosted::{home_call, DIRECT_BOUND, DIRECT_NULL};
 use mcx::{CollectIn, GrowIn, PgVec};
 
 use crate::ops::agg::trans::aggcall as call;
@@ -51,15 +51,19 @@ fn risky(b: &mut FunctionBuilder<'_>, env: &Env, a: &AggDecl<'_>, args: &[CellRe
     raise_ovf(b, env, bad);
 }
 
-/// The group's state slot and the arena's word. A decl with a slot of decompose's own is D297's wide form over a packed
-/// register (its slot is no `AggState`), refused by name.
-fn state(b: &mut FunctionBuilder<'_>, env: &Env, a: &AggDecl<'_>, acc: Acc<'_>) -> (Value, u16) {
+/// The group's state, the arena's word and the aggregate as the arena's calls name it (kernels `home_call` for a state in
+/// the group's home, whose address the record's slot holds). A decl with a slot of decompose's own is D297's wide form
+/// over a packed register (its slot is no hosted one), refused by name.
+fn state(b: &mut FunctionBuilder<'_>, env: &Env, a: &AggDecl<'_>, acc: Acc<'_>) -> (Value, u16, u64) {
     if a.slot != NONE {
         crate::refuse!(env.node, Reason::Shape { why: ShapeWhy("class.num_varlena over a packed register's slot (D297's wide form)") });
     }
     let Acc::Slot { base, off, .. } = acc else { crate::refuse!(env.node, Reason::Bug { payload: "a hosted aggregate state in registers" }) };
     let Some(word) = env.agg_arena else { crate::refuse!(env.node, Reason::Bug { payload: "a hosted fold without its end's aggregate arena" }) };
-    (b.ptr_add(base, env.zero, 1, off), word)
+    if a.home == NONE {
+        return (b.ptr_add(base, env.zero, 1, off), word, a.aggno as u64);
+    }
+    (b.load(Type::Ptr, base, off), word, home_call(a.aggno as u16, a.home))
 }
 
 impl FoldClass for Hosted {
@@ -67,10 +71,11 @@ impl FoldClass for Hosted {
         call::SHAPE
     }
 
-    /// A zeroed slot is a group the host has not initialized (its first call applies the initcond); registers hold none.
+    /// A zeroed slot is a group the host has not initialized (its first call applies the initcond); registers hold none,
+    /// and a home is made zeroed (`hosted::home`).
     fn init(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>) {
-        if let Acc::Slot { .. } = acc {
-            let (p, _) = state(b, env, a, acc);
+        if let (Acc::Slot { .. }, NONE) = (&acc, a.home) {
+            let (p, ..) = state(b, env, a, acc);
             b.store(p, 0, env.zero);
             b.store(p, 8, env.zero);
         }
@@ -78,7 +83,7 @@ impl FoldClass for Hosted {
 
     /// One row: the arguments' datums into the aggregate's transfn (strictness and the by-reference copy are the host's).
     fn step(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>, args: &[CellRef<'_>]) {
-        let (p, word) = state(b, env, a, acc);
+        let (p, word, call) = state(b, env, a, acc);
         let mut vals: PgVec<'_, (Value, Value)> = mcx::reserved_in(args.len(), env.mcx);
         for &c in args {
             let tf = typefacts::row_of(c.cell.typid).copied().unwrap_or(typefacts::opaque(c.cell.typid, c.cell.typid, -1, false, false));
@@ -87,7 +92,7 @@ impl FoldClass for Hosted {
             env.memo = cx.memo;
         }
         risky(b, env, a, args, &vals[..]);
-        call::step(b, env, word, a.aggno as i32, p, &vals[..]);
+        call::step(b, env, word, call, p, &vals[..]);
     }
 
     /// The carry's registers hold no hosted state (a plain end's window end merges nothing); two slots' states have no
@@ -102,26 +107,26 @@ impl FoldClass for Hosted {
     /// An end with no group row (plain, a grouping set's empty set) finalizes an ordered-set aggregate's constant direct
     /// arguments only: the host's bound ones, a NULL one given (D1520: a set's nulled key, decompose agg.rs `arm_node`).
     fn finish(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>) -> (Value, Value) {
-        let (p, word) = state(b, env, a, acc);
+        let (p, word, call) = state(b, env, a, acc);
         match consts(env, a) {
-            None => call::finish(b, env, word, a.aggno as i32, p),
+            None => call::finish(b, env, word, call, p),
             Some(g) => {
                 let d: PgVec<'_, (Value, Value)> = g.into_iter().map(|g| (env.zero, b.iconst(Type::I64, g as i64))).collect_in(env.mcx);
-                call::finish_direct(b, env, word, a.aggno as i32, p, &d[..])
+                call::finish_direct(b, env, word, call, p, &d[..])
             }
         }
     }
 
     /// D1371: the group's run sorted and folded into its state ahead of the group's finals (kernels `m6_agg_fold`).
     fn fold_ahead(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>) {
-        let (p, word) = state(b, env, a, acc);
-        call::fold(b, env, word, a.aggno as i32, p);
+        let (p, word, call) = state(b, env, a, acc);
+        call::fold(b, env, word, call, p);
     }
 
     /// D1520: the finalfn given the direct arguments a keyed end evaluated over the group's row (keyed/stream.rs `finals_of`).
     fn finish_direct(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>, direct: &[(Value, Value)]) -> (Value, Value) {
-        let (p, word) = state(b, env, a, acc);
-        call::finish_direct(b, env, word, a.aggno as i32, p, direct)
+        let (p, word, call) = state(b, env, a, acc);
+        call::finish_direct(b, env, word, call, p, direct)
     }
 }
 

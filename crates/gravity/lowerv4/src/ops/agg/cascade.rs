@@ -164,7 +164,7 @@ pub(crate) fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn E
     // decompose declares the cascade over a record the owners merge alone (`gsets_tag::map`): no hosted state, no
     // order-keyed extreme, the tag a one-word integer key 0
     let tagged = matches!(g.keys.first().map(|kd| kd.kind), Some(KeyKind::I32 | KeyKind::I64)) && rec.wpk.first() == Some(&1);
-    if rec.handle.is_some() || rec.layout.slot_kinds().contains(&gravity_abi::breaker::SlotKind::AggState) || rec.layout.flags & gravity_abi::breaker::LAYOUT_KEY_TIES != 0 || rec.dep.is_some() || !tagged {
+    if rec.hosted || rec.layout.slot_kinds().iter().any(|k| k.is_hosted()) || rec.layout.flags & gravity_abi::breaker::LAYOUT_KEY_TIES != 0 || rec.dep.is_some() || !tagged {
         shape(node, "a cascaded grouping set over a record the owners' merge does not take (D4620)");
     }
     let nk = rec.layout.nkeys();

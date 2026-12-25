@@ -101,9 +101,9 @@ pub(crate) fn make<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMe
     // no parted owner, no HAVING split, no admitted domain
     let base = crate::ops::agg::cascade::base(gx, k);
     // V4R-375: a record holding hosted states takes no code front, no HAVING split (its partials meet at the owner alone)
-    let pc = (rec.handle.is_none() && !base).then(|| crate::dict::strategies::codefront_percode::plan(px, k, &rec)).flatten(); // the front's group in one pass, its HAVING floor at the emit
+    let pc = (!rec.hosted && !base).then(|| crate::dict::strategies::codefront_percode::plan(px, k, &rec)).flatten(); // the front's group in one pass, its HAVING floor at the emit
     if let Some(end) = pc.and_then(|_| crate::ops::sort::topn::strategies::parted::parted(px, k, g, &rec)) { return end; } // V4R-105: at the owner
-    if pc.is_none() && rec.handle.is_none() && !base {
+    if pc.is_none() && !rec.hosted && !base {
         // D-06c: a count top's own split first (its admitted set is never larger than a HAVING floor's)
         if let Some(end) = crate::frame::iface::twopass_count_split(px, k, g, &rec).or_else(|| crate::frame::iface::twopass_having_split(px, k, g, &rec)) {
             return end;
@@ -217,13 +217,8 @@ impl<'p> HashEnd<'_, 'p> {
             }
             at += w;
         }
-        if let (Some(h), Some(word)) = (self.rec.handle, self.rec.arena) {
-            // V4R-375: the arena's handle in every record, the owner fold's combine reads it (kernels m6_agg `handle_slot`)
-            let v = b.load(Type::I64, env.params, 8 * word as i32);
-            b.store(rec, self.rec.layout.slot_off(h as usize) as i32, v);
-            let set = b.bconst(true);
-            crate::ops::shared::slots::mark(b, env, rec, crate::ops::shared::slots::slot_valid(&self.rec.layout, u16::from(h)), set);
-            crate::ops::agg::trans::hosted::home(b, env, &self.rec.layout, rec, v, self.rec.node); // the group's one state (D798's bound)
+        if let Some(word) = self.rec.arena.filter(|_| self.rec.hosted) {
+            crate::ops::agg::trans::hosted::home(b, env, &self.rec.layout, self.rec.g, rec, word, self.rec.node); // the group's one state (D798's bound)
         }
         for (k, w) in self.rec.g.keys.iter().zip(reps).filter_map(|(k, w)| w.map(|w| (k.rep, w))) {
             b.store(rec, self.rec.layout.slot_off(k as usize) as i32, w);
@@ -500,7 +495,7 @@ impl<'p> EndMech for HashEnd<'_, 'p> {
 
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
         self.admit.inspect(|a| a.check_open(b, env));
-        if let Some(word) = self.rec.handle.and(self.rec.arena) {
+        if let Some(word) = self.rec.arena.filter(|_| self.rec.hosted) {
             crate::ops::agg::trans::hosted::home_open(b, env, word); // V4R-375: a fresh table's run forgets the last run's homes
         }
         self.table.open(b, env, &self.t);

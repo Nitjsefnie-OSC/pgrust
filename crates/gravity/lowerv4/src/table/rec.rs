@@ -150,9 +150,9 @@ pub(crate) struct GroupRec<'g, 'p> {
     /// The tagged form's FILTERs (ops/shared/agg.rs `tag_filter`), compiled by `compile_args` into the program arena:
     /// `(key, FILTER)`, a row it does not pass keys that argument as NULL (`key_vals`).
     pub key_filters: gravity_program::ArenaVec<(usize, ExId)>,
-    /// V4R-375: the slot holding the aggregate arena's handle when the record holds hosted states (fold/hosted.rs
-    /// `keyed_slots`), and that arena's parameter word once the end or the emit declared it (`arena`).
-    pub handle: Option<u8>,
+    /// V4R-375: whether the record holds hosted states or its group's home (fold/hosted.rs `keyed_slots`), and their
+    /// arena's parameter word once the end or the emit declared it (`arena`).
+    pub hosted: bool,
     pub arena: Option<u16>,
     /// D1520 (aggtrans T7b): the ordered-set direct arguments that are expressions over the keys, compiled for the group's
     /// row (keyed/stream.rs `direct_exprs`: aggno, argument index, expression, its cell).
@@ -236,7 +236,7 @@ impl<'g, 'p> GroupRec<'g, 'p> {
         let aggs = g.aggs.iter().filter(|d| !matches!(d.final_, FinalForm::PairCount | FinalForm::PairFold)).map(|d| {
             let mut d = *d;
             if let Some(first) = hosted.filter(|_| crate::ops::agg::trans::hosted::hosted_kind(&d)) {
-                d.slot = crate::ops::agg::trans::hosted::keyed_slot(g, &d, first); // its AggState (the class reads `decl`'s NONE)
+                (d.slot, d.home) = crate::ops::agg::trans::hosted::keyed_slot(&layout, g, &d, first); // the class reads `decl`'s NONE
             }
             if d.slot == NONE && d.final_ == FinalForm::Distinct {
                 // a DISTINCT aggregate outside the pair set (decompose keeps one; sum(DISTINCT n) over a numeric): M6's
@@ -251,11 +251,10 @@ impl<'g, 'p> GroupRec<'g, 'p> {
             Agg { d, class, shape: class.shape(&d), args: Vec::new(), filter: None }
         }).collect_in(mcx);
         let home = px.ext::<crate::ops::sort::topn::strategies::twopass::KeyedExt>(Face::Keyed).and_then(|e| e.home(g)).unwrap_or(g.producer);
-        let handle = hosted.map(|_| (layout.slot_kinds().iter().rposition(|&k| k == SlotKind::AggState).expect("a hosted slot") + 1) as u8);
         let direct = crate::ops::group::stream::direct_exprs(px, g, node);
         let ahead = crate::effects::visible::group::folds_ahead(gx, g).into_iter().map(|i| g.aggs[i].aggno).collect_in(mcx);
         let bare = crate::rep::varlena::key_canon::bare_keys(px, g, &reps, &tfs, &colls, &wpk, home);
-        GroupRec { g, facts: gx.facts, node, layout, image: None, wpk, colls, nullable, tfs, reps, ksrc, aggs, home, nums, pair_filter: None, key_filters: gravity_program::ArenaVec::new_in(px.arena), handle, arena: None, direct, discard: PgVec::new_in(mcx), ahead, fold_licence, dep, bare }
+        GroupRec { g, facts: gx.facts, node, layout, image: None, wpk, colls, nullable, tfs, reps, ksrc, aggs, home, nums, pair_filter: None, key_filters: gravity_program::ArenaVec::new_in(px.arena), hosted: hosted.is_some(), arena: None, direct, discard: PgVec::new_in(mcx), ahead, fold_licence, dep, bare }
     }
 
     /// A pass 1's record (keyed_twopass): the key image and the row count alone, the named sentinel (slot 0, an
@@ -359,14 +358,14 @@ impl<'g, 'p> GroupRec<'g, 'p> {
     /// V4R-375: the arena of pipeline `k` declared for a record holding hosted states (its word into `Env::agg_arena` at
     /// the row step and the finals; `None` without one).
     pub fn arena(&mut self, px: &mut Px<'_, '_>, k: usize) -> Option<u16> {
-        self.arena = self.handle.map(|_| crate::ops::agg::trans::hosted::arena_word(px, k, self.g));
+        self.arena = self.hosted.then(|| crate::ops::agg::trans::hosted::arena_word(px, k, self.g));
         self.arena
     }
 
     /// `a`'s declaration as its class reads it: a hosted state's slot is the record's (`keyed_slots`), not decompose's.
     pub fn decl(&self, a: &Agg<'p>) -> AggDecl<'p> {
         match self.layout.slot_kind(a.d.slot as usize) {
-            SlotKind::AggState => AggDecl { slot: NONE, ..a.d },
+            k if k.is_hosted() => AggDecl { slot: NONE, ..a.d },
             _ => a.d,
         }
     }
@@ -591,7 +590,7 @@ impl<'g, 'p> GroupRec<'g, 'p> {
             return None;
         }
         let tno = |d: &AggDecl<'p>| {
-            let own = !matches!(self.layout.slot_kind(d.slot as usize), SlotKind::AggState);
+            let own = !self.layout.slot_kind(d.slot as usize).is_hosted();
             d.node.as_aggref().filter(|r| own && r.aggtransno >= 0 && r.aggsplit == 0 && r.aggdistinct.is_nil() && r.aggorder.is_nil()).map(|r| r.aggtransno)
         };
         let bare = a.d.node.as_aggref().is_some_and(|r| r.args.len() == 1 && r.args.nth(0).as_target_entry().is_some_and(|t| t.expr.as_var().is_some()));

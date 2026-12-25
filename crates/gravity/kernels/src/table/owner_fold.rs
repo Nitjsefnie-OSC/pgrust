@@ -69,7 +69,7 @@ impl Fold {
                     f.push(0, op(off + 16, !0));
                 }
                 SlotKind::MinI64 => f.push(2, op(off, SIGN)),
-                SlotKind::MaxI64 => f.push(2, op(off, !SIGN)),
+                SlotKind::MaxI64 | SlotKind::AggHome => f.push(2, op(off, !SIGN)),
                 SlotKind::MinCode => f.push(2, op(off, 0)),
                 SlotKind::MaxCode => f.push(2, op(off, !0)),
                 SlotKind::SumF64 => f.push(3, op(off, 1)),
@@ -822,9 +822,6 @@ pub unsafe fn owner_fold(_params: *const u64, t: *mut HashAgg, recs: *const u8, 
             None => f.run(t, recs, nrecs, split, cand),
         },
         Some(f) => f.run(t, recs, nrecs, split, cand),
-        None if crate::ops::agg::trans::hosted::handle_slot(&(*t).layout).is_some() => {
-            (*t).fold_run_with(recs, nrecs, split, &mut *cand, &mut crate::ops::agg::trans::hosted::owner_combine)
-        }
         None => (*t).fold_run(recs, nrecs, split, &mut *cand),
     }
 }

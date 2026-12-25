@@ -174,7 +174,7 @@ mod conform {
         let node = Node::mk(m, Aggref { aggfnoid: g.fnoid, aggtype: g.aggtype, aggstar: star, ..Default::default() }).unwrap();
         let mods = Mods { distinct: 0, order: 0, filter: false, direct: 0, split: Split::Simple, star };
         let coll = KeyColl { oid: 0, bytes_eq: true, bytes_order: true };
-        AggDecl { aggno: 0, fnoid: g.fnoid, reg, slot, count_slot: NONE, final_, node, scale: g.scale, filter: None, class: g.class, trans, mods, coll, dscale_slot, dscales: &[] }
+        AggDecl { aggno: 0, fnoid: g.fnoid, reg, slot, count_slot: NONE, home: NONE, final_, node, scale: g.scale, filter: None, class: g.class, trans, mods, coll, dscale_slot, dscales: &[] }
     }
 
     /// v4's code over `rows` (the argument's word, NULL) into `rec`: each aggregate's class step in its slot, or (`carry`)

@@ -95,7 +95,7 @@ fn section_program() -> Program {
     Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 8, scratch_bytes: 0, exec_bytes: 0 }, &sites, &out, WritePlan::SELECT, pipes)
 }
 
-/// The leader's fold of a partial: polls, then fails as a hosted combine does (`FOLD_HOST`'s raise).
+/// The leader's fold of a partial: polls, then fails as a hosted combine does (a `HOST` raise).
 struct FailingFold<'a>(&'a AtomicU8);
 
 impl Merge for FailingFold<'_> {

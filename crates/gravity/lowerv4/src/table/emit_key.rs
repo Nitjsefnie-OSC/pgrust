@@ -307,7 +307,7 @@ pub(crate) fn copies(rec: &GroupRec<'_, '_>, i: usize) -> bool {
 /// past `IMG_SLOTS_MAX` or moved by `rep_slot`.
 pub(crate) fn copy_slots(rec: &GroupRec<'_, '_>) -> u64 {
     use gravity_abi::breaker::{IMG_SLOTS_KNOWN, IMG_SLOTS_MAX, IMG_SLOT_PLAIN, IMG_SLOT_TAGGED};
-    let others = rec.handle.is_some() || rec.aggs.iter().any(|a| crate::ops::shared::agg::order_keyed(&a.d) || crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode);
+    let others = rec.aggs.iter().any(|a| crate::ops::shared::agg::order_keyed(&a.d) || crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode);
     let mut mask = 0u64;
     for i in (0..rec.reps.len()).filter(|&i| copies(rec, i)) {
         let slot = rec.g.keys[i].rep;

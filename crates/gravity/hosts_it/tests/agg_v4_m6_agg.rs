@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, Once};
 
 use gravity_abi::{Ctx, ProgramBlock, PtrWord};
 use gravity_hosts::v4::m6::AggArena;
-use gravity_kernels::ops::agg::trans::hosted::{m6_agg_combine, m6_agg_final, m6_agg_trans, AggHead, STATE_HOME, STATE_INIT};
+use gravity_kernels::ops::agg::trans::hosted::{m6_agg_combine, m6_agg_final, m6_agg_trans, home_call, AggHead, STATE_INIT};
 use mcx::{Mcx, MemoryContext, PgString};
 use types_nodes::list::OidList;
 use types_nodes::primnodes::Aggref;
@@ -395,31 +395,25 @@ fn a_wide_keyed_arena_keeps_a_state_per_worker_in_each_home_and_gathers_at_the_f
     let key = [7u64];
     let home = unsafe { ((*head).home)(head, core::ptr::null_mut(), key.as_ptr(), 1, 1) } as u64;
     assert_eq!(unsafe { ((*head).home)(head, core::ptr::null_mut(), key.as_ptr(), 1, 1) } as u64, home, "one home per group");
-    let tagged = move || {
-        let mut s = [home, 0u64];
-        let b = s.as_mut_ptr() as *mut u8;
-        unsafe { b.add(STATE_HOME).write(1) };
-        unsafe { b.add(STATE_INIT).write(1) };
-        s
-    };
+    // aggregate 2, the first of the home's states
+    let call = home_call(2, 0);
+    let at = move || unsafe { &mut *(home as *mut [u64; 2]) };
     let words = [["pear", "apple"], ["", "zebra"], ["", ""], ["kiwi", "fig"]];
     std::thread::scope(|sc| {
         for (w, ws) in words.iter().enumerate() {
             sc.spawn(move || {
                 pg_locale::set_default_locale_c_for_tests(); // a pool worker is armed with the leader's (StatementArm)
-                let mut rec = tagged();
                 for s in ws {
                     let mut v = text(s);
-                    trans_as(w as u16, h, 2, &mut rec, (!s.is_empty()).then(|| v.as_mut_ptr() as u64)).unwrap();
+                    trans_as(w as u16, h, call, at(), (!s.is_empty()).then(|| v.as_mut_ptr() as u64)).unwrap();
                     v.fill(0xee);
                 }
-                assert_eq!(rec[0], home, "the record still names the home");
             });
         }
     });
-    let (mut rec, mut scratch) = (tagged(), vec![0u64; 64]); // alloc: Cold
-    assert_eq!(text_of(fin(h, 2, &mut rec, &mut scratch).unwrap()), "zebra");
-    assert_eq!(text_of(fin(h, 2, &mut rec, &mut scratch).unwrap()), "zebra", "gathered once, read again");
+    let mut scratch = vec![0u64; 64]; // alloc: Cold
+    assert_eq!(text_of(fin(h, call, at(), &mut scratch).unwrap()), "zebra");
+    assert_eq!(text_of(fin(h, call, at(), &mut scratch).unwrap()), "zebra", "gathered once, read again");
     let serial = AggArena::new_keyed(&[aggref(0, ARRAY_AGG_INT4, 1007, 2281, 23)], &[], 4).unwrap();
     assert!(!serial.parallel() && !serial.wide(), "no combinefn: the serial keyed arena");
     drop((arena, serial));

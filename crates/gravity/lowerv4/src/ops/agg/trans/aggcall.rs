@@ -35,7 +35,7 @@ pub(crate) fn arena(px: &mut Px<'_, '_>, k: usize, node: i32) -> u16 {
 
 /// One transition of aggregate `aggno` (the Aggref's) over the state slot at `state`: `args` its transition inputs in
 /// the Aggref's order, each (datum, NULL flag).
-pub(crate) fn step(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: i32, state: Value, args: &[(Value, Value)]) {
+pub(crate) fn step(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: u64, state: Value, args: &[(Value, Value)]) {
     let n = args.len().max(1) as u32;
     let (vs, ns) = (b.declare_stack_slot(8 * n, 8), b.declare_stack_slot(n, 8));
     let (vs, ns) = (b.stack_addr(vs), b.stack_addr(ns));
@@ -45,7 +45,7 @@ pub(crate) fn step(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno:
         b.store(ns, i as i32, nb);
     }
     let h = b.load(Type::I64, env.params, 8 * word as i32);
-    let a = b.iconst(Type::I64, aggno as i64);
+    let a = b.const_raw(Type::I64, aggno);
     let flags = HostFlags { may_error: true, touches_memory: true, ..HostFlags::default() };
     let f = b.declare_host_once("m6_agg_trans", &[Type::Ptr, Type::I64, Type::I64, Type::Ptr, Type::Ptr, Type::Ptr], Some(Type::I64), m6_agg_trans as *const () as usize, flags);
     let st = b.call_host(f, &[env.ctx, h, a, state, vs, ns], Some(Type::I64)).expect("m6_agg_trans returns its status");
@@ -54,9 +54,9 @@ pub(crate) fn step(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno:
 
 /// D1371: host-sorted aggregate `aggno`'s sort and transitions over its group's run at `state`, ahead of the group's
 /// finals (kernels `m6_agg_fold`); its final then reads the folded state.
-pub(crate) fn fold(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: i32, state: Value) {
+pub(crate) fn fold(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: u64, state: Value) {
     let h = b.load(Type::I64, env.params, 8 * word as i32);
-    let a = b.iconst(Type::I64, aggno as i64);
+    let a = b.const_raw(Type::I64, aggno);
     let flags = HostFlags { may_error: true, touches_memory: true, ..HostFlags::default() };
     let f = b.declare_host_once("m6_agg_fold", &[Type::Ptr, Type::I64, Type::I64, Type::Ptr], Some(Type::I64), m6_agg_fold as *const () as usize, flags);
     let st = b.call_host(f, &[env.ctx, h, a, state], Some(Type::I64)).expect("m6_agg_fold returns its status");
@@ -65,17 +65,17 @@ pub(crate) fn fold(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno:
 
 /// Aggregate `aggno`'s final value over the state slot at `state`: (datum, NULL flag); a by-reference datum lives in the
 /// Call's scratch (the sink copies it).
-pub(crate) fn finish(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: i32, state: Value) -> (Value, Value) {
+pub(crate) fn finish(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: u64, state: Value) -> (Value, Value) {
     finish_direct(b, env, word, aggno, state, &[])
 }
 
 /// D1520: `finish` with an ordered-set aggregate's direct arguments given, each (datum word, how it is given: kernels
 /// `DIRECT_*`, an i64) in the Aggref's order (`m6_agg_final_direct`; finalize_aggregate's per-group aggdirectargs).
-pub(crate) fn finish_direct(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: i32, state: Value, direct: &[(Value, Value)]) -> (Value, Value) {
+pub(crate) fn finish_direct(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16, aggno: u64, state: Value, direct: &[(Value, Value)]) -> (Value, Value) {
     let out = b.declare_stack_slot(16, 8);
     let out = b.stack_addr(out);
     let h = b.load(Type::I64, env.params, 8 * word as i32);
-    let a = b.iconst(Type::I64, aggno as i64);
+    let a = b.const_raw(Type::I64, aggno);
     let flags = HostFlags { may_error: true, touches_memory: true, ..HostFlags::default() };
     let st = if direct.is_empty() {
         let f = b.declare_host_once("m6_agg_final", &[Type::Ptr, Type::I64, Type::I64, Type::Ptr, Type::Ptr], Some(Type::I64), m6_agg_final as *const () as usize, flags);

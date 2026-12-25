@@ -222,7 +222,7 @@ pub(crate) fn plan<'g>(px: &Px<'g, '_>, rec: &GroupRec<'_, '_>, bare: bool, coun
     if !bare || !px.strategies.has(NUM_PARTIAL) || !crate::face::source::on(Variant::Strategy(NUM_PARTIAL)) {
         return None;
     }
-    if g.form != GroupForm::Hashed || g.set.is_some() || g.two_pass.is_some() || rec.handle.is_some() || rec.pair_filter.is_some() || rec.aggs.is_empty() || g.aggs.len() != rec.aggs.len() {
+    if g.form != GroupForm::Hashed || g.set.is_some() || g.two_pass.is_some() || rec.hosted || rec.pair_filter.is_some() || rec.aggs.is_empty() || g.aggs.len() != rec.aggs.len() {
         return None;
     }
     let mcx = px.mcx();

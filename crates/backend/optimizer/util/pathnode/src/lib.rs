@@ -883,7 +883,10 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
 
         if remove_old {
             let old_id = working.remove(i);
-            recycle_path(run, old_id);
+            // ours: a relation sorted early reads the path it may displace (`sort_early_for_row_goal`)
+            if !matches!(run.root.path(new_id), PathNode::SortPath(s) if s.subpath == Some(old_id)) {
+                recycle_path(run, old_id);
+            }
         } else {
             // working[i] is the path compared above (nothing was removed)
             if new_costs.disabled_nodes > old_costs.disabled_nodes

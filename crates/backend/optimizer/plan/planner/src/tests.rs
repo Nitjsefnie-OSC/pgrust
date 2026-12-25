@@ -8971,6 +8971,27 @@ mod add_path_param_pathkeys_masking {
         assert!(!ok, "parameterized candidate's pathkeys must not save it in precheck");
     }
 
+    // `sort_early_for_row_goal`: the sort of a relation's own path costs as good as nothing over few rows, so it displaces
+    // that path, and still reads it.
+    #[test]
+    fn a_path_displaced_by_its_own_sort_is_kept() {
+        let cx = MemoryContext::new("t");
+        let mcx = cx.mcx();
+        let mut run = crate::run::PlannerRun::new(mcx);
+        let rel = run.root.alloc_rel(RelOptInfo::new(mcx));
+        let key = pk(&mut run);
+        let own = mk_path(&mut run, rel, 1000.0, 0, None, &[]);
+        run.root.path_mut(own).base_mut().startup_cost = 999.9;
+        crate::pathnode::add_path(&mut run, rel, own);
+        let Path { mut pathkeys, .. } = run.root.path(own).base().clone();
+        pathkeys.push(key);
+        let path = Path { total_cost: 1000.1, startup_cost: 1000.1, pathkeys, ..run.root.path(own).base().clone() };
+        let sorted = run.root.alloc_path(PathNode::SortPath(types_pathnodes::SortPath { path, subpath: Some(own), gravity_rewrite: None }));
+        crate::pathnode::add_path(&mut run, rel, sorted);
+        assert_eq!(run.root.rel(rel).pathlist.as_slice(), &[sorted]);
+        assert!(run.root.path_arena.is_live(own), "the sort's input is alive");
+    }
+
     // wio P257: pathnode.c:635/668/882/909 pfree rejected and displaced
     // paths; keeping them made a 400-way join exceed MaxAllocSize.
     #[test]

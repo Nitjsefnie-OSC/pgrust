@@ -153,6 +153,8 @@ pub struct FakeHost {
     pub fill_base: *mut u8,
     /// `SPILL_RUN_OPEN` / `SPILL_RUN_FILL` calls served (a reader's host calls are per buffer, never per row).
     pub run_ops: (usize, usize),
+    /// `SPILL_RUN_BASE` calls served.
+    pub base_ops: usize,
     /// D3259: the leader's seal answer `SPILL_SEAL_OVER` serves (true: the section's runs merged pass a region).
     pub seal_over: bool,
 }
@@ -185,6 +187,7 @@ unsafe extern "C" fn h_spill(ctx: *mut Ctx, op: u32, arg: u64) -> i64 {
         }
         SPILL_RUN_BASE => {
             h.fill_base = arg as usize as *mut u8;
+            h.base_ops += 1;
             0
         }
         SPILL_RUN_CLOSE => 0,
@@ -762,6 +765,7 @@ impl Rig {
             section_ends: 0,
             fill_base: core::ptr::null_mut(),
             run_ops: (0, 0),
+            base_ops: 0,
             seal_over: false,
             out_natts: l.out_natts as usize,
             writes: Vec::new(),

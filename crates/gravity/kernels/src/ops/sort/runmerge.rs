@@ -24,7 +24,9 @@ pub struct RunMerge {
     pub region: u32,
     pub active: u8,
     pub tag: u8,
-    pub(crate) _pad2: [u8; 2],
+    /// The emit reads a stream not the pipeline's own: each fill declares its place first (`fill`).
+    pub(crate) based: u8,
+    pub(crate) _pad2: [u8; 1],
     /// D1327: the emit's stash for a record longer than the region's stash (host_abi `stash_big`), held until the
     /// statement's end: its address, its bytes, and whether the last row stashed is in it.
     pub big_stash: u64,
@@ -195,7 +197,7 @@ mod key_words_tests {
     #[test]
     fn key_words_past_a_byte_round_trip() {
         for nkey in [0u16, 2, 254, 256, 282, 3328] {
-            let m = RunMerge { nruns: 1, rec: 8, buf: 8, heap_len: 0, emitted: 0, _pad: [nkey as u8, 1, 0, 0, 0, (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, _pad2: [0; 2], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
+            let m = RunMerge { nruns: 1, rec: 8, buf: 8, heap_len: 0, emitted: 0, _pad: [nkey as u8, 1, 0, 0, 0, (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, based: 0, _pad2: [0; 1], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
             assert_eq!(key_words(&m), nkey as usize);
         }
     }

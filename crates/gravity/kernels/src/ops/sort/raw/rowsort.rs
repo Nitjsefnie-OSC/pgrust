@@ -1478,9 +1478,8 @@ pub(crate) unsafe fn next_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, mode:
             };
             CMP_ERR.with(|c| c.set(false));
             let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
-            if stream != 0 && spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
-                return ERROR as *const u8;
-            }
+            // the merge's fills declare their place: one call a buffer, none a row
+            (*(own as *mut runmerge::RunMerge)).based = (stream != 0) as u8;
             let r = runmerge::drain_by(ctx, own, &cmp, if big { stash_big } else { stash_row });
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort merge compare failed") as *const u8;

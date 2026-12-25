@@ -324,6 +324,9 @@ pub fn numeric_mul_into(num1: Num<'_>, num2: Num<'_>, out: &mut NumericImage) ->
 
     let arg1 = num1.view();
     let arg2 = num2.view();
+    if crate::short::mul(&arg1, &arg2, out) {
+        return Ok(());
+    }
     let mut result = NumericVar::new();
     mul_var(arg1, arg2, &mut result, arg1.dscale + arg2.dscale);
     if result.dscale > NUMERIC_DSCALE_MAX {
@@ -380,6 +383,9 @@ pub fn numeric_div_into(num1: Num<'_>, num2: Num<'_>, out: &mut NumericImage) ->
 
     let arg1 = num1.view();
     let arg2 = num2.view();
+    if crate::short::div(&arg1, &arg2, out) {
+        return Ok(());
+    }
     let rscale = select_div_scale(arg1, arg2);
     let mut result = NumericVar::new();
     div_var(arg1, arg2, &mut result, rscale, true, true)?;
@@ -658,9 +664,9 @@ fn out_of_range(target: &str) -> PgError {
 }
 
 pub fn int64_to_numeric(val: i64) -> NumericImage {
-    let mut var = NumericVar::new();
-    set_var_from_int64(val, &mut var);
-    make_result_opt_error(var.view()).expect("int64 always fits numeric")
+    let mut out = NumericImage::empty();
+    crate::short::int(val, &mut out);
+    out
 }
 
 pub fn int4_numeric(val: i32) -> NumericImage {

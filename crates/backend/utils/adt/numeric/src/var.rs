@@ -479,6 +479,24 @@ impl NumericImage {
         self.words[2] = header;
     }
 
+    /// The short form (`numeric_can_be_short`) of digits without zeros at either end.
+    #[inline]
+    pub(crate) fn set_short(&mut self, neg: bool, dscale: i32, weight: i32, digits: &[NumericDigit]) {
+        self.reset_payload_len(NUMERIC_HDRSZ_SHORT - VARHDRSZ + digits.len() * 2);
+        self.words[2] = (if neg {
+            NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK
+        } else {
+            NUMERIC_SHORT
+        }) | ((dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
+            | (if weight < 0 {
+                NUMERIC_SHORT_WEIGHT_SIGN_MASK
+            } else {
+                0
+            })
+            | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK);
+        copy_digits(&mut self.words[3..], digits);
+    }
+
     pub fn set_from_num(&mut self, num: Num<'_>) {
         let payload = num.as_bytes();
         self.reset_payload_len(payload.len());
@@ -583,19 +601,7 @@ pub fn make_result_into(var: VarView<'_>, out: &mut NumericImage) -> bool {
     }
 
     if numeric_can_be_short(var.dscale, weight) {
-        out.reset_payload_len(NUMERIC_HDRSZ_SHORT - VARHDRSZ + n * 2);
-        out.words[2] = (if sign == NUMERIC_NEG {
-            NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK
-        } else {
-            NUMERIC_SHORT
-        }) | ((var.dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
-            | (if weight < 0 {
-                NUMERIC_SHORT_WEIGHT_SIGN_MASK
-            } else {
-                0
-            })
-            | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK);
-        copy_digits(&mut out.words[3..], &digits[..n]);
+        out.set_short(sign == NUMERIC_NEG, var.dscale, weight, &digits[..n]);
     } else {
         if weight != weight as i16 as i32 || var.dscale != (var.dscale & NUMERIC_DSCALE_MASK as i32)
         {

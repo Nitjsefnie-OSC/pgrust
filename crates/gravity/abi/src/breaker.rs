@@ -222,6 +222,109 @@ pub enum SlotKind {
     /// merge is `IntervalSum::compose`, order-free: no input order can overflow while every absolute sum stays under its
     /// component's maximum.
     IntervalSum,
+    /// `sum(numeric)` of values with no declared scale: `NumDyn`'s first three words, the sum as an i128 at scale
+    /// `NUM_DYN_SCALE`, the largest display scale met and the values that do not fit there (`NumDyn::merge`).
+    SumNumDyn,
+    /// `SumNumDyn` with its row count at +24 (the `avg(numeric)` form).
+    AvgNumDyn,
+}
+
+/// The scale of a `NumDyn` sum: a whole number of numeric.c's base-10000 digits, so a value's digits enter undivided.
+pub const NUM_DYN_SCALE: i64 = 20;
+/// `NumDyn::tail`'s low bits: the address of the side values; the display scale lies above them.
+const NUM_DYN_ADDR: u64 = (1 << 56) - 1;
+
+/// A `SumNumDyn` / `AvgNumDyn` slot's words. The sum is `hi:lo` at `NUM_DYN_SCALE`, or a special (`hi == NUM_SENT_HI`, `lo`
+/// its code). What does not fit there (a digit below the scale, a value past the range) lies in `NumNode`s, which the
+/// words name by one address: the nodes of one state form a ring, so two states' nodes join in one swap of links.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NumDyn {
+    pub lo: u64,
+    pub hi: u64,
+    pub tail: u64,
+    pub n: u64,
+}
+
+/// One side value of a `NumDyn`, 8-aligned, `len` payload bytes behind it: a numeric's payload (its header, then its
+/// digits), or none and the value is `raw` at `NUM_DYN_SCALE`. Only its state's holder reads or writes it.
+#[repr(C)]
+pub struct NumNode {
+    pub next: *mut NumNode,
+    pub len: u32,
+    /// The payload bytes there is room for.
+    pub cap: u32,
+    pub raw: [u64; 2],
+}
+
+impl NumDyn {
+    pub fn sum(&self) -> i128 {
+        ((self.hi as i128) << 64) | self.lo as i128
+    }
+
+    pub fn set_sum(&mut self, v: i128) {
+        (self.lo, self.hi) = (v as u64, (v >> 64) as u64);
+    }
+
+    pub fn special(&self) -> bool {
+        self.hi as i64 == NUM_SENT_HI
+    }
+
+    /// The largest display scale of the values summed.
+    pub fn dscale(&self) -> u64 {
+        self.tail >> 56
+    }
+
+    pub fn widen(&mut self, dscale: u64) {
+        self.tail = self.tail & NUM_DYN_ADDR | self.dscale().max(dscale) << 56;
+    }
+
+    /// One of the side values (null: none).
+    pub fn side(&self) -> *mut NumNode {
+        (self.tail & NUM_DYN_ADDR) as usize as *mut NumNode
+    }
+
+    /// Joins the ring of `node` to the side values, `node` the one named from here on.
+    /// # Safety
+    /// `node` is the live node of a ring no other state names.
+    pub unsafe fn join(&mut self, node: *mut NumNode) {
+        let held = self.side();
+        if !held.is_null() {
+            core::ptr::swap(&mut (*held).next, &mut (*node).next);
+        }
+        self.tail = self.tail & !NUM_DYN_ADDR | node as usize as u64;
+    }
+
+    /// Adds special `code` (`gravity_fn::agg_final`'s `SP_*`): two different ones are NaN, any one wins over finite values.
+    pub fn add_special(&mut self, code: u64) {
+        self.lo = if !self.special() || self.lo == code { code } else { NUM_SP_NAN as u64 };
+        self.hi = NUM_SENT_HI as u64;
+    }
+
+    /// `b`, a state its holder gives up, added to this one: exact, whatever the order.
+    pub fn merge(&mut self, b: &NumDyn) {
+        self.n = self.n.wrapping_add(b.n);
+        self.widen(b.dscale());
+        if b.special() {
+            self.add_special(b.lo);
+        } else if !self.special() {
+            match self.sum().checked_add(b.sum()).filter(|v| ((*v >> 64) as i64).wrapping_add(NUM_SUM_HI_LIMIT) >= 0) {
+                Some(v) => self.set_sum(v),
+                None => {
+                    // a step keeps its state under 2^110, so 2^16 partial states of one group come first: the node is
+                    // the process's to keep, there being no arena at a merge
+                    let node = Box::leak(Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [b.lo, b.hi] })); // alloc: Cold
+                    node.next = node;
+                    // SAFETY: a ring of its own, just made
+                    unsafe { self.join(node) };
+                }
+            }
+        }
+        if !b.side().is_null() {
+            // SAFETY: `b`'s holder gives the state up, so its ring is this one's alone
+            unsafe { self.join(b.side()) };
+        }
+    }
 }
 
 /// NEW-numeric-1 N13: a `NumSideMin` / `NumSideMax` word's low bit: the later of the record's key member and side member
@@ -393,8 +496,8 @@ impl SlotKind {
     pub const fn bytes(self) -> u8 {
         match self {
             SlotKind::SumI128 | SlotKind::SumNum | SlotKind::AggState | SlotKind::IntervalMin | SlotKind::IntervalMax => 16,
-            SlotKind::AvgI128 | SlotKind::AvgNum | SlotKind::F64Accum => 24,
-            SlotKind::SumNumWide => 32,
+            SlotKind::AvgI128 | SlotKind::AvgNum | SlotKind::F64Accum | SlotKind::SumNumDyn => 24,
+            SlotKind::SumNumWide | SlotKind::AvgNumDyn => 32,
             SlotKind::AvgNumWide => 40,
             SlotKind::IntervalSum => 64,
             _ => 8,
@@ -491,6 +594,7 @@ pub enum AggSlot {
     /// NEW-numeric-1 N13: a side companion's word (`side_image` and `NUM_SIDE_T`).
     NumSide(u64),
     IntervalSum(IntervalSum),
+    NumDyn(NumDyn),
 }
 
 /// The headerless record (`breakers.md` "The record", partitioned-record.md rulings 14–16): `nkeys`
@@ -1114,6 +1218,7 @@ impl<'a> Rec<'a> {
             SlotKind::MinVar | SlotKind::MaxVar | SlotKind::NumSideMin | SlotKind::NumSideMax => self.u64_at(self.off(j)) != 0,
             SlotKind::AvgI128 | SlotKind::AvgNum => self.u64_at(self.off(j) + 16) != 0,
             SlotKind::AvgNumWide => self.u64_at(self.off(j) + 32) != 0,
+            SlotKind::AvgNumDyn => self.u64_at(self.off(j) + 24) != 0,
             SlotKind::F64Accum => self.u64_at(self.off(j)) != 0,
             SlotKind::AggState => self.u8_at(self.off(j) + AGGSTATE_HELD) != 0,
             _ => true,
@@ -1259,6 +1364,27 @@ impl<'a> Rec<'a> {
     #[inline(always)]
     pub fn avg256(&self, j: usize) -> (NumWide, i64) {
         (self.num256(j), self.u64_at(self.off(j) + 32) as i64)
+    }
+
+    /// The state of a `SumNumDyn` or `AvgNumDyn` slot (a sum's `n` 0).
+    pub fn num_dyn(&self, j: usize) -> NumDyn {
+        let o = self.off(j);
+        let n = if self.layout.slot_kind(j) == SlotKind::AvgNumDyn { self.u64_at(o + 24) } else { 0 };
+        NumDyn { lo: self.u64_at(o), hi: self.u64_at(o + 8), tail: self.u64_at(o + 16), n }
+    }
+
+    /// `NumDyn::merge` of a source's state into slot `j`.
+    pub fn fold_num_dyn(&self, j: usize, v: &NumDyn) {
+        let mut s = if self.valid(j) { self.num_dyn(j) } else { NumDyn::default() };
+        s.merge(v);
+        let o = self.off(j);
+        self.set_u64(o, s.lo);
+        self.set_u64(o + 8, s.hi);
+        self.set_u64(o + 16, s.tail);
+        if self.layout.slot_kind(j) == SlotKind::AvgNumDyn {
+            self.set_u64(o + 24, s.n);
+        }
+        self.mark(j);
     }
 
     /// `add_num` over a `SumNumWide` slot (`num_add256`).
@@ -1583,6 +1709,7 @@ impl<'a> Rec<'a> {
             }
             SlotKind::NumSideMin | SlotKind::NumSideMax => AggSlot::NumSide(self.u64_at(self.off(j))),
             SlotKind::IntervalSum => AggSlot::IntervalSum(self.interval_sum(j)),
+            SlotKind::SumNumDyn | SlotKind::AvgNumDyn => AggSlot::NumDyn(self.num_dyn(j)),
         })
     }
 
@@ -1715,6 +1842,7 @@ impl<'a> Rec<'a> {
             SlotKind::IntervalMin => self.fold_interval(j, src.interval(j), true),
             SlotKind::IntervalMax => self.fold_interval(j, src.interval(j), false),
             SlotKind::IntervalSum => self.fold_interval_sum(j, &src.interval_sum(j))?,
+            SlotKind::SumNumDyn | SlotKind::AvgNumDyn => self.fold_num_dyn(j, &src.num_dyn(j)),
             SlotKind::AggState | SlotKind::NumSideMin | SlotKind::NumSideMax => unreachable!("fold_slots' own"),
         }
         Ok(())
@@ -6020,6 +6148,62 @@ mod num_add_tests {
 
     /// V4R-38: `num_add256` adds exactly across all four words (carries, signs); past |2^254| a finite sum is the sticky
     /// OVERFLOW code (never a wrap, never a value on the sentinel word); a special wins over a finite sum as `num_add`'s.
+    /// States folded in two halves, whatever the split, hold every value once: the sums, the counts, the largest display
+    /// scale, the side values of both halves; a special wins, two different ones are NaN; a sum past the range keeps the
+    /// source's as a side value.
+    #[test]
+    fn num_dyn_states_merge_exactly() {
+        let node = |v: u64| {
+            let n = Box::leak(Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [v, 0] }));
+            n.next = n;
+            n as *mut NumNode
+        };
+        let of = |sum: i128, d: u64, side: &[u64]| {
+            let mut s = NumDyn { n: 1, ..NumDyn::default() };
+            s.set_sum(sum);
+            s.widen(d);
+            // SAFETY: rings of one node, just made
+            side.iter().for_each(|&v| unsafe { s.join(node(v)) });
+            s
+        };
+        let sides = |s: &NumDyn| {
+            let (mut out, first) = (Vec::new(), s.side());
+            let mut p = first;
+            while !p.is_null() {
+                // SAFETY: a live node of `s`'s ring
+                unsafe {
+                    out.push((*p).raw[0]);
+                    p = (*p).next;
+                }
+                if p == first {
+                    break;
+                }
+            }
+            out.sort();
+            out
+        };
+        let mut a = of(-5, 2, &[1, 2, 3]);
+        a.merge(&of(7, 9, &[]));
+        a.merge(&of(1, 0, &[4, 5]));
+        assert_eq!((a.sum(), a.dscale(), a.n, sides(&a)), (3, 9, 3, vec![1, 2, 3, 4, 5]));
+        let mut b = NumDyn::default();
+        b.merge(&a);
+        assert_eq!((b.sum(), b.n, sides(&b)), (3, 3, vec![1, 2, 3, 4, 5]), "an empty state takes the ring");
+        let big = (1i128 << 126) - 1;
+        let mut c = of(big, 0, &[]);
+        c.merge(&of(8, 0, &[]));
+        assert_eq!((c.sum(), sides(&c)), (big, vec![8]), "past the range: the source's sum aside");
+        let mut d = of(4, 0, &[]);
+        d.add_special(2);
+        c.merge(&d);
+        assert_eq!((c.special(), c.lo), (true, 2));
+        let mut e = of(4, 0, &[]);
+        e.add_special(3);
+        c.merge(&e);
+        c.merge(&of(1, 0, &[]));
+        assert_eq!((c.special(), c.lo as i64, c.n), (true, NUM_SP_NAN, 5));
+    }
+
     #[test]
     fn num_add256_is_exact_and_sticky() {
         assert_eq!(num_add256(w(5), w(-7)), w(-2));

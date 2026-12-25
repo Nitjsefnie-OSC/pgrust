@@ -38,7 +38,8 @@ pub(crate) fn class_in(cx: &impl Site, a: &AggDecl<'_>, trees: bool, mcx: Mcx<'_
     if class_kind(a) == KindId::ClassNumPacked && past_word && !(trees && crate::ops::agg::trans::plain::of_agg(a, mcx).is_some()) {
         return crate::ops::agg::numeric::num_carry::datum(cx, a, &VARLENA);
     }
-    crate::face::fold::class(cx, class_kind(a))
+    let class = crate::face::fold::class(cx, class_kind(a));
+    crate::ops::agg::numeric::num_dyn::of(a).unwrap_or(class)
 }
 
 /// class.num_varlena over a decl whose register decompose chose packed (D297's wide case): each call sees the `Var`

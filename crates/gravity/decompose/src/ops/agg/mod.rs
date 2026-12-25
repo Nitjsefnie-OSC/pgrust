@@ -23,7 +23,7 @@ use crate::ops::shared::agg_class::{Class, Ext, Mods, Split, Trans};
 use crate::ops::agg::trans::table as aggtab;
 use crate::catalog::typefacts;
 use crate::ops::shared::sort::{KeyImage, NO_SCALE};
-use crate::ops::shared::agg::{AggDecl, FinalForm, GroupDecl, GroupForm, KeyDecl, Register, SetDecl, Stripped, TwoPassDecl, AGG_HASHED, AGG_MIXED, AGG_PLAIN, AGG_SORTED, NONE, NULL_ARM, STAT_REG_ROAD, fold_of, stat_slot};
+use crate::ops::shared::agg::{AggDecl, FinalForm, GroupDecl, GroupForm, KeyDecl, Register, SetDecl, Stripped, TwoPassDecl, AGG_HASHED, AGG_MIXED, AGG_PLAIN, AGG_SORTED, NONE, NULL_ARM, NUM_SIDE_ROAD, STAT_REG_ROAD, fold_of, stat_slot};
 
 /// The kernel words in the runner's fact order (`par_hashagg::PARAM_*`): top-k, dense lo / hi, bits, order.
 pub const W_TOPK: u16 = 0;
@@ -123,6 +123,8 @@ struct Shape<'p> {
     empty_no_row: bool,
     /// D1292: the keys of a hashed group (`key_kind`'s `hashed`).
     hashed: bool,
+    /// A hashed group: its numeric sums with no decided scale fold in the record (`NUM_SIDE_ROAD`).
+    num_side: bool,
     /// NEW-numeric-1: an error the calls raise reaches the statement before any row left (`held_whole`): the statement's
     /// recheck licence the keyed extreme folds ahead under (construct C2).
     held: Option<crate::effects::Licence>,
@@ -146,7 +148,7 @@ struct Shape<'p> {
 
 impl<'p> Shape<'p> {
     fn new(arena: gravity_program::ArenaRef) -> Shape<'p> {
-        Shape { keys: ArenaVec::new_in(arena), aggs: ArenaVec::new_in(arena), key_kinds: ArenaVec::new_in(arena), slots: ArenaVec::new_in(arena), nn: true, row_count: NONE, pinned: ArenaVec::new_in(arena), empty_no_row: false, hashed: false, held: None, ties: false, row_form: false, int_text: false, read_junk: false, dropped: ArenaVec::new_in(arena) }
+        Shape { keys: ArenaVec::new_in(arena), aggs: ArenaVec::new_in(arena), key_kinds: ArenaVec::new_in(arena), slots: ArenaVec::new_in(arena), nn: true, row_count: NONE, pinned: ArenaVec::new_in(arena), empty_no_row: false, hashed: false, num_side: false, held: None, ties: false, row_form: false, int_text: false, read_junk: false, dropped: ArenaVec::new_in(arena) }
     }
 
     fn key(&mut self, b: &Builder<'p, '_>, child: &Open<'p>, resno: i16, coll: u32, k: Kind, id: i32) -> Result<u16, Refusal> {
@@ -403,7 +405,7 @@ fn map_agg<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, user_eq: bool) -> Result
         sh.int_text = false;
         sh.eq_op(b, a.grpOperators.get(i).copied().unwrap_or(0));
     }
-    sh.hashed = false;
+    (sh.num_side, sh.hashed) = (sh.hashed && b.facts.default_on_road_on(NUM_SIDE_ROAD), false);
     // D461: GROUPING() over a node without grouping sets is 0 (every argument is grouped): the one-set fold of `arm_lists`
     let (tlist, qual) = match [&a.plan.targetlist, &a.plan.qual].iter().any(|l| l.iter().any(has_grouping_func)) {
         true => {
@@ -1698,6 +1700,10 @@ fn cell<'p>(b: &Builder<'p, '_>, child: &Open<'p>, node: Node<'p>, sh: &mut Shap
         // 2^126), so its slot is the i256 one: class.num_packed still folds it (its i128 run in the window registers under
         // V4R-68's guard, rows x 10^digits <= 2^125, so the run never wraps between merges), each merge an i256 add
         trans = Trans::Abi(if reg == Register::AvgNum { SlotKind::AvgNumWide } else { SlotKind::SumNumWide });
+    } else if scale.is_none() && sh.num_side && matches!(class, Class::SumNum | Class::AvgNum) && mods.distinct == 0 && mods.order == 0 && mods.split == Split::Simple {
+        // hashed alone: a hosted state is the arena's, and a group of a hashed table must spill
+        trans = Trans::Abi(if class == Class::AvgNum { SlotKind::AvgNumDyn } else { SlotKind::SumNumDyn });
+        fires::fire("agg.num_side"); // shapecheck fire signal
     } else if scale.is_none() && mods.distinct == 0 && mods.order == 0 && matches!(class, Class::Min(Ext::Num) | Class::Max(Ext::Num)) && arg.is_some_and(|e| (sh.held.is_some() && stored_numeric(b, child, e)) || cte_one_dscale(b, child, e)) && !drains(child) {
         // NEW-numeric-1: the values' order keys in a word slot (class.num_packed's keyed extreme), not MinVar's hosted fold;
         // `settle_keyed` keeps it only where its layout can carry the tie flag (`LAYOUT_KEY_TIES`); it stays off a hash

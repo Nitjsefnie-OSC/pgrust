@@ -50,6 +50,11 @@ fn make_record(buf: &mut [u8; 256], layout: &RecordLayout, keys: &[u64], seed: u
                 v.accum((seed % 5000) as i64 * 3_600_000_000, (seed % 7) as i32 - 3, (seed % 3) as i32);
                 r.fold_interval_sum(j, &v).expect("unlicensed")
             }
+            SlotKind::SumNumDyn | SlotKind::AvgNumDyn => {
+                let mut v = gravity_abi::breaker::NumDyn { lo: seed % 5000, n: 1, ..Default::default() };
+                v.widen(seed % 9);
+                r.fold_num_dyn(j, &v)
+            }
             SlotKind::MinVar | SlotKind::MaxVar | SlotKind::AggState | SlotKind::NumSideMin | SlotKind::NumSideMax => {}
         }
     }

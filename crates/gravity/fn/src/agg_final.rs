@@ -140,12 +140,19 @@ pub const SP_OVERFLOW: i64 = 4;
 /// definition in the layout home (gravity_abi breaker.rs, beside the sum add that tests it).
 pub use gravity_abi::breaker::NUM_SUM_HI_LIMIT as SUM_HI_LIMIT;
 
+/// Special `code`'s sign word (`None`: `SP_OVERFLOW`).
+fn special_sign(code: i64) -> Option<u16> {
+    match code {
+        SP_NAN => Some(adt_numeric::NUMERIC_NAN),
+        SP_PINF => Some(adt_numeric::NUMERIC_PINF),
+        SP_NINF => Some(adt_numeric::NUMERIC_NINF),
+        _ => None,
+    }
+}
+
 fn special_ret(e: *mut ErrSlot, r: *mut Region, code: i64) -> Ret {
-    let sign = match code {
-        SP_NAN => adt_numeric::NUMERIC_NAN,
-        SP_PINF => adt_numeric::NUMERIC_PINF,
-        SP_NINF => adt_numeric::NUMERIC_NINF,
-        _ => return fail(e, Box::new(crate::PgError::error("gravity: a numeric sum past the packed sum's range (2^126)".to_string()).with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE))), // alloc: Cold
+    let Some(sign) = special_sign(code) else {
+        return fail(e, Box::new(crate::PgError::error("gravity: a numeric sum past the packed sum's range (2^126)".to_string()).with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE))); // alloc: Cold
     };
     let mut var = adt_numeric::NumericVar::new();
     var.sign = sign;
@@ -232,7 +239,7 @@ gravity_abi::host! {
     }
 }
 
-pub use raw::num_mantissa_within;
+pub use raw::{num_dyn_image, num_dyn_step, num_mantissa_within};
 use raw::datum_mantissa;
 
 gravity_abi::host! {
@@ -397,8 +404,7 @@ gravity_abi::host! {
 gravity_abi::host! {
     /// V4R-38 (B-lite): an i256 numeric mantissa sum (`gravity_abi::breaker::NumWide`: four little-endian words of two's
     /// complement, a special the `SENT_HI` sentinel on the top word with its code in word 0) as PostgreSQL's numeric at
-    /// `scale`: its decimal digits read back by `numeric_in` (dscale = the digits written after the point = `scale`, the image
-    /// canonical as `make_result` builds PG's sum). # Safety — `w` points at four readable words.
+    /// `scale` (dscale = `scale`, the image canonical as `make_result` builds PG's sum). # Safety — `w` points at four readable words.
     #[unwind]
     #[inline(always)]
     pub unsafe fn num_sum256(e: *mut ErrSlot, r: *mut Region, w: *const u64, scale: i64) -> Ret {
@@ -406,7 +412,7 @@ gravity_abi::host! {
         if w[3] as i64 == SENT_HI {
             return special_ret(e, r, w[0] as i64);
         }
-        match wide_image(w, scale) {
+        match wide_image(w, scale, scale) {
             Ok(img) => region_copy(r, img.as_bytes()),
             Err(err) => fail(e, err),
         }
@@ -425,17 +431,44 @@ gravity_abi::host! {
         if w[3] as i64 == SENT_HI {
             return special_ret(e, r, w[0] as i64);
         }
-        match wide_image(w, scale).and_then(|img| adt_numeric::numeric_avg_div(img.num(), count)) {
+        match wide_image(w, scale, scale).and_then(|img| adt_numeric::numeric_avg_div(img.num(), count)) {
             Ok(img) => region_copy(r, img.as_bytes()),
             Err(err) => fail(e, err),
         }
     }
 }
 
-/// The i256 `w` × 10^-`scale` as a numeric image at dscale `scale`.
-fn wide_image(w: [u64; 4], scale: i64) -> types_error::PgResult<adt_numeric::NumericImage> {
-    let text = wide_text(w, scale as usize);
-    adt_numeric::numeric_in(&text, -1, None).map(|v| v.expect("a well-formed numeric literal"))
+/// The i256 `w` × 10^-`scale` as a numeric image of display scale `dscale`, which no digit of it lies past: its base-10000
+/// digits, the lowest padded to a whole one.
+pub fn wide_image(w: [u64; 4], scale: i64, dscale: i64) -> types_error::PgResult<adt_numeric::NumericImage> {
+    let (mut m, neg) = wide_abs(w);
+    // 256 bits are at most 21 digits, the padded one with them; a block of four may begin with zeros
+    let mut digits = [0 as adt_numeric::NumericDigit; 24];
+    let mut at = digits.len();
+    let mut put = |d: u64| {
+        at -= 1;
+        digits[at] = d as adt_numeric::NumericDigit;
+    };
+    let part = 10u64.pow((scale % 4) as u32);
+    if part != 1 {
+        put(wide_divrem(&mut m, part) * (10_000 / part));
+    }
+    while m[1..] != [0; 3] {
+        let mut four = wide_divrem(&mut m, 10_000_000_000_000_000);
+        for _ in 0..4 {
+            put(four % 10_000);
+            four /= 10_000;
+        }
+    }
+    let mut low = m[0];
+    while low != 0 {
+        put(low % 10_000);
+        low /= 10_000;
+    }
+    let digits = &digits[at..];
+    let ndigits = digits.len() as i32;
+    let sign = if neg { adt_numeric::NUMERIC_NEG } else { adt_numeric::NUMERIC_POS };
+    adt_numeric::make_result(adt_numeric::VarView { ndigits, weight: ndigits - 1 - (scale as i32 + 3) / 4, sign, dscale: dscale as i32, digits })
 }
 
 /// V4R-38: `w`'s magnitude (its two's complement negated when the top bit is set) and sign.
@@ -454,12 +487,18 @@ pub fn wide_abs(w: [u64; 4]) -> ([u64; 4], bool) {
 
 /// V4R-38: magnitude `m` divided in place by `d`, the remainder returned.
 pub fn wide_divrem(m: &mut [u64; 4], d: u64) -> u64 {
-    let mut rem = 0u128;
-    for i in (0..4).rev() {
-        let cur = rem << 64 | m[i] as u128;
-        (m[i], rem) = ((cur / d as u128) as u64, cur % d as u128);
+    let mut rem = 0u64;
+    for w in m.iter_mut().rev() {
+        if rem == 0 {
+            (*w, rem) = (*w / d, *w % d);
+            continue;
+        }
+        // rem < d: the quotient is one word
+        let low = *w;
+        *w = (((rem as u128) << 64 | low as u128) / d as u128) as u64;
+        rem = low.wrapping_sub(w.wrapping_mul(d));
     }
-    rem as u64
+    rem
 }
 
 /// V4R-38: magnitude `m` × `k` + `add` in place; false when it passes 256 bits.
@@ -470,26 +509,6 @@ pub fn wide_mul_add(m: &mut [u64; 4], k: u64, add: u64) -> bool {
         (m[i], carry) = (v as u64, v >> 64);
     }
     carry == 0
-}
-
-/// The i256 `w` as decimal text with `scale` digits after the point (`-12.345000`).
-pub fn wide_text(w: [u64; 4], scale: usize) -> String {
-    let (mut m, neg) = wide_abs(w);
-    let mut digits = Vec::with_capacity(80); // alloc: Cold
-    while m != [0; 4] || digits.len() <= scale {
-        digits.push(b'0' + wide_divrem(&mut m, 10) as u8); // alloc: Cold
-    }
-    let mut s = String::with_capacity(digits.len() + 2); // alloc: Cold
-    if neg {
-        s.push('-');
-    }
-    for (i, d) in digits.iter().rev().enumerate() {
-        if scale > 0 && i == digits.len() - scale {
-            s.push('.');
-        }
-        s.push(*d as char);
-    }
-    s
 }
 
 fn i128_of(lo: i64, hi: i64) -> i128 {

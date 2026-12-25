@@ -23,6 +23,7 @@ pub(crate) fn slot_valid(l: &RecordLayout, slot: u16) -> CellValid {
         }
         SlotKind::Count => CellValid::Always,
         SlotKind::AvgI128 | SlotKind::AvgNum => CellValid::NonZeroAt(off + 16),
+        SlotKind::AvgNumDyn => CellValid::NonZeroAt(off + 24),
         SlotKind::MinVar | SlotKind::MaxVar | SlotKind::F64Accum => CellValid::NonZeroAt(off),
         SlotKind::MinCode => CellValid::Always,
         _ if l.flags & LAYOUT_IMPLICIT_COUNT != 0 => CellValid::Opened(l.sentinel_off()),

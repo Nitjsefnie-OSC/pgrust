@@ -349,8 +349,8 @@ impl<'g, 'p> GroupRec<'g, 'p> {
     /// Table `t`'s image cursor (its AggState's arena words), where a min / max over codes copies its text (D277) and a
     /// varlena key keeps its output copy (M6 L0-l); `None` when none does.
     pub fn images(&self, b: &mut FunctionBuilder<'_>, env: &Env, t: &TableDecl) -> Option<Value> {
-        // N13: a keyed numeric extreme's side copies take the cursor too
-        let keyed = self.aggs.iter().any(|a| crate::ops::shared::agg::order_keyed(&a.d));
+        // N13: a keyed numeric extreme's side copies take the cursor too, as a numeric sum's side values (num_dyn.rs)
+        let keyed = self.aggs.iter().any(|a| crate::ops::shared::agg::order_keyed(&a.d) || crate::ops::agg::numeric::num_dyn::of(&a.d).is_some());
         let (copies, at) = (keyed || self.aggs.iter().any(|a| crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode) || (0..self.reps.len()).any(|i| crate::table::emit_key::copies(self, i)), core::mem::offset_of!(gravity_kernels::host_abi::AggState, arena_cur));
         copies.then(|| crate::table::bypass::state(b, env, t)).map(|st| b.ptr_add(st, env.zero, 1, at as i32))
     }

@@ -12,8 +12,9 @@
 //!
 //! Only where nothing outside the table and its pool holds an image (no spill or destage yet: a written record names
 //! its images until the spill inlines them; no text min / max or numeric side copy, whose copies a code front's
-//! records hold while a flush runs) and the lowerer named the copy slots (`T1::img_slots`).
-use gravity_abi::breaker::{img_chunk, img_data_off, img_extent, img_fill, img_mark, img_open_chunk, img_set_fill, img_unmark_all, SlotKind, T1};
+//! records hold while a flush runs; no side value of a numeric sum, `NumDyn`, whose ring names its values by address) and
+//! the lowerer named the copy slots (`T1::img_slots`).
+use gravity_abi::breaker::{img_chunk, img_data_off, img_extent, img_fill, img_mark, img_open_chunk, img_set_fill, img_unmark_all, Rec, SlotKind, T1};
 use gravity_abi::breaker::{IMG_SLOTS_KNOWN, IMG_SLOTS_MAX, IMG_SLOT_PLAIN, IMG_SLOT_TAGGED, IMG_TAG_COPY, MINCODE_NONE, T1_IMAGE_CHUNK};
 use gravity_fn::arena::{AVec, OpArena, Refused};
 
@@ -35,6 +36,11 @@ pub(crate) unsafe fn scratch_bound(t: *mut T1) -> usize {
     }
     let copies = (0..layout.nslots().min(IMG_SLOTS_MAX)).filter(|&j| matches!(mask >> (2 * j) & 3, IMG_SLOT_PLAIN | IMG_SLOT_TAGGED)).count();
     16 * (*t).buffered as usize * copies
+}
+
+/// Whether a numeric sum of record `r` holds side values.
+fn has_side(r: &Rec<'_>) -> bool {
+    (0..r.layout.nslots()).any(|j| matches!(r.layout.slot_kind(j), SlotKind::SumNumDyn | SlotKind::AvgNumDyn) && r.valid(j) && !r.num_dyn(j).side().is_null())
 }
 
 /// The live images of table `t` slid down its arena when the arena grew past `RECLAIM_MIN` and twice what the last
@@ -75,6 +81,7 @@ pub(crate) unsafe fn reclaim(t: *mut T1, a: &OpArena) -> Result<bool, Refused> {
         }
     }
     let slots = slots.as_slice(a);
+    let sums = layout.slot_kinds().iter().any(|k| matches!(k, SlotKind::SumNumDyn | SlotKind::AvgNumDyn));
     let mut by_base = AVec::<(usize, usize)>::with_capacity(a, chunks.len())?;
     for (i, c) in chunks.iter().enumerate() {
         by_base.push(a, (c.0, i))?;
@@ -88,6 +95,9 @@ pub(crate) unsafe fn reclaim(t: *mut T1, a: &OpArena) -> Result<bool, Refused> {
         for b in (*t).chain(part) {
             for i in 0..b.recs {
                 let r = b.ptr.add(i * rec) as *mut u8;
+                if sums && has_side(&Rec::at(r, layout)) {
+                    return Ok(false);
+                }
                 for &(off, tagged) in slots {
                     let p = r.add(off) as *mut u64;
                     let v = p.read_unaligned();

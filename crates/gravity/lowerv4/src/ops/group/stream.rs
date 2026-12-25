@@ -154,7 +154,7 @@ pub(crate) fn make<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize) -> PgBox<'g,
     if let Some(d) = distinct.as_mut() {
         d.set_at = at(W_RECORD + rec.layout.size().div_ceil(8) as u8); // the set's words after the record's
     }
-    let copies = rec.aggs.iter().any(|a| crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode || crate::ops::shared::agg::order_keyed(&a.d)) || (0..rec.reps.len()).any(|i| crate::table::emit_key::copies(&rec, i)); // N13: a keyed numeric extreme's side copies
+    let copies = rec.aggs.iter().any(|a| crate::props::class_kind(&a.d) == KindId::ClassMinmaxCode || crate::ops::shared::agg::order_keyed(&a.d) || crate::ops::agg::numeric::num_dyn::of(&a.d).is_some()) || (0..rec.reps.len()).any(|i| crate::table::emit_key::copies(&rec, i)); // N13: a keyed numeric extreme's side copies
     let ncols = g.keys.iter().map(|kd| kd.resno.max(0) as usize).max().unwrap_or(0);
     let count = !rec.sentinel_owned() && distinct.is_none();
     let flag = union.map(|(union, _)| px.frame_word(WordKey::UnionFlag { union }));

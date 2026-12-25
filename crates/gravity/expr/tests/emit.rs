@@ -2872,8 +2872,7 @@ fn constant_spans_match_the_incumbent() {
     let mut spans = 0;
     for (time, day, month) in [(HOUR, 0, 0), (6 * HOUR, 0, 0), (0, 1, 0), (HOUR, 7, 0), (1, 0, 0), (777, 0, 0), (1 << 20, 0, 0), (i64::MAX / 2, 0, 0), (1 << 61, 0, 0), (0, 0, 0), (-HOUR, 0, 0), (0, 0, 1), (i64::MIN, i32::MIN, i32::MIN), (i64::MAX, i32::MAX, i32::MAX)] {
         for origin in [EPOCH, 0, 777, TS_MIN, TS_END - 1, i64::MAX] {
-            let origin = move |m| konst(m, TIMESTAMPOID, 8, true, Some(Datum::from_i64(origin)));
-            cases.push(tc(leak(format!("date_bin {time} {day} {month} #{spans}")), &[TIMESTAMPOID], &rows, TIMESTAMPOID, move |m| funcexpr(m, 6177, TIMESTAMPOID, 0, &[interval_const(m, time, day, month), scan_var(m, 1, TIMESTAMPOID), origin(m)])));
+            cases.push(tc(leak(format!("date_bin {time} {day} {month} #{spans}")), &[TIMESTAMPOID], &rows, TIMESTAMPOID, move |m| funcexpr(m, 6177, TIMESTAMPOID, 0, &[interval_const(m, time, day, month), scan_var(m, 1, TIMESTAMPOID), konst(m, TIMESTAMPOID, 8, true, Some(Datum::from_i64(origin)))])));
             spans += 1;
         }
         for f in [2032, 2033] {

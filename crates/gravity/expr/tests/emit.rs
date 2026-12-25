@@ -2827,6 +2827,11 @@ fn ts_rows() -> Vec<Vec<Word>> {
 const PART_UNITS: [&str; 15] = ["microseconds", "minute", "hour", "day", "month", "quarter", "year", "dow", "isodow", "doy", "decade", "century", "millennium", "MINUTE", "week"];
 const TRUNC_UNITS: [&str; 11] = ["microseconds", "milliseconds", "second", "minute", "hour", "day", "month", "quarter", "year", "Hour", "week"];
 
+/// `[a, b]`, or `[b, a]`.
+fn swapped<T>(flip: bool, a: T, b: T) -> [T; 2] {
+    if flip { [b, a] } else { [a, b] }
+}
+
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
@@ -2955,8 +2960,7 @@ fn integers_against_numerics_match_the_incumbent() {
     let mut cases = Vec::new();
     for f in 1718..=1723 {
         for flip in [false, true] {
-            let pair = move |a, b| if flip { [b, a] } else { [a, b] };
-            cases.push(tc(leak(format!("{f} {flip} column")), &[INT8OID, NUMERICOID], &pairs, BOOLOID, move |m| opexpr(m, f, BOOLOID, 0, &pair(step(m, 1781, &[scan_var(m, 1, INT8OID)]), scan_var(m, 2, NUMERICOID)))));
+            cases.push(tc(leak(format!("{f} {flip} column")), &[INT8OID, NUMERICOID], &pairs, BOOLOID, move |m| opexpr(m, f, BOOLOID, 0, &swapped(flip, step(m, 1781, &[scan_var(m, 1, INT8OID)]), scan_var(m, 2, NUMERICOID)))));
             for bound in 0..3 {
                 cases.push(tc(leak(format!("{f} {flip} bound {bound}")), &[INT8OID, INT8OID], &bounds, BOOLOID, move |m| {
                     let n = step(m, 1781, &[scan_var(m, 2, INT8OID)]);
@@ -2965,7 +2969,7 @@ fn integers_against_numerics_match_the_incumbent() {
                         1 => step(m, 1727, &[numeric_const(m, 150, 0), n]),
                         _ => step(m, 1726, &[step(m, 1727, &[n, numeric_const(m, 7, 0)]), konst(m, NUMERICOID, -1, false, num("1.000000000000000000000000000000000000000001").map(Datum::from_u64))]),
                     };
-                    opexpr(m, f, BOOLOID, 0, &pair(step(m, 1781, &[scan_var(m, 1, INT8OID)]), b))
+                    opexpr(m, f, BOOLOID, 0, &swapped(flip, step(m, 1781, &[scan_var(m, 1, INT8OID)]), b))
                 }));
             }
         }

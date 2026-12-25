@@ -297,12 +297,7 @@ pub fn union(keys: &[TrgmKey], siglen: usize) -> Vec<u8> {
     let mut base = vec![0u8; siglen];
     for k in keys {
         if unionkey(&mut base, k, siglen) {
-            // gtrgm_union (trgm_gist.c:578) overwrites the flag with
-            // ALLISTRUE alone, unlike gtrgm_alloc's SIGNKEY|ALLISTRUE.
-            let mut img = Vec::with_capacity(TRGMHDRSIZE);
-            img.extend_from_slice(&varsize_header(TRGMHDRSIZE));
-            img.push(ALLISTRUE);
-            return img;
+            return encode_signkey(true, &[]);
         }
     }
     encode_signkey(false, &base)
@@ -528,15 +523,13 @@ pub fn picksplit(
 mod tests {
     use super::*;
 
-    // gtrgm_union with an ALLISTRUE input stores flag 0x04 alone
-    // (trgm_gist.c:578); gtrgm_alloc's keys keep SIGNKEY|ALLISTRUE.
+    // Without SIGNKEY a C server takes the union for an empty key and loses its entries on insert.
     #[test]
-    fn union_of_alltrue_stores_allistrue_alone() {
+    fn union_of_alltrue_keeps_signkey() {
         let img = union(&[TrgmKey::Sign(vec![0u8; 12]), TrgmKey::AllTrue], 12);
         assert_eq!(img.len(), TRGMHDRSIZE);
-        assert_eq!(img[4], ALLISTRUE);
+        assert_eq!(img[4], SIGNKEY | ALLISTRUE);
         assert!(matches!(decode_key(&img).unwrap(), TrgmKey::AllTrue));
-        assert_eq!(encode_signkey(true, &[])[4], SIGNKEY | ALLISTRUE);
         assert_eq!(union(&[TrgmKey::Sign(vec![0u8; 12])], 12)[4], SIGNKEY);
     }
 

@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use conf::{escape_quotes, escape_quotes_bki, readfile, replace_guc_value, replace_token, writefile};
 
 const PG_MAJORVERSION: &str = "18";
-const PG_VERSION: &str = "18.6";
+const PG_VERSION: &str = "18.7";
 const BLCKSZ: i32 = 8192;
 const DEFAULT_MIN_WAL_SEGS: i32 = 5;
 const DEFAULT_MAX_WAL_SEGS: i32 = 64;
@@ -402,7 +402,7 @@ fn effective_user() -> String {
 }
 
 fn set_info_version() -> String {
-    // "18.6" -> "18.06.0000" (+ trailing letters, if any).
+    // "18.7" -> "18.07.0000" (+ trailing letters, if any).
     let v = PG_VERSION;
     let numeric_end = v.rfind(|c: char| c.is_ascii_digit()).map_or(v.len(), |p| p + 1);
     let letters = &v[numeric_end..];

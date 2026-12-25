@@ -165,7 +165,7 @@ pub const PG_TLS1_2_VERSION: i32 = 3;
 pub const PG_TLS1_3_VERSION: i32 = 4;
 pub const PG_TLS1_VERSION: i32 = 1;
 pub const PG_TLS_ANY: i32 = 0;
-pub const PG_VERSION_NUM: i32 = 180006;
+pub const PG_VERSION_NUM: i32 = 180007;
 pub const PLAN_CACHE_MODE_AUTO: i32 = 0;
 pub const PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN: i32 = 2;
 pub const PLAN_CACHE_MODE_FORCE_GENERIC_PLAN: i32 = 1;
@@ -184,7 +184,7 @@ pub const REGEX_ENGINE_AUTO: i32 = 2;
 // because guc_tables already owns the SQL-visible `server_version` default,
 // which references PG_COMPAT_VERSION below.
 pub const PGRUST_VERSION: &str = "0.4-beta";
-pub const PG_COMPAT_VERSION: &str = "18.6";
+pub const PG_COMPAT_VERSION: &str = "18.7";
 // The build id beside PGRUST_VERSION ("pgrust 0.4-beta, build 1a2b3c4"). It is
 // NOT a build-time const here: a per-commit value in guc_tables would
 // recompile every crate that depends on guc_tables after each commit. The
@@ -213,7 +213,7 @@ pub fn pgrust_build_suffix() -> &'static str {
 /// pgrust's identity as every banner prints it: "pgrust 0.4-beta, build
 /// 1a2b3c4", or "pgrust 0.4-beta" with no build id. `postgres --version`
 /// never carries it: C pg_ctl / initdb / pg_upgrade / pg_rewind compare that
-/// line byte for byte with "postgres (PostgreSQL) 18.6".
+/// line byte for byte with "postgres (PostgreSQL) 18.7".
 pub fn pgrust_identity() -> String {
     format!("pgrust {PGRUST_VERSION}{}", pgrust_build_suffix())
 }

@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/postgres-cves.py
-            postgres-reference.lock
+            crates/backend/utils/misc/guc_tables/src/consts.rs
             Cargo.lock
           sparse-checkout-cone-mode: false
       - run: python3 -m doctest scripts/postgres-cves.py

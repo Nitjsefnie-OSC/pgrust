@@ -20,7 +20,7 @@ mod wasm_lc {
 use wasm_lc::*;
 
 // Byte-identical to C: C pg_ctl / initdb / pg_upgrade / pg_rewind refuse any other line.
-pub const PG_BACKEND_VERSIONSTR: &str = "postgres (PostgreSQL) 18.6\n";
+pub const PG_BACKEND_VERSIONSTR: &str = "postgres (PostgreSQL) 18.7\n";
 pub const PGRUST_BUILD_ID: &str = env!("PGRUST_BUILD_ID");
 
 const SRC: &str = "src/backend/main/main.c";
@@ -599,9 +599,9 @@ mod tests {
     fn version_names_pgrust_and_the_compatible_postgres() {
         assert_eq!(
             version_banner(),
-            format!("pgrust {} (PostgreSQL 18.6 compatible)\n", guc_tables::consts::PGRUST_VERSION)
+            format!("pgrust {} (PostgreSQL 18.7 compatible)\n", guc_tables::consts::PGRUST_VERSION)
         );
-        assert_eq!(PG_BACKEND_VERSIONSTR, "postgres (PostgreSQL) 18.6\n", "-V stays PostgreSQL's for initdb / pg_ctl");
+        assert_eq!(PG_BACKEND_VERSIONSTR, "postgres (PostgreSQL) 18.7\n", "-V stays PostgreSQL's for initdb / pg_ctl");
     }
 
     /// the policy's prctl state, by what it set: off except advised ranges (1 | PR_THP_DISABLE_EXCEPT_ADVISED),
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn version_option_answers_exactly_as_c_postgres() {
-        assert_eq!(PG_BACKEND_VERSIONSTR, "postgres (PostgreSQL) 18.6\n");
+        assert_eq!(PG_BACKEND_VERSIONSTR, "postgres (PostgreSQL) 18.7\n");
         assert!(!PG_BACKEND_VERSIONSTR.contains("pgrust"));
     }
 

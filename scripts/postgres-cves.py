@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """File an issue for every published security hole this server may have and that is not on record yet.
 
-- PostgreSQL: its advisory table, the holes of the major version named in postgres-reference.lock that were fixed after the
-  minor version named there or have no fix yet; one issue for each release that fixes them.
+- PostgreSQL: its advisory table, the holes of the major version this server reports that were fixed after the minor
+  version it reports (PG_COMPAT_VERSION, raised once every fix of a release is in) or have no fix yet; one issue for each
+  release that fixes them.
 - The libraries built in: OpenSSL's list for the version in Cargo.lock, and the advisories of osv.dev for every other crate
   in it (those marked informational left out); one issue for all of them.
 
@@ -145,7 +146,7 @@ Each one is tried on this server and then ticked: fixed here, or shown not to ap
 
 ## Environment / Context
 
-`postgres-reference.lock` names {base}. Release notes: https://www.postgresql.org/docs/release/{version + '/' if version else ''}
+The server reports {base}. Release notes: https://www.postgresql.org/docs/release/{version + '/' if version else ''}
 
 ## Discovered During
 
@@ -172,7 +173,8 @@ def gh(*args):
 
 def main():
     root = Path(__file__).parent.parent
-    base = re.search(r"^version=(\d+\.\d+)$", (root / "postgres-reference.lock").read_text(), re.M)[1]
+    consts = (root / "crates/backend/utils/misc/guc_tables/src/consts.rs").read_text()
+    base = re.search(r'PG_COMPAT_VERSION: &str = "(\d+\.\d+)"', consts)[1]
     table = rows(fetch(URL))
     if not any(v.startswith(base.split(".")[0] + ".") for r in table for v in r[1]):
         sys.exit(f"{URL}: no row for PostgreSQL {base.split('.')[0]} found; has the page changed?")

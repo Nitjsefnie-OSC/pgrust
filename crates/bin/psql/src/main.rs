@@ -24,7 +24,7 @@ use print::PrintOptions;
 use proto::{Conn, ExecStatus, QueryResult};
 
 /// The psql version whose behavior this port tracks.
-pub const PSQL_VERSION: &str = "18.6";
+pub const PSQL_VERSION: &str = "18.7";
 
 pub struct ConnParams {
     pub host: String,

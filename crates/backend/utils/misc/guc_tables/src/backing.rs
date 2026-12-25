@@ -557,7 +557,7 @@ int_var!(
     I_server_version_num,
     server_version_num,
     set_server_version_num,
-    180006
+    crate::consts::PG_VERSION_NUM
 ); // PG_VERSION_NUM
 int_var!(
     I_shared_memory_size_mb,

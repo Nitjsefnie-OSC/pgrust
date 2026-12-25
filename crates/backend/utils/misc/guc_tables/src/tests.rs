@@ -122,7 +122,7 @@ fn common_options_are_present_with_postgres_defaults() {
     );
     assert_eq!(
         find("server_version").default_value(),
-        GucDefaultValue::String(Some("18.6"))
+        GucDefaultValue::String(Some("18.7"))
     );
 }
 

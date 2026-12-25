@@ -110,7 +110,7 @@ unsafe fn with_node<R>(node: *mut NumNode, dscale: u64, f: impl FnOnce(Num<'_>) 
     }
 }
 
-/// Finite numeric payload `x` added to the side values of `s`: into the node it names, while that has the room. `false`:
+/// Finite numeric payload `x` added to the side values of `s`: into the first, or a roomier one in its place. `false`:
 /// `alloc` refused. # Safety: as `num_dyn_step`.
 #[cold]
 unsafe fn side_add(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u8) -> PgResult<bool> {
@@ -118,6 +118,7 @@ unsafe fn side_add(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u
     let x: Vec<u16> = x.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect(); // alloc: Cold
     let x = core::slice::from_raw_parts(x.as_ptr().cast::<u8>(), 2 * x.len());
     let held = s.side();
+    let held = if held.is_null() || !(*held).single() { core::ptr::null_mut() } else { held };
     let sum = if held.is_null() { None } else { Some(with_node(held, s.dscale(), |n| adt_numeric::numeric_add_common(n, Num::from_payload(x)))?) };
     let x = sum.as_ref().map_or(x, |v| v.payload());
     let mut node = held;
@@ -127,11 +128,13 @@ unsafe fn side_add(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u
         if node.is_null() {
             return Ok(false);
         }
-        node.write(NumNode { next: node, len: 0, cap: cap as u32, raw: [0; 2] });
-        if !held.is_null() {
-            ((*held).len, (*held).raw) = (0, [0; 2]);
+        node.write(NumNode { next: core::ptr::null_mut(), len: 0, cap: cap as u32, raw: [0; 2] });
+        if held.is_null() {
+            s.join(node, 1);
+        } else {
+            (*node).next = (*held).next;
+            s.set_side(node, s.sides());
         }
-        s.join(node);
     }
     core::ptr::copy_nonoverlapping(x.as_ptr(), node.add(1).cast::<u8>(), x.len());
     (*node).len = x.len() as u32;
@@ -140,7 +143,7 @@ unsafe fn side_add(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u
 
 /// Numeric payload `x` added to `s`; `alloc` gives a side value 8-aligned bytes of the statement's. `false`: it refused.
 /// # Safety
-/// The caller holds `s`, its side values live and no other state's.
+/// The caller holds `s`, its side values live and no other state's: a step after a merge writes to a source's.
 #[inline]
 pub unsafe fn num_dyn_step(s: &mut NumDyn, x: &[u8], alloc: impl FnOnce(usize) -> *mut u8) -> PgResult<bool> {
     s.n = s.n.wrapping_add(1);
@@ -172,14 +175,9 @@ pub unsafe fn num_dyn_image(s: &NumDyn, avg: bool) -> PgResult<NumericImage> {
         return Ok(NumericImage::special(special_sign(s.lo as i64).expect("a sum past its range is a side value")));
     }
     let mut v = dyn_image(s.sum(), s.dscale())?;
-    let first = s.side();
-    let mut node = first;
-    while !node.is_null() {
+    s.each_side(&mut |node| {
         v = with_node(node, s.dscale(), |n| adt_numeric::numeric_add_common(v.num(), n))?;
-        node = (*node).next;
-        if node == first {
-            break;
-        }
-    }
+        PgResult::Ok(())
+    })?;
     if avg { adt_numeric::numeric_avg_div(v.num(), s.n as i64) } else { Ok(v) }
 }

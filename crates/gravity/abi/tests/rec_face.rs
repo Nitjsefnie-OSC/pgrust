@@ -86,7 +86,7 @@ fn the_face_offsets_agree_with_the_record_accessors_on_every_kernel_layout() {
                     v.set_sum(-3);
                     v.widen(7);
                     r.fold_num_dyn(j, &v);
-                    assert_eq!([0, 8, 16].map(|k| word(&buf, off + k)), [-3i64 as u64, u64::MAX, 7 << 56], "{name} slot {j}: the sum, the display scale");
+                    assert_eq!([0, 8, 16].map(|k| word(&buf, off + k)), [-3i64 as u64, u64::MAX, 7 << 59], "{name} slot {j}: the sum, the display scale");
                 }
                 SlotKind::AvgI128 => {
                     r.add_avg(j, 9, 2);

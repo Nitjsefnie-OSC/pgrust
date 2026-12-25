@@ -12,7 +12,7 @@
 //!
 //! Only where nothing outside the table and its pool holds an image (no spill or destage yet: a written record names
 //! its images until the spill inlines them; no text min / max or numeric side copy, whose copies a code front's
-//! records hold while a flush runs; no side value of a numeric sum, `NumDyn`, whose ring names its values by address) and
+//! records hold while a flush runs; no side value of a numeric sum, `NumDyn`, whose chain names its values by address) and
 //! the lowerer named the copy slots (`T1::img_slots`).
 use gravity_abi::breaker::{img_chunk, img_data_off, img_extent, img_fill, img_mark, img_open_chunk, img_set_fill, img_unmark_all, Rec, SlotKind, T1};
 use gravity_abi::breaker::{IMG_SLOTS_KNOWN, IMG_SLOTS_MAX, IMG_SLOT_PLAIN, IMG_SLOT_TAGGED, IMG_TAG_COPY, MINCODE_NONE, T1_IMAGE_CHUNK};
@@ -40,7 +40,7 @@ pub(crate) unsafe fn scratch_bound(t: *mut T1) -> usize {
 
 /// Whether a numeric sum of record `r` holds side values.
 fn has_side(r: &Rec<'_>) -> bool {
-    (0..r.layout.nslots()).any(|j| matches!(r.layout.slot_kind(j), SlotKind::SumNumDyn | SlotKind::AvgNumDyn) && r.valid(j) && !r.num_dyn(j).side().is_null())
+    (0..r.layout.nslots()).any(|j| matches!(r.layout.slot_kind(j), SlotKind::SumNumDyn | SlotKind::AvgNumDyn) && r.valid(j) && r.num_dyn(j).sides() != 0)
 }
 
 /// The live images of table `t` slid down its arena when the arena grew past `RECLAIM_MIN` and twice what the last

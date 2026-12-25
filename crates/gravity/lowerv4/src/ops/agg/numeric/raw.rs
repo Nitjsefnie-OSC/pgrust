@@ -104,7 +104,7 @@ pub(crate) mod dynsum {
             or_stash(done.and_then(|r| r).map(|kept| kept as u64))
         }
 
-        /// The state at `from` added to the one at `into` (four words each), `from` given up.
+        /// The state at `from` added to the one at `into` (four words each).
         /// # Safety: both states live, held by the caller alone.
         pub(crate) unsafe fn num_dyn_merge(into: u64, from: u64) {
             (*(into as *mut NumDyn)).merge(&*(from as *const NumDyn));

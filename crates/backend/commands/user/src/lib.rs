@@ -894,7 +894,7 @@ pub fn AlterRole<'mcx, 'a>(
         }
     }
 
-    if drolemembers.is_some() && !adt_acl::is_admin_of_role(currentUserId, roleid)? {
+    if drolemembers.is_some() && !adt_acl::has_admin_privs_of_role(currentUserId, roleid)? {
         return Err(err_detail(
             "permission denied to alter role",
             format!(
@@ -1951,7 +1951,7 @@ fn check_role_membership_authorization<'mcx>(
                 ERRCODE_INSUFFICIENT_PRIVILEGE,
             ));
         }
-    } else if !adt_acl::is_admin_of_role(currentUserId, roleid)? {
+    } else if !adt_acl::has_admin_privs_of_role(currentUserId, roleid)? {
         let name = get_user_name_from_id(mcx, roleid)?;
         let verb = if is_grant { "grant" } else { "revoke" };
         return Err(err_detail(

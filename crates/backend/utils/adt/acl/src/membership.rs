@@ -259,6 +259,14 @@ pub fn is_admin_of_role(member: Oid, role: Oid) -> PgResult<bool> {
     Ok(admin_role != InvalidOid)
 }
 
+// Admin option through inherited grants only: what select_best_admin can name a grantor from.
+pub fn has_admin_privs_of_role(member: Oid, role: Oid) -> PgResult<bool> {
+    if superuser::superuser_arg(member)? {
+        return Ok(true);
+    }
+    Ok(select_best_admin(member, role)? != InvalidOid)
+}
+
 pub fn select_best_admin(member: Oid, role: Oid) -> PgResult<Oid> {
     if member == role {
         return Ok(InvalidOid);

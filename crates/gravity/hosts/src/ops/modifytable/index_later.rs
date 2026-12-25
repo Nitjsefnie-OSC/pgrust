@@ -37,6 +37,10 @@ pub(crate) struct Later {
     index: types_core::Oid,
     /// What a column's datum is XORed with, and a NULL's word.
     columns: Vec<(u64, u64)>,
+    /// A unique index's float columns (their datum's bytes, 0 another type), and whether one brought a zero or a NaN whose
+    /// bits are not its value's usual ones: equal keys then sort by value, else by their bits.
+    floats: Vec<u8>,
+    odd: bool,
     words: Vec<u64>,
     unique: bool,
     /// The last entries, whose rows are not in the heap yet (rows_later.rs).
@@ -55,7 +59,14 @@ impl Later {
             return None;
         }
         let columns = index.rd_indoption.iter().take(n).map(|&o| (if o & INDOPTION_DESC != 0 { !SIGN } else { SIGN }, if o & INDOPTION_NULLS_FIRST != 0 { 0 } else { u64::MAX })).collect(); // alloc: Exec
-        let l = Rc::new(RefCell::new(Later { heap: heap.rd_id, index: index.rd_id, columns, words: Vec::new(), unique: form.indisunique, waiting: 0 })); // alloc: Exec
+        let float = |&t: &types_core::Oid| match t {
+            types_core::catalog::FLOAT4OID => 4,
+            types_core::catalog::FLOAT8OID => 8,
+            _ => 0,
+        };
+        let floats: Vec<u8> = index.rd_opcintype.iter().take(if form.indisunique { n } else { 0 }).map(float).collect(); // alloc: Exec
+        let floats = if floats.iter().all(|&f| f == 0) { Vec::new() } else { floats }; // alloc: Exec
+        let l = Rc::new(RefCell::new(Later { heap: heap.rd_id, index: index.rd_id, columns, floats, odd: false, words: Vec::new(), unique: form.indisunique, waiting: 0 })); // alloc: Exec
         later(Held::Entries(Rc::clone(&l))).then_some(l)
     }
 
@@ -80,6 +91,7 @@ impl Later {
             self.words.push(if nulls[c] { null } else { keys[c].as_u64() ^ flip }); // alloc: Exec
         }
         self.words.push(last); // alloc: Exec
+        self.odd |= self.floats.iter().enumerate().any(|(c, &f)| !nulls[c] && usual(f, keys[c].as_u64()) != keys[c].as_u64());
         self.waiting += tid.is_none() as usize;
         tid.is_some() && self.is_full()
     }
@@ -99,8 +111,9 @@ impl Later {
     pub(crate) fn put(&mut self, heap: &Relation<'static>, index: &Relation<'static>) -> PgResult<()> {
         let n = self.columns.len();
         debug_assert_eq!(self.waiting, 0);
+        let odd = core::mem::take(&mut self.odd);
         macro_rules! sorted {
-            ($($w:literal)*) => { match n + 1 { $($w => sort::<$w>(&mut self.words),)* _ => unreachable!("COLUMNS") } };
+            ($($w:literal)*) => { match n + 1 { $($w if odd => sort_by_value::<$w>(&mut self.words, &self.columns, &self.floats), $w => sort::<$w>(&mut self.words),)* _ => unreachable!("COLUMNS") } };
         }
         sorted!(2 3 4 5 6 7 8 9 10 11 12 13);
         let scratch = NodeScratch::new("GravityIndexLater");
@@ -145,6 +158,22 @@ fn sort<const W: usize>(words: &mut [u64]) {
     words.as_chunks_mut::<W>().0.sort_unstable();
 }
 
+/// The float datum `w` of `bytes` bytes with a zero's sign and a NaN's bits left out; any other type's as it is.
+fn usual(bytes: u8, w: u64) -> u64 {
+    let of = |zero: bool, nan: bool, d: Datum| if zero { 0 } else if nan { d.as_u64() } else { w };
+    match bytes {
+        4 => of(f32::from_bits(w as u32) == 0.0, f32::from_bits(w as u32).is_nan(), Datum::from_f32(f32::NAN)),
+        8 => of(f64::from_bits(w) == 0.0, f64::from_bits(w).is_nan(), Datum::from_f64(f64::NAN)),
+        _ => w,
+    }
+}
+
+/// `sort` with equal floats of different bits side by side, in their rows' order.
+fn sort_by_value<const W: usize>(words: &mut [u64], columns: &[(u64, u64)], floats: &[u8]) {
+    let key = |e: &[u64; W]| -> [u64; W] { core::array::from_fn(|c| floats.get(c).map_or(e[c], |&f| usual(f, e[c] ^ columns[c].0) ^ columns[c].0)) };
+    words.as_chunks_mut::<W>().0.sort_unstable_by_key(key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,7 +182,7 @@ mod tests {
     /// lands in its own entry alone, beside its row and its NULL bits.
     #[test]
     fn an_entry_waits_for_its_place() {
-        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX), (!SIGN, 0)], words: Vec::new(), unique: true, waiting: 0 };
+        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX), (!SIGN, 0)], floats: Vec::new(), odd: false, words: Vec::new(), unique: true, waiting: 0 };
         let (at, null) = (|b, o| ItemPointerData::new(b, o), [false, true]);
         assert!(!l.push(&[Datum::from_i32(-1), Datum::from_i32(5)], &[false; 2], Some(&at(7, 3))));
         assert!(!l.push(&[Datum::from_i32(4), Datum::null()], &null, None));
@@ -167,5 +196,22 @@ mod tests {
         l.push(&[Datum::from_i32(1), Datum::from_i32(1)], &[false; 2], None);
         l.place([].into_iter());
         assert_eq!((l.len(), l.waiting), (3, 0));
+    }
+
+    /// -0 and 0, and NaNs of any bits, are one key: they lie side by side, the earlier row first.
+    #[test]
+    fn equal_floats_of_other_bits_sort_together() {
+        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX)], floats: vec![8], odd: false, words: Vec::new(), unique: true, waiting: 0 };
+        let mut rows = |v: &[f64]| {
+            v.iter().for_each(|&f| assert!(!l.push(&[Datum::from_f64(f)], &[false], Some(&ItemPointerData::new(1, 1)))));
+            let odd = core::mem::take(&mut l.odd);
+            if odd { sort_by_value::<2>(&mut l.words, &l.columns, &l.floats) } else { sort::<2>(&mut l.words) }
+            let order: Vec<u64> = l.words.chunks(2).map(|e| e[1] >> 47).collect();
+            l.words.clear();
+            (odd, order)
+        };
+        assert_eq!(rows(&[2.0, 0.0, 1.0]), (false, vec![1, 2, 0]));
+        let (odd, order) = rows(&[0.0, f64::NAN, 1.0, -0.0, -f64::NAN, 0.0]);
+        assert!(odd && order.windows(3).any(|w| w == [0, 3, 5]) && order.windows(2).any(|w| w == [1, 4]), "{order:?}");
     }
 }

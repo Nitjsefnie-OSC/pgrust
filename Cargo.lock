@@ -18500,6 +18500,7 @@ dependencies = [
  "lsyscache",
  "mcx",
  "miscinit",
+ "objectaccess",
  "pg_constraint",
  "ri_triggers_seams",
  "rls_seams",

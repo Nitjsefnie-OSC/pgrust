@@ -2228,6 +2228,22 @@ fn ri_KeysEqual(
             let scratch = mcx::MemoryContext::new("ri-keys-cmp");
             let (mut newvalue, mut oldvalue) = (newvalue, oldvalue);
             if castfunc != InvalidOid {
+                // CVE-2026-116303: compared as the updating user, so that user needs EXECUTE.
+                let aclresult = aclchk_seams::object_aclcheck::call(
+                    types_core::catalog::PROCEDURE_RELATION_ID,
+                    castfunc,
+                    miscinit::GetUserId(),
+                    1 << 7, // ACL_EXECUTE
+                )?;
+                if aclresult != 0 {
+                    let name = lsyscache::get_func_name(scratch.mcx(), castfunc)?;
+                    aclchk_seams::aclcheck_error::call(
+                        aclresult,
+                        types_nodes::parsenodes::ObjectType::OBJECT_FUNCTION as i32,
+                        name.as_ref().map(|n| n.as_str()).unwrap_or(""),
+                    )?;
+                }
+                objectaccess::InvokeFunctionExecuteHook(castfunc)?;
                 let cast = |v: Datum| -> PgResult<Datum> {
                     let mut finfo = fmgr_seams::fmgr_info::call(castfunc)?;
                     types_fmgr::function_call3_coll_in(

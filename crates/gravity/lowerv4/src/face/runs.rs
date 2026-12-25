@@ -296,7 +296,15 @@ impl Shape {
 
     /// `plan` with each varlena column `c` that `code(c)` names held as its code word (`Form::Code`; runs/topk_rows.rs); `mark`: one int8 column more (V4R-310, runs/heads.rs).
     pub(crate) fn plan_coded(px: &Px<'_, '_>, node: i32, keys: &[SortKey], tlist: Option<&NodeList<'_>>, cols: &NodeList<'_>, code: &dyn Fn(usize) -> Option<(DictRef, u16)>, mark: bool) -> Shape {
-        Shape::plan_with(px, node, keys, tlist, cols, code, mark, false)
+        let mut s = Shape::plan_with(px, node, keys, tlist, cols, code, mark, false);
+        s.keys.iter_mut().for_each(|k| k.apart = false);
+        s
+    }
+
+    /// `plan` for a run whose one reader takes the rows alone in their partition as they come (ops/sort/exact_feed.rs
+    /// `lone_reader`): the only one that keeps `Key::apart`.
+    pub(crate) fn plan_apart(px: &Px<'_, '_>, node: i32, keys: &[SortKey], tlist: Option<&NodeList<'_>>, cols: &NodeList<'_>) -> Shape {
+        Shape::plan_with(px, node, keys, tlist, cols, &|_| None, false, false)
     }
 
     /// `plan` for a run PostgreSQL's qsort orders in arrival order (ops/sort/exact_feed.rs): every key compares
@@ -397,7 +405,7 @@ fn table(b: &mut FunctionBuilder<'_>, s: &Shape) -> (Value, StackSlot) {
             let wexact = k.proc != 0 && crate::rep::keylane::word_exact_marked(&crate::rep::keylane::key_tf(&s.cols[k.col as usize].tf, k), k);
             // KFLAG_USER (USEROP): the user's comparator, called on the pairs PostgreSQL's qsort calls it on; KFLAG_TOTAL
             // (TOTAL-ORDER): a builtin comparator that reaches no user code, whose run keeps std's sort (`Key::total`)
-            let hosted = if k.proc != 0 { h::KFLAG_HOSTED } else { 0 } | if eqtie { h::KFLAG_EQTIE } else { 0 } | if wexact { h::KFLAG_WORDEXACT } else { 0 } | if k.user { h::KFLAG_USER } else { 0 } | if k.total { h::KFLAG_TOTAL } else { 0 } | if k.hashed { h::KFLAG_HASHED } else { 0 };
+            let hosted = if k.proc != 0 { h::KFLAG_HOSTED } else { 0 } | if eqtie { h::KFLAG_EQTIE } else { 0 } | if wexact { h::KFLAG_WORDEXACT } else { 0 } | if k.user { h::KFLAG_USER } else { 0 } | if k.total { h::KFLAG_TOTAL } else { 0 } | if k.hashed { h::KFLAG_HASHED } else { 0 } | if k.apart { h::KFLAG_APART } else { 0 };
             w.extend([coll, ext | if bpchar { h::KFLAG_BPCHAR } else { 0 } | hosted]);
         }
         if s.keys.iter().any(|k| k.proc != 0) {

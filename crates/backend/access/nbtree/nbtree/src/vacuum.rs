@@ -16,9 +16,12 @@ use types_nbtree::{
 };
 use types_rel::Relation;
 use types_storage::buf::BufferAccessStrategy;
-use types_storage::bufpage::MaxIndexTuplesPerPage;
+use types_storage::bufpage::{MaxHeapTuplesPerPage, MaxIndexTuplesPerPage};
 use types_storage::ReadBufferMode;
-use types_tuple::itemptr::{ItemPointerCompare, ItemPointerData};
+use types_tuple::itemptr::{
+    ItemPointerCompare, ItemPointerData, ItemPointerGetBlockNumberNoCheck,
+    ItemPointerGetOffsetNumberNoCheck,
+};
 
 use crate::itup::{
     bt_tuple_get_nposting, bt_tuple_get_posting_n, bt_tuple_get_posting_offset, bt_tuple_is_pivot,
@@ -49,7 +52,7 @@ pub struct IndexVacuumInfo<'a, 'mcx> {
 pub(crate) struct BTVacState<'a, 'cb, 'mcx> {
     pub info: &'a IndexVacuumInfo<'a, 'mcx>,
     pub stats: &'a mut IndexBulkDeleteResult,
-    pub dead_items: Option<&'a [ItemPointerData]>,
+    pub dead_items: Option<DeadTids<'a>>,
     // validate_index's never-delete callback: every live heap TID reported.
     pub collect: Option<&'a mut (dyn FnMut(&ItemPointerData) -> PgResult<()> + 'cb)>,
     pub cycleid: BTCycleId,
@@ -72,10 +75,64 @@ pub(crate) fn vacuum_delay_point() -> PgResult<()> {
     crate::check_for_interrupts()
 }
 
-pub(crate) fn tid_is_member(dead_items: &[ItemPointerData], tid: &ItemPointerData) -> bool {
-    dead_items
-        .binary_search_by(|probe| ItemPointerCompare(probe, tid).cmp(&0))
-        .is_ok()
+/// The sorted dead TIDs of a sweep, asked once for every index entry: `first` leads to a heap block's own, and where a
+/// block lost a run of neighbouring rows the TID's place among them is known.
+pub(crate) struct DeadTids<'a> {
+    items: &'a [ItemPointerData],
+    /// The first dead TID's block.
+    base: BlockNumber,
+    /// By block from `base`: the place of its first dead TID, one entry more than blocks. Empty: too few dead TIDs for
+    /// the blocks they lie in, searched whole.
+    first: Vec<u32>,
+}
+
+impl<'a> DeadTids<'a> {
+    pub(crate) fn new(items: &'a [ItemPointerData]) -> DeadTids<'a> {
+        let mut dead = DeadTids { items, base: 0, first: Vec::new() };
+        let (Some(lo), Some(hi)) = (items.first(), items.last()) else {
+            return dead;
+        };
+        dead.base = ItemPointerGetBlockNumberNoCheck(lo);
+        let blocks = (ItemPointerGetBlockNumberNoCheck(hi) - dead.base) as usize + 1;
+        if blocks > items.len() || u32::try_from(items.len()).is_err() {
+            return dead;
+        }
+        dead.first.reserve_exact(blocks + 1);
+        let mut at = 0;
+        for b in 0..blocks as BlockNumber {
+            dead.first.push(at as u32);
+            // a block holds few: its end is looked for a page's worth of them ahead
+            let ahead = &items[at..items.len().min(at + MaxHeapTuplesPerPage)];
+            at += ahead.partition_point(|t| ItemPointerGetBlockNumberNoCheck(t) <= dead.base + b);
+        }
+        dead.first.push(at as u32);
+        if at != items.len() {
+            dead.first.clear(); // more TIDs in a block than a heap page has
+        }
+        dead
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, tid: &ItemPointerData) -> bool {
+        if self.first.is_empty() {
+            return self
+                .items
+                .binary_search_by(|probe| ItemPointerCompare(probe, tid).cmp(&0))
+                .is_ok();
+        }
+        let b = ItemPointerGetBlockNumberNoCheck(tid).wrapping_sub(self.base) as usize;
+        if b >= self.first.len() - 1 {
+            return false;
+        }
+        let here = &self.items[self.first[b] as usize..self.first[b + 1] as usize];
+        let off = ItemPointerGetOffsetNumberNoCheck(tid);
+        let Some(lowest) = here.first() else {
+            return false;
+        };
+        let run = off.wrapping_sub(ItemPointerGetOffsetNumberNoCheck(lowest)) as usize;
+        here.get(run).is_some_and(|t| ItemPointerGetOffsetNumberNoCheck(t) == off)
+            || here.binary_search_by_key(&off, |t| ItemPointerGetOffsetNumberNoCheck(t)).is_ok()
+    }
 }
 
 /// btbulkdelete. `dead_items` is the sorted TID-store image.
@@ -192,7 +249,7 @@ fn btvacuumscan<'mcx>(
     let mut vstate = BTVacState {
         info,
         stats,
-        dead_items,
+        dead_items: dead_items.map(DeadTids::new),
         collect,
         cycleid,
         pendingpages: Vec::new(),
@@ -503,7 +560,7 @@ fn with_chunk_vstate<'mcx, R>(
     let mut vstate = BTVacState {
         info,
         stats: &mut scan.stats,
-        dead_items,
+        dead_items: dead_items.map(DeadTids::new),
         collect: None,
         cycleid: scan.cycleid,
         pendingpages: std::mem::take(&mut scan.pendingpages),
@@ -609,7 +666,7 @@ pub(crate) fn btvacuumpage(
             let mut nhtidsdead = 0usize;
             let mut nhtidslive = 0usize;
 
-            if let Some(dead) = vstate.dead_items {
+            if let Some(dead) = &vstate.dead_items {
                 let mut offnum = minoff;
                 while offnum <= maxoff {
                     let page = pin.page();
@@ -618,7 +675,7 @@ pub(crate) fn btvacuumpage(
                     unsafe {
                         debug_assert!(!bt_tuple_is_pivot(itup));
                         if !bt_tuple_is_posting(itup) {
-                            if tid_is_member(dead, &t_tid(itup)) {
+                            if dead.contains(&t_tid(itup)) {
                                 deletable[ndeletable] = offnum;
                                 ndeletable += 1;
                                 nhtidsdead += 1;
@@ -744,7 +801,7 @@ pub(crate) struct VacPosting<'s> {
 /// `posting` is a live posting tuple on the cleanup-locked page.
 unsafe fn btreevacuumposting<'s>(
     scx: Mcx<'s>,
-    dead_items: &[ItemPointerData],
+    dead_items: &DeadTids<'_>,
     posting: ITup,
     updatedoffset: OffsetNumber,
 ) -> PgResult<(Option<VacPosting<'s>>, usize)> {
@@ -754,7 +811,7 @@ unsafe fn btreevacuumposting<'s>(
 
     for i in 0..nitem {
         let tid = bt_tuple_get_posting_n(posting, i);
-        if !tid_is_member(dead_items, &tid) {
+        if !dead_items.contains(&tid) {
             live += 1;
         } else {
             if vacposting.is_none() {

@@ -3090,6 +3090,10 @@ mod join {
         let p = plan();
         assert!(p.as_hash_join().is_some(), "the cheapest plan without a merge join, not {:?} at {}", p.node_tag(), p.as_plan().unwrap().total_cost);
         assert!(crate::gucs::enable_mergejoin(), "the settings held only while it planned");
+        // the join under a subquery that is the query's only relation
+        let q = leak_q(mcx, super::setops::wrap_subquery(mcx, join_query_rels(mcx, JT3, JT4), "s"));
+        let p = planner_seams::planner::call(mcx, q, "SELECT x FROM (SELECT * FROM jt3, jt4 WHERE jt3.a = jt4.a) s", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap();
+        assert!(p.as_hash_join().is_some(), "a subquery's plan is planned again too, not {:?}", p.node_tag());
         REFUSES.set((true, true));
         assert!(plan().as_merge_join().is_some(), "none admitted: the first plan");
     }
@@ -5825,7 +5829,7 @@ mod setops {
     }
 
     // Wrap a query one level: `SELECT x FROM (<inner>) <name>`.
-    fn wrap_subquery<'mcx>(mcx: Mcx<'mcx>, inner: Query<'mcx>, name: &'mcx str) -> Query<'mcx> {
+    pub(super) fn wrap_subquery<'mcx>(mcx: Mcx<'mcx>, inner: Query<'mcx>, name: &'mcx str) -> Query<'mcx> {
         let rtable = NodeList::make1(mcx, subquery_rte(mcx, inner, name, &["x"])).unwrap();
         let jointree = alloc_leak_in(
             mcx,

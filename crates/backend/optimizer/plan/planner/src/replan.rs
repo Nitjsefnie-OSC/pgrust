@@ -5,7 +5,7 @@
 
 use mcx::Mcx;
 use types_error::PgResult;
-use types_nodes::parsenodes::Query;
+use types_nodes::parsenodes::{Query, RTEKind};
 use types_nodes::plannodes::PlannedStmt;
 use types_portal::ParamListHandle;
 
@@ -48,7 +48,8 @@ const METHODS: &[&str] = &[
 /// Whether another plan of `q` could differ in what the lowering refuses: a query over one relation with no grouping,
 /// window, set operation, subquery or CTE is planned once and pays nothing here.
 fn may_differ(q: &Query<'_>) -> bool {
-    q.rtable.len() > 1 || q.hasWindowFuncs || q.hasSubLinks || q.setOperations.is_some() || !q.groupClause.is_nil() || !q.cteList.is_nil()
+    let subquery = q.rtable.iter().any(|r| r.as_range_tbl_entry().is_some_and(|r| r.rtekind == RTEKind::RTE_SUBQUERY));
+    q.rtable.len() > 1 || subquery || q.hasWindowFuncs || q.hasSubLinks || q.setOperations.is_some() || !q.groupClause.is_nil() || !q.cteList.is_nil()
 }
 
 fn cost(p: &PlannedStmt<'_>) -> f64 {

@@ -10,7 +10,7 @@ p0 node=2 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   srf tlist [5:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:1, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=fn1067(c23:1, c23:1))
   append arm 0/2
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=outer.5, 6=case(when op96(outer.5, c23:1) then c23:null) else outer.1, 7=case(when op96(outer.5, c23:0) then outer.3, when op96(outer.5, c23:2) then outer.3, when op96(outer.5, c23:3) then outer.3) else c23:null, 8=case(when op96(outer.5, c23:0) then outer.2, when op96(outer.5, c23:4) then outer.2, when op96(outer.5, c23:5) then outer.2) else c23:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=outer.5, 6=case(when op96(outer.5, c23:1) then c23:null) else outer.1, 7=case(when op518(op1880(op1885(c23:13, outer.5), c23:1), c23:0) then outer.3) else c23:null, 8=case(when op518(op1880(op1885(c23:49, outer.5), c23:1), c23:0) then outer.2) else c23:null)
   outs 1=w4:val 2=w4:val 3=w4:val
   outs 1=w4:val 2=w4:val 3=w4:val 4=w1:val
   outs 1=w4:val 2=w4:val 3=w4:val 4=w1:val 5=w4:val
@@ -28,7 +28,7 @@ p1 node=4 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   srf tlist [5:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:0, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=fn1067(c23:0, c23:1))
   append arm 1/2
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=outer.5, 6=case(when op96(outer.5, c23:1) then c23:null) else outer.1, 7=case(when op96(outer.5, c23:0) then outer.3, when op96(outer.5, c23:2) then outer.3, when op96(outer.5, c23:3) then outer.3) else c23:null, 8=case(when op96(outer.5, c23:0) then outer.2, when op96(outer.5, c23:4) then outer.2, when op96(outer.5, c23:5) then outer.2) else c23:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=outer.5, 6=case(when op96(outer.5, c23:1) then c23:null) else outer.1, 7=case(when op518(op1880(op1885(c23:13, outer.5), c23:1), c23:0) then outer.3) else c23:null, 8=case(when op518(op1880(op1885(c23:49, outer.5), c23:1), c23:0) then outer.2) else c23:null)
   outs 1=w4:val 2=w4:val 3=w4:val
   outs 1=w4:val 2=w4:val 3=w4:val
   outs 1=w4:val 2=w4:val 3=w4:val 4=w1:val
@@ -89,8 +89,8 @@ breaker slot=8 kind=Distinct budget=Share spill=Partitioned { bits: 3 } producer
 group slot=0 producer=p1 node=2 form=Hashed hints=[] layout=[I32,I32,I32,I32]->[Count@32] 40B
   key 0 word=0 resno=5 kind=I32 attno=0 type=23 expr=outer.5
   key 1 word=1 resno=6 kind=I32 attno=0 type=23 expr=case(when op96(outer.5, c23:1) then c23:null) else outer.1
-  key 2 word=2 resno=7 kind=I32 attno=0 type=23 expr=case(when op96(outer.5, c23:0) then outer.3, when op96(outer.5, c23:2) then outer.3, when op96(outer.5, c23:3) then outer.3) else c23:null
-  key 3 word=3 resno=8 kind=I32 attno=0 type=23 expr=case(when op96(outer.5, c23:0) then outer.2, when op96(outer.5, c23:4) then outer.2, when op96(outer.5, c23:5) then outer.2) else c23:null
+  key 2 word=2 resno=7 kind=I32 attno=0 type=23 expr=case(when op518(op1880(op1885(c23:13, outer.5), c23:1), c23:0) then outer.3) else c23:null
+  key 3 word=3 resno=8 kind=I32 attno=0 type=23 expr=case(when op518(op1880(op1885(c23:49, outer.5), c23:1), c23:0) then outer.2) else c23:null
 group slot=8 producer=p9 node=0 form=Unique hints=[] layout=[I32,I32,I32]->[Count@24] 32B
   key 0 word=0 resno=1 kind=I32 attno=0 type=23 expr=outer.1
   key 1 word=1 resno=2 kind=I32 attno=0 type=23 expr=outer.2

@@ -63,7 +63,8 @@ pub(super) const CASCADE_NO_LATE: &str = "gsets.cascade_no_late";
 pub(super) const CASCADE_NO_SETS: &str = "gsets.cascade_no_sets";
 pub(super) const CASCADE_NO_LAYOUT: &str = "gsets.cascade_no_layout";
 /// `CASCADE_NO_LAYOUT`'s cause: a grouped DISTINCT's form, a key the sets do not declare, a hosted state (no record slot
-/// of a frozen kind), an order-keyed numeric extreme or a final the owners' merge does not take.
+/// of a frozen kind), an order-keyed numeric extreme, a list beside the record (a merge links the finer set's own nodes,
+/// which that set still emits) or a final the owners' merge does not take.
 const CASCADE_NO_LAYOUT_FORM: &str = "gsets.cascade_no_layout.form";
 const CASCADE_NO_LAYOUT_KEYS: &str = "gsets.cascade_no_layout.keys";
 const CASCADE_NO_LAYOUT_HOSTED: &str = "gsets.cascade_no_layout.hosted";
@@ -71,9 +72,12 @@ const CASCADE_NO_LAYOUT_FOLD: &str = "gsets.cascade_no_layout.fold";
 /// The most sets one node folds from records (gravity_abi `limits::CASCADE_SETS_MAX`: the emit reads them all).
 const CASCADE_MAX: usize = gravity_abi::limits::CASCADE_SETS_MAX;
 
-/// int4eq / its operator: the tag test.
-const INT4EQ_OP: u32 = 96;
-const INT4EQ_FN: u32 = 65;
+/// An int4 operator with its function: the tag tests' (`tag_is`, `tag_in`).
+type Int4Op = (u32, u32);
+const INT4_EQ: Int4Op = (96, 65);
+const INT4_NE: Int4Op = (518, 144);
+const INT4_SHR: Int4Op = (1885, 1903);
+const INT4_AND: Int4Op = (1880, 1898);
 
 /// D4620: form T's sets ordered for the cascade (`perm[i]`: the arm index of tag `i`): the first `m` folded from the input,
 /// each later one (`parents[i - m]`) from a finer set's records, its candidates' tags (strict supersets) finest first.
@@ -407,6 +411,7 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
     crate::ops::project(&mut child, keys_of(b, cols, &at, s, n, tag_var).map_err(oom)?);
     // the keys: the tag, then each grouped column under its plan collation and operator
     let mut sh = Shape::new(b.arena);
+    sh.recorded = true;
     sh.key(b, &child, at.tag_at, 0, k, id)?;
     for (j, &c) in s.all.iter().enumerate() {
         let (coll, op) = key_semantics(a, c);
@@ -431,7 +436,7 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
         Some(CASCADE_NO_LAYOUT_KEYS)
     } else if sh.aggs.iter().any(|d| d.slot == NONE || d.trans.abi().is_none()) {
         Some(CASCADE_NO_LAYOUT_HOSTED)
-    } else if sh.aggs.iter().any(|d| matches!(d.reg, Register::MinNumDyn | Register::MaxNumDyn) || matches!(d.final_, FinalForm::Partial | FinalForm::Distinct | FinalForm::OrderedFold | FinalForm::PairCount | FinalForm::PairFold)) {
+    } else if sh.aggs.iter().any(|d| matches!(d.reg, Register::MinNumDyn | Register::MaxNumDyn) || matches!(d.final_, FinalForm::Partial | FinalForm::Distinct | FinalForm::OrderedFold | FinalForm::PairCount | FinalForm::PairFold)) || sh.slots.iter().any(|k| matches!(k, SlotKind::SumNumDyn | SlotKind::AvgNumDyn)) {
         Some(CASCADE_NO_LAYOUT_FOLD)
     } else {
         None
@@ -665,8 +670,15 @@ fn keys_of<'p>(b: &Builder<'p, '_>, cols: &'p NodeList<'p>, at: &Places, s: &Set
         let few = grouping * 2 <= n;
         let (then, other) = if few { (var, null) } else { (null, var) };
         let mut whens = NodeList::with_capacity(mcx, n)?;
-        for i in (0..n).filter(|&i| s.grouped[i].contains(&c) == few) {
-            whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_is(mcx, tag, i)?), result: Some(then), location: -1 })?)?;
+        let mut named = (0..n).filter(|&i| s.grouped[i].contains(&c) == few);
+        if n < 32 && named.clone().nth(1).is_some() {
+            // evaluated for every row of every set: one test of the sets' mask, not a comparison for each
+            let mask = named.fold(0u32, |m, i| m | 1 << i);
+            whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_in(mcx, tag, mask)?), result: Some(then), location: -1 })?)?;
+        } else {
+            for i in named.by_ref() {
+                whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_is(mcx, tag, i)?), result: Some(then), location: -1 })?)?;
+            }
         }
         let e = Node::mk(mcx, CaseExpr { casetype: typ, casecollid: coll, arg: None, args: whens, defresult: Some(other), location: -1 })?;
         l.lappend(mcx, Node::mk_target_entry(mcx, e, at.key[j], None, false)?)?;
@@ -681,11 +693,21 @@ impl<'p> NoOids<'p> {
     const OIDS: types_nodes::list::OidList<'p> = types_nodes::list::OidList::nil();
 }
 
-/// `tag = i` (int4eq), its constant fixed by the plan's sets (`Derived::Fixed`).
+/// `tag = i` (int4eq), its constant fixed by the plan's sets (`Derived::Fixed`, `int4`).
 fn tag_is<'p>(mcx: mcx::Mcx<'p>, tag: Node<'p>, i: usize) -> types_error::PgResult<Node<'p>> {
-    let c = Node::mk_const(mcx, types_core::INT4OID, -1, 0, 4, datum::Datum::from_i32(i as i32), false, true)?;
-    crate::bake::derived_note(c.as_raw().as_ptr() as usize, crate::bake::Derived::Fixed);
-    Node::mk(mcx, OpExpr { opno: INT4EQ_OP, opfuncid: INT4EQ_FN, opresulttype: types_core::BOOLOID, opretset: false, opcollid: 0, inputcollid: 0, args: NodeList::make2(mcx, tag, c)?, location: -1 })
+    int4_op(mcx, INT4_EQ, types_core::BOOLOID, tag, int4(mcx, i as i32)?)
+}
+
+/// `(mask >> tag) & 1 <> 0`: whether the tag, under 32, is one of the mask's bits (the sign a shift brings in lies
+/// above the bit read).
+fn tag_in<'p>(mcx: mcx::Mcx<'p>, tag: Node<'p>, mask: u32) -> types_error::PgResult<Node<'p>> {
+    let shifted = int4_op(mcx, INT4_SHR, types_core::INT4OID, int4(mcx, mask as i32)?, tag)?;
+    let bit = int4_op(mcx, INT4_AND, types_core::INT4OID, shifted, int4(mcx, 1)?)?;
+    int4_op(mcx, INT4_NE, types_core::BOOLOID, bit, int4(mcx, 0)?)
+}
+
+fn int4_op<'p>(mcx: mcx::Mcx<'p>, (opno, opfuncid): Int4Op, opresulttype: u32, a: Node<'p>, b: Node<'p>) -> types_error::PgResult<Node<'p>> {
+    Node::mk(mcx, OpExpr { opno, opfuncid, opresulttype, opretset: false, opcollid: 0, inputcollid: 0, args: NodeList::make2(mcx, a, b)?, location: -1 })
 }
 
 /// One list from the sets' lists (same length, entry by entry): an entry every set reads alike stays the first set's;

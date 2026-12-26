@@ -85,6 +85,7 @@ pub(super) fn map_sets<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>) -> Result<Op
             sh.eq_op(b, node.grpOperators.get(pos as usize).copied().unwrap_or(0)); // D2163: the arm's own operator
         }
         let nset = sh.keys.len();
+        sh.recorded = nset > 0 && !(streams && i == 0);
         // D416 per set: an input column the set's lists still read outside the aggregates (not nulled: a column the
         // set's keys determine, as check_functional_grouping admits over the columns every set groups) joins its keys
         sh.duplicate_keys(b, &child, &[tlist, qual], query_grouping(tlist), &[], k, id)?;

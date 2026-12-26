@@ -295,7 +295,12 @@ pub unsafe fn give_span(s: Span) {
     crate::api::undead(s.base.as_ptr() as usize, s.len, s.tag);
     if s.lazy {
         set_past(&s, 0);
-        if is_base(&s) { base_give(s) } else { lazy_give(s) }
+        if is_base(&s) {
+            base_give(s)
+        } else {
+            lazy_give(s);
+            crate::purger::past_cap();
+        }
         return;
     }
     let first = superpage::index_of(s.base.as_ptr() as usize);

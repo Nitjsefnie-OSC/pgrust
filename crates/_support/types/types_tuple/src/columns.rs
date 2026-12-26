@@ -32,10 +32,12 @@ pub struct ColumnWalk {
     /// The highest column read.
     last: usize,
     /// The layouts of the tuples read last (`read_all`), by a hash of their present columns.
-    kept: [Kept; KEPT],
+    kept: alloc::boxed::Box<[Kept; KEPT]>,
 }
 
-const KEPT: usize = 8;
+/// A table's rows mostly have one of some ten sets of present columns, any two of which may ask for one place: with 8
+/// places a scan of rows of five such sets worked the layouts out anew every thirty rows.
+const KEPT: usize = 32;
 
 /// One place of `ColumnWalk::kept`: the present columns of the last tuple that asked for it, and their layout once two in
 /// a row had them.
@@ -195,7 +197,7 @@ impl ColumnWalk {
         }
         // what lies behind the last column read matters to a column found from the end alone
         let present = present(tuple, natts) & low(if self.tail.is_empty() { self.last } else { natts });
-        let at = (present.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
+        let at = (present.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - KEPT.ilog2())) as usize;
         let k = &mut self.kept[at];
         let Some(l) = k.layout.as_ref().filter(|_| k.present == present) else {
             k.layout = if k.present == present { Layout::new(&self.steps, &self.tail, present) } else { None };

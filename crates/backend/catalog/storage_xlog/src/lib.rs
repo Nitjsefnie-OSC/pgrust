@@ -127,9 +127,13 @@ pub fn smgr_redo(record: &mut XLogReaderState) -> PgResult<()> {
                 need_fsm_vacuum = true;
             }
         }
-        if flags & SMGR_TRUNCATE_VM != 0
-            && smgr::smgrexists(key, ForkNumber::VISIBILITYMAP_FORKNUM)?
-        {
+        if flags & SMGR_TRUNCATE_VM != 0 {
+            // Also when the fork is short enough or gone: earlier records may have logged invalid pages for it.
+            xlogutils::XLogTruncateRelation(
+                locator,
+                ForkNumber::VISIBILITYMAP_FORKNUM,
+                visibilitymap::visibilitymap_truncation_length(blkno),
+            )?;
             let b = visibilitymap::visibilitymap_prepare_truncate(&fakerel, blkno)?;
             if b != InvalidBlockNumber {
                 forks[nforks] = ForkNumber::VISIBILITYMAP_FORKNUM;

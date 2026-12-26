@@ -255,6 +255,9 @@ pub trait CompilerTarget<A: CompilerAdaptor, const N: usize>: Sized {
     /// from the current and later blocks (`CompilerAdaptor::phi_reuse`,
     /// `FunctionSession::shadow_phi`): the back-edge move disappears.
     const PHI_REUSE: bool = false;
+    /// A block starts with the registers every edge into it leaves alike
+    /// (`entry_regs`), not with none.
+    const INHERIT_REGS: bool = false;
     /// The compiler emitted code for a register-allocation event in
     /// `block` (`RegallocEvent`); a frontend that accounts frame traffic
     /// records it. Default: nothing.

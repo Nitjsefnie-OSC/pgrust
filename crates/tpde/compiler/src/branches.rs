@@ -30,6 +30,11 @@ pub trait BranchMachine<const N: usize>: GuardMachine<N> {
     fn block_ref(&self, index: BlockIndex) -> BranchBlock<Self, N>;
     fn block_has_phis(&self, index: BlockIndex) -> bool;
     fn block_has_multiple_incoming(&self, block: BranchBlock<Self, N>) -> bool;
+    /// The code of the current block's edge to `target` stands but for its jump (`entry_regs`).
+    fn record_edge(&self, target: BlockIndex) -> PgResult<()> {
+        let _ = target;
+        Ok(())
+    }
     /// Phi coalescing at the edge is on (`CompilerTarget::PHI_COALESCING`).
     fn coalesces_phis(&self) -> bool {
         false
@@ -322,6 +327,7 @@ pub fn generate_branch_to_block<M: BranchMachine<N>, const N: usize>(
     let label = machine.block_label(index);
     if !needs_split {
         move_to_phi_nodes(machine, index)?;
+        machine.record_edge(index)?;
         if !last_inst || index != next_block(machine) {
             machine.generate_raw_jump(jump, label)?;
         }
@@ -329,6 +335,7 @@ pub fn generate_branch_to_block<M: BranchMachine<N>, const N: usize>(
         let temporary = machine.label_create()?;
         machine.generate_raw_jump(machine.invert_jump(jump), temporary)?;
         move_to_phi_nodes(machine, index)?;
+        machine.record_edge(index)?;
         machine.generate_raw_jump(machine.unconditional_jump(), label)?;
         machine.label_place(temporary)?;
     }
@@ -505,6 +512,7 @@ pub fn generate_switch<M: BranchMachine<N>, const N: usize>(
                     scratch.blocks.push((label, block))?;
                     label
                 } else {
+                    machine.record_edge(index)?;
                     machine.block_label(index)
                 };
                 scratch.labels.push(label)?;

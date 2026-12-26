@@ -32,6 +32,8 @@ pub trait X64Frontend<A: CompilerAdaptor>: Sized {
     const PHI_COALESCING: bool = false;
     const WEIGHTED_REGALLOC: bool = false;
     const PINNED_ASSIGNMENTS: [u32; 2] = [0, 0];
+    /// See `CompilerTarget::INHERIT_REGS`.
+    const INHERIT_REGS: bool = false;
     fn value_weight(&self, _adaptor: &A, _value: A::ValueRef) -> Option<u32> {
         None
     }
@@ -185,6 +187,7 @@ impl<A: CompilerAdaptor, F: X64Frontend<A>> CompilerTarget<A, 2> for CompilerX64
     const PHI_COALESCING: bool = F::PHI_COALESCING;
     const WEIGHTED_REGALLOC: bool = F::WEIGHTED_REGALLOC;
     const PINNED_ASSIGNMENTS: [u32; 2] = F::PINNED_ASSIGNMENTS;
+    const INHERIT_REGS: bool = F::INHERIT_REGS;
     fn value_weight(&self, adaptor: &A, value: A::ValueRef) -> Option<u32> {
         self.frontend.value_weight(adaptor, value)
     }

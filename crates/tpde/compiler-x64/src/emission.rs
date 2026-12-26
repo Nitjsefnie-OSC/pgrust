@@ -46,7 +46,8 @@ where
     machine.with_target(|target| target.x64().cpu_feats & features == features)
 }
 
-/// An `and`, `or` or `xor` of 64 bits has just written `reg`: the flags are what `test reg, reg` would make them.
+/// An `and`, `or` or `xor` of 64 bits has just written `reg`, or it was tested: the flags are what `test reg, reg` would make
+/// them.
 pub fn note_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M, reg: Reg)
 where
     M::Target: X64CompilerState,
@@ -702,7 +703,8 @@ where
     M::Target: X64CompilerState,
 {
     let flags = jump_to_cond(cc);
-    if is_64 {
+    // the flags stand: a second choice by the same register needs no second test
+    keep_flags(machine, Some(dst), || if is_64 {
         emit(machine, |output| {
             fe64_CMOVcc64rr(output, flags, gp(dst), gp(src))
         })
@@ -710,7 +712,7 @@ where
         emit(machine, |output| {
             fe64_CMOVcc32rr(output, flags, gp(dst), gp(src))
         })
-    }
+    })
 }
 
 pub fn generate_raw_intext<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(

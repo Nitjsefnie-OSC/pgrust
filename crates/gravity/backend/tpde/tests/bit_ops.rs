@@ -62,3 +62,14 @@ fn a_mask_of_a_mask_is_one_mask() {
     assert_eq!(run(&format!("(x (load i64 p 0)) {wide} (y (iand x m)) (r (iand y k)) (s (iadd y r)) (return s)"), &[x]).0, (x & 0xffff_ffff) + 7);
     assert_eq!(run("(x (load i32 p 0)) (k (const i64 255)) (y (zext i64 x)) (r (iand y k)) (return r)", &[-2]).0, 254);
 }
+
+#[test]
+fn two_choices_by_one_flag_test_it_once() {
+    for c in [0i64, 1] {
+        let (got, code) = run("(x (load i64 p 0)) (z (const i64 0)) (a (load i64 p 8)) (b (load i64 p 16)) (d (load i64 p 24)) (e (load i64 p 32)) (c (icmp ne x z)) (r (select c a b)) (s (select c d e)) (t (isub r s)) (u (zext i64 c)) (v (iadd t u)) (return v)", &[c, 10, 20, 300, 4000]);
+        assert_eq!(got, if c == 1 { 10 - 300 + 1 } else { 20 - 4000 });
+        // `test r64, r64`: REX.W 85 with a register form
+        let tests = code.windows(3).filter(|w| (0x48..0x50).contains(&w[0]) && w[1] == 0x85 && w[2] >= 0xc0).count();
+        assert!(tests <= 2, "{tests}: {code:x?}");
+    }
+}

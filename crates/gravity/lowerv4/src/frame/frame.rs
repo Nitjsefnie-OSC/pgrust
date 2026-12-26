@@ -198,12 +198,15 @@ pub type SideModule<'s> = &'s dyn Fn() -> (ProgramBuilder, Core, Ir);
 #[allow(clippy::too_many_arguments)]
 pub fn pipeline_fns_in<'m>(pb: &mut ProgramBuilder, core: Core, hir: &Ir, exs: &'m [Ex<'_>], claimed: &[u32], name: &str, node: i32, m: &mut Mechs<'_>, split: bool, (side, tag): (SideModule<'_>, Option<u64>), mcx: mcx::Mcx<'m>) -> (PipeFn<'m>, Option<StagedFn<'m>>) {
     use gravity_program::code::stage_memo::{self, Split};
-    let j = {
+    let js = {
         let _bounds = instr::enter(m.k);
         // an EvalPlanQual COPY row lowers the steps' row before their windows (`copy_entry`): one function only
-        m.steps.iter().position(|s| s.stages()).filter(|_| split && m.source.copy_entry().is_none() && crate::ops::hashjoin::strategies::probe_stage::split())
+        match split && m.source.copy_entry().is_none() && crate::ops::hashjoin::strategies::probe_stage::split() {
+            true => staged_steps(m, mcx),
+            false => mcx::PgVec::new_in(mcx),
+        }
     };
-    let Some(j) = j else {
+    if js.is_empty() {
         let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, None, mcx);
         return ((f, b), None);
     };
@@ -211,13 +214,13 @@ pub fn pipeline_fns_in<'m>(pb: &mut ProgramBuilder, core: Core, hir: &Ir, exs: &
         Split::Plain => {
             gravity_program::code::STAGED_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             // the plain function a lowering that found no staged body made (`Lower`): the same program, so its code is cached
-            let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, Some(None), mcx);
+            let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, Some(&[]), mcx);
             ((f, b), None)
         }
         Split::Want => {
             gravity_program::code::STAGED_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             fires::fire("join.probe.staged"); // shapecheck fire signal (D3168): the probe stages; its shape's memo skipped the lowering
-            let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, Some(Some(j)), mcx);
+            let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, Some(&js[..]), mcx);
             ((f, b), tag.map(StagedFn::Want))
         }
         Split::Lower => {
@@ -234,17 +237,17 @@ pub fn pipeline_fns_in<'m>(pb: &mut ProgramBuilder, core: Core, hir: &Ir, exs: &
             } else if t != 0 {
                 stage_memo::dead(t);
             }
-            let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, Some(Some(j).filter(|_| staged)), mcx);
+            let (f, b, _) = lower_fn(pb, core, hir.per_func(), exs, claimed, name, node, m, Some(if staged { &js[..] } else { &[] }), mcx);
             ((f, b), staged.then(|| StagedFn::Lowered(spb.finish(), bs, t)))
         }
     }
 }
 
 /// The pipeline's function, its bounded blocks and whether a probe staged its rows in it (`Env::staged`); `plain`
-/// (`pipeline_fns_in`): the plain one (no probe stages), whose entry returns `status::STAGED` when step `j`'s
-/// `stage_entry` holds, so its call runs the staged function instead (gravity_program `Code::call`; none: no staged one).
+/// (`pipeline_fns_in`): the plain one (no probe stages), whose entry returns `status::STAGED` when the `stage_entry` of one of
+/// these steps holds, so its call runs the staged function instead (gravity_program `Code::call`; none: no staged one).
 #[allow(clippy::too_many_arguments)]
-fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>], claimed: &[u32], name: &str, node: i32, m: &mut Mechs<'_>, plain: Option<Option<usize>>, mcx: mcx::Mcx<'m>) -> (Func, mcx::PgVec<'m, Block>, bool) {
+fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>], claimed: &[u32], name: &str, node: i32, m: &mut Mechs<'_>, plain: Option<&[usize]>, mcx: mcx::Mcx<'m>) -> (Func, mcx::PgVec<'m, Block>, bool) {
     let _bounds = instr::enter(m.k);
     m.source.declare(pb);
     m.steps.iter_mut().for_each(|s| s.declare(pb)); // M8: an embedded inner's source
@@ -265,9 +268,14 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
     let x = stop::exits(&mut b);
     let mut env = Env::new_in(&mut b, core, hir, exs, x, mcx);
     env.unstaged = plain.is_some();
-    if let Some(j) = plain.flatten() {
+    if let Some((&last, before)) = plain.and_then(|js| js.split_last()) {
         let (l_staged, l_plain, l_past) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
-        m.steps[j].stage_entry(&mut b, &mut env, (l_past, l_plain));
+        for &j in before {
+            let l_next = b.create_block(&[]);
+            m.steps[j].stage_entry(&mut b, &mut env, (l_past, l_next));
+            b.switch_to(l_next);
+        }
+        m.steps[last].stage_entry(&mut b, &mut env, (l_past, l_plain));
         // a call `Code::call` reruns with its stages off (no staged function lowered) runs the per-row body
         b.switch_to(l_past);
         let flags = b.load_zext(Type::I32, env.ctx, gravity_abi::ctx::hdr::FLAGS as i32);
@@ -421,8 +429,12 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
     // D3194: a window whose probe's build filter is armed (join.rowfilter) runs a body that tests it, any other the plain one
     let rowf = m.steps.iter().enumerate().find_map(|(j, s)| s.rowfilter_guard(&mut b, &mut env).map(|g| (j, g)));
     // D3168: a window whose probe's build outgrows L2 runs a body where that probe's rows run its stages over a block
-    // (road join.probe.staged); any other runs the bodies below
-    let batch = m.steps.iter().enumerate().find_map(|(j, s)| s.batch_guard(&mut b, &mut env).map(|g| (j, g)));
+    // (road join.probe.staged); any other runs the bodies below. The first such probe goes first, then each later one that
+    // may run ahead of the probes before it
+    let batch: mcx::PgVec<'_, (usize, Value)> = staged_steps(m, mcx).into_iter().filter_map(|j| m.steps[j].batch_guard(&mut b, &mut env).map(|g| (j, g))).collect_in(mcx);
+    let batch = &batch[..];
+    // the one-row body's probe reads a dense build, never one its stages run over
+    let later = |j: usize| -> mcx::PgVec<'_, (usize, Value)> { batch.iter().copied().filter(|bt| bt.0 > j).collect_in(mcx) };
     match single {
         // D3323 (join.rowfilter.single): a later probe's one-row body has no filtered version, so while the first probe's
         // filter is armed the window runs the filtered body; a window whose filter is off runs the one-row body or the plain
@@ -432,12 +444,12 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
             let (l_rf, l_rest, l_one, l_gen) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
             b.cond_br(gr, (l_rf, &[]), (l_rest, &[]));
             b.switch_to(l_rf);
-            batched_or(&mut b, &mut env, m, &win, &x, batch.filter(|bt| bt.0 == jr), Some((jr, None)));
+            batched_or(&mut b, &mut env, m, &win, &x, batch, Some((jr, None)));
             b.switch_to(l_rest);
             b.cond_br(g, (l_one, &[]), (l_gen, &[]));
             b.switch_to(l_one);
             env.single = Some(j);
-            row_loop(&mut b, &mut env, m, &win, &x);
+            batched_or(&mut b, &mut env, m, &win, &x, &later(j)[..], None);
             env.single = None;
             b.switch_to(l_gen);
             batched_or(&mut b, &mut env, m, &win, &x, batch, None);
@@ -447,7 +459,7 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
             b.cond_br(g, (l_one, &[]), (l_gen, &[]));
             b.switch_to(l_one);
             env.single = Some(j);
-            row_loop(&mut b, &mut env, m, &win, &x);
+            batched_or(&mut b, &mut env, m, &win, &x, &later(j)[..], None);
             env.single = None;
             b.switch_to(l_gen);
             batched_or(&mut b, &mut env, m, &win, &x, batch, rowf.map(|(j, g)| (j, Some(g))));
@@ -520,12 +532,12 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
     (f, env.bounded, env.staged)
 }
 
-/// D3168: the window's rows under probe `batch.0`'s guard (`batch.1`: its build past L2, no spilled partition): the
-/// staged body (`Env::batch`), where that probe's rows run its stages over a block and test its build's filter while it
-/// is armed; otherwise `filtered_or_plain`'s bodies (`rowf`: the filtered probe and its guard, `None` where the caller
+/// D3168: the window's rows under the first probe of `batch` whose guard holds (its build past L2, no spilled partition):
+/// a staged body (`Env::batch`) each, where that probe's rows run its stages over a block and test its build's filter while
+/// it is armed; otherwise `filtered_or_plain`'s bodies (`rowf`: the filtered probe and its guard, `None` where the caller
 /// already took it: the filtered body alone). With no batch guard (or one at another step than the filter's), those
 /// bodies alone, as before the road.
-fn batched_or(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win, x: &Exits, batch: Option<(usize, Value)>, rowf: Option<(usize, Option<Value>)>) {
+fn batched_or(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win, x: &Exits, batch: &[(usize, Value)], rowf: Option<(usize, Option<Value>)>) {
     let rest = |b: &mut FunctionBuilder<'_>, env: &mut Env| match rowf {
         Some((j, None)) => {
             env.rowfilter = Some(j);
@@ -535,14 +547,25 @@ fn batched_or(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &W
         Some((j, Some(g))) => filtered_or_plain(b, env, m, win, x, Some((j, g))),
         None => row_loop(b, env, m, win, x),
     };
-    let Some((j, g)) = batch.filter(|bt| rowf.is_none_or(|r| r.0 == bt.0)) else { return rest(b, env) };
-    let (l_batch, l_rest) = (b.create_block(&[]), b.create_block(&[]));
-    b.cond_br(g, (l_batch, &[]), (l_rest, &[]));
-    b.switch_to(l_batch);
-    env.batch = Some(j);
-    row_loop(b, env, m, win, x);
-    env.batch = None;
-    b.switch_to(l_rest);
+    for &(j, g) in batch {
+        // another probe's armed filter goes before these stages: it drops rows they would look up
+        let g = match rowf {
+            Some((r, None)) if r != j => continue,
+            Some((r, Some(armed))) if r != j => {
+                let t = b.bconst(true);
+                let off = b.int_bin(IntBinOp::Xor, armed, t);
+                b.int_bin(IntBinOp::And, g, off)
+            }
+            _ => g,
+        };
+        let (l_batch, l_rest) = (b.create_block(&[]), b.create_block(&[]));
+        b.cond_br(g, (l_batch, &[]), (l_rest, &[]));
+        b.switch_to(l_batch);
+        env.batch = Some(j);
+        row_loop(b, env, m, win, x);
+        env.batch = None;
+        b.switch_to(l_rest);
+    }
     rest(b, env);
 }
 
@@ -955,16 +978,33 @@ fn straight(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win
     head
 }
 
+/// D3168: the probes that run their stages in some window (`StepMech::stages`): the first, and each later one whose stages
+/// may run ahead of the probes between the source's leading filters and it (`StepMech::stages_ahead`).
+fn staged_steps<'e>(m: &Mechs<'_>, mcx: mcx::Mcx<'e>) -> mcx::PgVec<'e, usize> {
+    let first = m.steps.iter().position(|s| s.stages());
+    let lead = m.steps.iter().take_while(|s| s.forwards(1).is_none() && s.ahead(1).is_none()).count().min(63);
+    (0..m.steps.len()).filter(|&j| m.steps[j].stages() && (first == Some(j) || passes(m, (1u64 << lead) - 1, j, mcx).is_some())).collect_in(mcx)
+}
+
 /// D3168: the steps before probe `jp` a row walks (not in `skip`), when each hands every row on with its columns bare (a
-/// plain projection, `StepMech::forwards`); `None`: another step comes first.
+/// plain projection, `StepMech::forwards`) or is a probe with its projection behind it that `jp`'s stages may run ahead of
+/// (`StepMech::ahead`, `stages_ahead`); `None`: another step comes first.
 fn passes<'e>(m: &Mechs<'_>, skip: u64, jp: usize, mcx: mcx::Mcx<'e>) -> Option<mcx::PgVec<'e, usize>> {
     let live: mcx::PgVec<'_, usize> = (0..jp).filter(|&i| i >= 64 || skip >> i & 1 == 0).collect_in(mcx);
-    live.iter().all(|&i| m.steps[i].forwards(1).is_some()).then_some(live)
+    let ok = |i: usize| m.steps[i].forwards(1).is_some() || m.steps[i].ahead(1).is_some() && i + 1 < jp && m.steps[i + 1].forwards(1).is_some();
+    let ok = live.iter().all(|&i| ok(i)) && (!crosses(m, &live) || m.steps[jp].stages_ahead(&|a| back(m, &live, a)));
+    ok.then_some(live)
+}
+
+/// D3168: whether a step of `pass` may drop or repeat a row: every row of the block then walks, one without a record too, so
+/// each step before the probe meets the rows it would have met.
+fn crosses(m: &Mechs<'_>, pass: &[usize]) -> bool {
+    pass.iter().any(|&i| m.steps[i].forwards(1).is_none())
 }
 
 /// D3168: the source row's column that column `a` of the probe's row passes on from, through the steps `pass`.
 fn back(m: &Mechs<'_>, pass: &[usize], a: i16) -> Option<i16> {
-    pass.iter().rev().try_fold(a, |a, &i| m.steps[i].forwards(a).flatten())
+    pass.iter().rev().try_fold(a, |a, &i| m.steps[i].forwards(a).or_else(|| m.steps[i].ahead(a)).flatten())
 }
 
 /// D3168: a staged block's row sets, `nw` mask words in a stack array, each set to `bits` (`None`: every row, the last
@@ -983,8 +1023,8 @@ fn mask_words(b: &mut FunctionBuilder<'_>, rows: usize, bits: Option<Value>) -> 
     at
 }
 
-/// D3168: the straight rows' whole chunks `l_chunk(j, carry…)` of `probe_stage::rows()` rows: probe `jp` (every row of a
-/// chunk reaches it: the steps `pass` before it hand each row on) runs its stages over the chunk's rows
+/// D3168: the straight rows' whole chunks `l_chunk(j, carry…)` of `probe_stage::rows()` rows: probe `jp` (its keys are the
+/// source's columns through the steps `pass` before it) runs its stages over the chunk's rows
 /// (`StepMech::block_batch`, every late lane already filled), then the rows its stages keep walk in order, each reading
 /// its first record from the stages (`Env::batch_row`). Fewer rows left than a chunk, a selection, or stages declined: the
 /// rows go on one at a time from `l_rows`. Returns the chunk loop's header.
@@ -1015,11 +1055,14 @@ fn chunks(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win, 
     let next = b.int_bin(IntBinOp::Add, j, env.one);
     let row = m.source.row(b, env, win, j, Carry::from_params(&q[1..], env.mcx), next);
     let masks = mask_words(b, rows, None);
-    let Some(bt) = m.steps[jp].block_batch(b, env, (&row, &|a| back(m, pass, a)), BatchRows { masks, nw, all: false }, &mut |_, _, _| true) else {
+    let Some(bt) = m.steps[jp].block_batch(b, env, (&row, &|a| back(m, pass, a)), BatchRows { masks, nw, all: crosses(m, pass) }, &mut |_, _, _| true) else {
         b.br(l_rows, &q);
         return l_chunk;
     };
     fires::fire("join.probe.staged.chunk"); // shapecheck fire signal (D3168): a straight body's chunks run the stages
+    if crosses(m, pass) {
+        fires::fire("join.probe.staged.ahead"); // shapecheck fire signal (D3168): the stages run ahead of the probes before
+    }
     // the chunk's rows by mask word (`l_word(w, carry…)`), each word's rows in order (`l_bits(bits, w, carry…)`)
     let l_word = b.create_block(types);
     let mut wt = mcx::pg_vec![in env.mcx; Type::I64, Type::I64];
@@ -1348,7 +1391,10 @@ fn batch_block(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
     let row = m.source.row(b, env, win, j, Carry::from_params(carry, env.mcx), next);
     let masks = mask_words(b, 64, Some(mask.0));
     let src: &dyn SourceMech = &*m.source;
-    m.steps[r].block_batch(b, env, (&row, &|a| back(m, pass, a)), BatchRows { masks, nw: 1, all }, &mut |b, env, cols| filled || src.fill_late_cols(b, env, win, (j, mask), cols))
+    if crosses(m, pass) {
+        fires::fire("join.probe.staged.ahead"); // shapecheck fire signal (D3168): the stages run ahead of the probes before
+    }
+    m.steps[r].block_batch(b, env, (&row, &|a| back(m, pass, a)), BatchRows { masks, nw: 1, all: all || crosses(m, pass) }, &mut |b, env, cols| filled || src.fill_late_cols(b, env, win, (j, mask), cols))
 }
 
 /// D3194: block `[j, j + 64)`'s `mask` narrowed by the filtered probe `m.steps[r]` (`StepMech::block_rowfilter`), tested

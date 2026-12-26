@@ -17,6 +17,8 @@
 //! 3. the rows walk in order (the frame), each reading its first record from stage 2 (walk.rs `hash_first`). A row with
 //!    none walks no step where the join drops it (or only marks the build's, `Mode::marks`); LEFT and ANTI hand it on, so
 //!    each of their rows walks, one without a record straight to its fill (probe_fill.rs).
+//! A probe behind others whose keys are still the source's columns looks its block's rows up ahead of them (`ahead`): it
+//! only reads its sealed build, so a row they drop costs a lookup and changes nothing.
 //! The row order, the matches and every row handed on are the per-row body's. Keys are by-value lane cells of the window
 //! only (row `j`'s element in the row, row `j + t`'s `t` elements on), as D3194's block test reads them.
 use gravity_expr::emit::hash::emit_key_hash;
@@ -120,6 +122,28 @@ pub(crate) fn takes(jt: JoinType) -> bool {
         JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI => mode().marks,
         _ => false,
     }
+}
+
+/// The rows a build is planned for from which on a probe's stages run ahead of the probes before it: about L2's worth.
+const AHEAD_ROWS: u64 = 1 << 14;
+
+fn at_least(rows: u64, a: &[u64; 4]) -> u64 {
+    (rows >= a[0]) as u64
+}
+
+fn at_most(rows: u64, a: &[u64; 4]) -> u64 {
+    (rows <= a[0]) as u64
+}
+
+/// Whether probe op `j` of pipeline `k`, over build pipeline `bq`, may run its stages ahead of the probes before it
+/// (`StepMech::stages_ahead`): a row those drop costs its lookup here, so the pipeline is to end with half its source's rows
+/// or more (to a power of two), and each such probe adds a body to the staged function, so its build is to be a large one.
+/// Decisions on estimates: guards of the program (lower inputs/key.rs `decide`).
+pub(crate) fn ahead(gx: &crate::graph::Gx<'_, '_>, k: usize, j: usize, bq: usize) -> bool {
+    use gravity_lower::inputs::key::decide;
+    let (p, b) = (&gx.pipelines()[k], &gx.pipelines()[bq].desc);
+    let behind = p.ops[..j].iter().any(|o| matches!(o, gravity_decompose::Op::Join(_)));
+    behind && p.desc.predicted_rows != 0 && decide(bq, true, b.build_rows, at_least, [AHEAD_ROWS, 0, 0, 0]) == 1 && decide(k, false, p.desc.predicted_rows, at_most, [p.desc.end_rows.next_power_of_two().saturating_mul(2), 0, 0, 0]) == 1
 }
 
 /// The stages over the rows `rows` of the block at row `j` (`StepMech::block_batch`), `row` the source's row `j` (`back`

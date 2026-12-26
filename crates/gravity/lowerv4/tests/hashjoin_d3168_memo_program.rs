@@ -38,3 +38,23 @@ fn a_shapes_memo_lowerings_make_its_memo_free_program() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(live > 0 && want > 0 && plain > 0, "a memo arm went unchecked: {live} lowered, {want} wanted, {plain} plain");
 }
+
+/// A large build probed behind another by the scan's own columns runs its stages ahead of the probe before it (TPC-H 18).
+#[test]
+fn a_large_build_behind_a_join_runs_its_stages_ahead() {
+    let (was, mut on) = (strategy::off(), strategy::off());
+    on.remove(strategy::JOIN_PROBE_STAGED);
+    strategy::set_off(on);
+    let mut ahead = Vec::new();
+    for (name, text) in common::files(&common::plans_dir(), "plan") {
+        fires::set(true);
+        fires::drain();
+        let _ = common::lower_fixture_opts(&text, Default::default());
+        if fires::drain().contains("join.probe.staged.ahead") {
+            ahead.push(name);
+        }
+        fires::set(false);
+    }
+    strategy::set_off(was);
+    assert!(ahead.iter().any(|n| n == "tpch-sf10-018"));
+}

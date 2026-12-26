@@ -370,6 +370,16 @@ pub trait StepMech {
     fn forwards(&self, _a: i16) -> Option<Option<i16>> {
         None
     }
+    /// D3168: a step a later probe's stages may run ahead of, though it drops or repeats rows (a hash probe): `Some` of the
+    /// column of its own row that its joined row's outer column `a` is (`None`: another side's). `None`: not this step.
+    fn ahead(&self, _a: i16) -> Option<Option<i16>> {
+        None
+    }
+    /// D3168: whether this probe's stages may run ahead of the probes before it: every key a column of the source's row
+    /// by `back`, a build the planner takes for a large one, and most of the source's rows expected to reach it.
+    fn stages_ahead(&self, _back: &dyn Fn(i16) -> Option<i16>) -> bool {
+        false
+    }
     /// H29.
     fn rescan(&self) -> Rescan {
         Rescan::Reopen

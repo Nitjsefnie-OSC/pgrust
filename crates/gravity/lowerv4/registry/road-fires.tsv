@@ -46,6 +46,7 @@ join.domain	rtfilter.domain
 join.drain.fp	join.drain.fp
 join.payload_fp	join.payload_fp
 join.probe.staged	join.probe.staged
+join.probe.staged	join.probe.staged.ahead
 join.probe.staged	join.probe.staged.block
 join.probe.staged	join.probe.staged.chunk
 join.probe.staged	join.probe.staged.made

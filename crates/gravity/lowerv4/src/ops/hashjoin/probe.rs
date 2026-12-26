@@ -132,6 +132,8 @@ pub(crate) struct Probe<'g> {
     /// word, a kept table's reset, a fill with a volatile join qual or keys that raise); `sg` its window's guard
     /// (`stage_window`).
     stages: bool,
+    /// Its stages may run ahead of the probes before it (probe_stage.rs `ahead`).
+    ahead_of: bool,
     sg: VCell<Option<Value>>,
     /// Construct C2: the licences the probe's departures run under (`make`, `make_swapped`): the build's run in program
     /// order before the outer's first row (a Safe side's no-effects licence, op 14's held error, `Px::run_ahead`'s
@@ -447,7 +449,8 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let share = fill.is_some_and(|f| f.left) && gx.fills_share(k);
     let quiet = !lazy && !defer && calls.is_none() && order.is_none() && epq.is_none() && reset.is_none() && fill.is_none_or(|f| !f.tag && !f.keys) && !semi_hands && !*catalog;
     let stages = quiet && k < gx.pipelines().len() && keys.iter().all(|x| matches!(x, KeySrc::Col(..))) && crate::ops::hashjoin::strategies::probe_stage::takes(jt);
-    mcx::pg_box_dyn!(px.mcx(), Probe { sh, keys, qual, node, consumed, unique: *unique, offset, life, hv: VCell::new(None), mult: mult && !lazy, prefix_safe, defer, held, fill, lazy, jt, semi_hands, kept, kv: VCell::new(None), calls, cm: VCell::new(None), order, arm_close, epq, reset, confirmed, ordered, rf, rfl: VCell::new(None), share, stages, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
+    let ahead_of = stages && crate::ops::hashjoin::strategies::probe_stage::ahead(gx, k, j, life.0 as usize);
+    mcx::pg_box_dyn!(px.mcx(), Probe { sh, keys, qual, node, consumed, unique: *unique, offset, life, hv: VCell::new(None), mult: mult && !lazy, prefix_safe, defer, held, fill, lazy, jt, semi_hands, kept, kv: VCell::new(None), calls, cm: VCell::new(None), order, arm_close, epq, reset, confirmed, ordered, rf, rfl: VCell::new(None), share, stages, ahead_of, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
 }
 
 /// D3194: the Join face's frame word (by op) that a probe's row filter sample counts in (0 / 1 unused, 2 / 3
@@ -710,7 +713,7 @@ pub(crate) fn make_swapped<'g>(px: &mut Px<'g, '_>, s: &Swap) -> PgBox<'g, dyn S
     };
     let mut ahead = PgVec::new_in(mcx);
     keep(px, s.build, swapped, &mut ahead);
-    mcx::pg_box_dyn!(mcx, Probe { sh, keys, qual, node, consumed, unique: false, offset, life, hv: VCell::new(None), mult: false, prefix_safe: true, defer: false, held, fill: None, lazy: false, jt: JoinType::JOIN_INNER, semi_hands: false, kept: None, kv: VCell::new(None), calls: None, cm: VCell::new(None), order: None, arm_close: false, epq: None, reset: None, confirmed: 0, ordered: false, rf: None, rfl: VCell::new(None), share: false, stages: false, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(mcx, Probe { sh, keys, qual, node, consumed, unique: false, offset, life, hv: VCell::new(None), mult: false, prefix_safe: true, defer: false, held, fill: None, lazy: false, jt: JoinType::JOIN_INNER, semi_hands: false, kept: None, kv: VCell::new(None), calls: None, cm: VCell::new(None), order: None, arm_close: false, epq: None, reset: None, confirmed: 0, ordered: false, rf: None, rfl: VCell::new(None), share: false, stages: false, ahead_of: false, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
 }
 
 impl Probe<'_> {
@@ -1073,6 +1076,15 @@ impl StepMech for Probe<'_> {
     /// function beside its plain one (frame.rs `pipeline_fns_in`).
     fn stages(&self) -> bool {
         self.stages && !crate::frame::instr::bounded()
+    }
+
+    fn ahead(&self, a: i16) -> Option<Option<i16>> {
+        let hands = matches!(self.jt, JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI);
+        (hands && !self.sh.swapped).then_some(Some(a))
+    }
+
+    fn stages_ahead(&self, back: &dyn Fn(i16) -> Option<i16>) -> bool {
+        self.ahead_of && self.keys.iter().all(|k| matches!(k, KeySrc::Col(a, ..) if back(*a).is_some()))
     }
 
     /// D3168 S0: at the plain function's entry, the staged body's guard over the sealed build's header (the driver runs a

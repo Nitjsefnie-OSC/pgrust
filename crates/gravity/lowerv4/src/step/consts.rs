@@ -46,6 +46,8 @@ fn needs_of<'p>(node: Node<'p>, outer: Outer<'_, 'p>, catalog: &dyn Catalog<'p>,
     crate::stack_check();
     match node.node_tag() {
         _ if out.skip.contains(&(node.as_raw().as_ptr() as usize)) => true,
+        // its value is in the code (gravity_expr nodes/mod.rs), no need of the program's
+        NodeTag::T_Const if node.as_const().is_some_and(|c| c.location == gravity_abi::limits::FIXED_CONST && c.constbyval && !c.constisnull) => true,
         NodeTag::T_Const => node.as_const().map(|c| out.list.push_in(Need::Lit(c.consttype, c.constbyval, node, out.root))).is_some(),
         NodeTag::T_Param => {
             if let Some(p) = node.as_param().filter(|p| matches!(p.paramkind, ParamKind::PARAM_EXTERN | ParamKind::PARAM_EXEC)) {

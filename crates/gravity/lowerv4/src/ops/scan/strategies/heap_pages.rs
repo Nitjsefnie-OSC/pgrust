@@ -21,6 +21,9 @@
 //! ahead of a read one is stepped over by its kept layout (`Facts::dropped_layout`); a whole row reads it by that layout
 //! (D2789). A site the walk cannot read (a type the catalog does not answer, a read lane in another form) keeps heap.rs's
 //! host-deformed windows (`make` returns `None`).
+//! A read column with only fixed lengths behind it to the relation's last attribute, and a varlena ahead of it past the
+//! other read ones, is read from the tuple's end instead (`Behind`, `behind_cells`): a line pointer's length is the
+//! tuple's to the byte, so the walk ends at the last column before them.
 //! Owner M2-HEAP.
 use core::cell::{Cell as Once, RefCell};
 
@@ -82,6 +85,22 @@ struct Part<'a> {
     tail: bool,
 }
 
+/// The attributes read from the tuple's end: the relation's from the first such read one (0-based `from`) to its last,
+/// each with whether it is never NULL. No padding lies between them (`flush`).
+struct Behind<'g> {
+    from: usize,
+    atts: PgVec<'g, (Att, bool)>,
+}
+
+/// A row's tuple: its address, `t_hoff`, line pointer and, where a branch loaded it, header word.
+#[derive(Clone, Copy)]
+struct Tup {
+    at: Value,
+    hoff: Value,
+    lp: Value,
+    word: Option<Value>,
+}
+
 /// The window's values the rows read (loaded once per window).
 #[derive(Clone)]
 struct PWin<'g> {
@@ -100,7 +119,11 @@ struct PWin<'g> {
 
 pub(crate) struct PagesMech<'g> {
     cols: PgVec<'g, PageCol>,
+    /// The attributes up to the last one read along the walk.
     walk: PgVec<'g, Att>,
+    behind: Option<Behind<'g>>,
+    /// The last attribute read: a tuple with fewer goes to the host.
+    full: usize,
     /// decode.late: the leading filter ops (0: every cell at the row's start), the walk's length they read and the `cols`
     /// indices of every column, of the columns they read, and of the rest.
     late_at: usize,
@@ -215,21 +238,86 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
     let all: PgVec<'_, usize> = (0..cols.len()).collect_in(mcx);
     // a row that passes pays a re-entry (its tuple, the body's branches) for the late cells: worth it only when the walk
     // past the filters' columns steps over a varlena or a by-reference column; a fixed-width one is a few constant loads
-    let late_walk = |e: usize| walk[e.min(walk.len())..].iter().any(|a| !matches!(a, Att::Fixed(_)));
-    let (late_at, early) = late_split(px, k).filter(|&(_, e)| cols.iter().any(|c| c.attno as usize > e) && late_walk(e)).unwrap_or((0, walk.len()));
-    let first = all.iter().copied().filter(|&x| cols[x].attno as usize <= early).collect_in(mcx);
-    let rest = all.iter().copied().filter(|&x| cols[x].attno as usize > early).collect_in(mcx);
-    Some(mcx::pg_box_dyn!(mcx, PagesMech { cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
+    let full = walk.len();
+    let behind = if set { None } else { behind(px, relid, &walk, &cols, mcx) };
+    if let Some(e) = &behind {
+        walk.truncate(cols.iter().map(|c| c.attno as usize).filter(|&a| a <= e.from).max().unwrap_or(0));
+    }
+    let late_walk = |e: usize| walk[e..].iter().any(|a| !matches!(a, Att::Fixed(_)));
+    let split = late_split(px, k).map(|(n, read)| (n, read.iter().copied().filter(|&a| a <= walk.len()).max().unwrap_or(0), read));
+    let (late_at, early, tested) = split.filter(|&(_, e, _)| cols.iter().any(|c| c.attno as usize > e && c.attno as usize <= walk.len()) && late_walk(e)).unwrap_or((0, walk.len(), PgVec::new_in(mcx)));
+    // a column read from the end goes with the filters where one of them tests it (`late_at` 0: every column does)
+    let is_first = |x: usize| { let a = cols[x].attno as usize; if a <= walk.len() { a <= early } else { late_at == 0 || tested.contains(&a) } };
+    let first = all.iter().copied().filter(|&x| is_first(x)).collect_in(mcx);
+    let rest = all.iter().copied().filter(|&x| !is_first(x)).collect_in(mcx);
+    Some(mcx::pg_box_dyn!(mcx, PagesMech { cols, walk, behind, full, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
 }
 
-/// decode.late: pipeline `k`'s leading filter ops and the last attribute their quals read, when every column they read is
+/// The read columns `cols` that are read from the tuple's end (`Behind`), `walk` the attributes up to the last read one:
+/// each read one from the first attribute on that has only fixed lengths behind it without padding between, where the walk
+/// would step over a varlena to reach it. `None`: none, an attribute whose layout the catalog does not answer, a null
+/// bitmap over more than one word there, or attributes past the last read one whose bits may lie past the tuple's header.
+fn behind<'g>(px: &Px<'g, '_>, relid: u32, walk: &[Att], cols: &[PageCol], mcx: Mcx<'g>) -> Option<Behind<'g>> {
+    let facts = px.gx.facts;
+    let n = facts.rel(relid)?.natts as usize;
+    let mut atts: PgVec<'g, (Att, bool)> = mcx::reserved_in(n, mcx);
+    // the least attribute whose suffix has no padding, and the greatest alignment in it
+    let (mut from, mut most) = (n, 1u16);
+    for a in (0..n).rev() {
+        let f = facts.att(relid, a as i16 + 1);
+        let att = match (walk.get(a), &f) {
+            (Some(&att), _) => att,
+            (None, Some(f)) if f.byval && matches!(f.typlen, 1 | 2 | 4 | 8) => Att::Fixed(f.typlen as u8),
+            (None, Some(f)) if !f.byval && f.typlen > 0 => Att::Ref { len: f.typlen as u16, align: type_align(px, f.typid)? },
+            (None, None) => dropped_att(facts.dropped_layout(relid, a as i16 + 1)?)?,
+            _ => break,
+        };
+        if !flush(att, &mut most) {
+            break;
+        }
+        from = a;
+        // a virtual column's cell is stored NULL whatever its constraint says
+        atts.push_in((att, f.is_some_and(|f| f.notnull) && facts.att_generated(relid, a as i16 + 1) != b'v'));
+    }
+    let front = cols.iter().map(|c| c.attno as usize).filter(|&a| a <= from).max().unwrap_or(0);
+    let first = cols.iter().map(|c| c.attno as usize - 1).filter(|&a| a >= from).min()?;
+    let steps = walk[front..first].iter().any(|a| matches!(a, Att::Varlena(_)));
+    if !steps || !bits_reach(first, walk.len(), n) {
+        return None;
+    }
+    atts.truncate(n - first);
+    atts.reverse();
+    fires::fire("heap.pages.behind"); // shapecheck fire signal: columns read from the tuple's end
+    Some(Behind { from: first, atts })
+}
+
+/// Whether `att` lies without padding against the present ones behind it, whose greatest alignment `most` is (its own on
+/// return): it starts at a multiple of that and its length keeps one.
+fn flush(att: Att, most: &mut u16) -> bool {
+    let (len, align) = match att {
+        Att::Fixed(len) => (len as u16, len as u16),
+        Att::Ref { len, align } => (len, align as u16),
+        Att::Varlena(_) => return false,
+    };
+    let fits = align >= *most && len % *most == 0;
+    *most = align;
+    fits
+}
+
+/// Whether the null bits of attributes `first..n` lie in one word, and in the header of a tuple of `full` attributes.
+fn bits_reach(first: usize, full: usize, n: usize) -> bool {
+    let header = |n: usize| T_BITS as usize + n.div_ceil(8);
+    first / 64 == (n - 1) / 64 && header(n) <= header(full).next_multiple_of(8)
+}
+
+/// decode.late: pipeline `k`'s leading filter ops and the attributes their quals read, when every column they read is
 /// one of the scan's own attributes or its `ctid` (a whole-row or other system column, a column of another range table
 /// entry or an expression the walk does not know keeps every cell eager: `None`).
-fn late_split(px: &Px<'_, '_>, k: usize) -> Option<(usize, usize)> {
+fn late_split<'g>(px: &Px<'g, '_>, k: usize) -> Option<(usize, PgVec<'g, usize>)> {
     let mcx = px.mcx();
     let p = &px.gx.pipelines()[k];
     let Source::Range { scanrelid, .. } = &p.source else { return None };
-    let (mut n, mut last, mut other) = (0usize, 0usize, false);
+    let (mut n, mut read, mut other) = (0usize, PgVec::new_in(mcx), false);
     for op in p.ops.iter() {
         let Op::Filter(q) = op else { break };
         let quals = match q.as_list() {
@@ -240,7 +328,7 @@ fn late_split(px: &Px<'_, '_>, k: usize) -> Option<(usize, usize)> {
             let known = gravity_decompose::expr::walk(q, &mut |x| {
                 if let Some(v) = x.as_var().filter(|v| v.varlevelsup == 0) {
                     match (v.varno == *scanrelid as i32, v.varattno) {
-                        (true, a) if a > 0 => last = last.max(a as usize),
+                        (true, a) if a > 0 => read.push_in(a as usize),
                         (true, -1) => {}
                         _ => other = true,
                     }
@@ -251,7 +339,7 @@ fn late_split(px: &Px<'_, '_>, k: usize) -> Option<(usize, usize)> {
         }
         n += 1;
     }
-    (!other && n > 0).then_some((n, last))
+    (!other && n > 0).then_some((n, read))
 }
 
 /// The header word at 18 (V4R-371, 2-aligned): `t_infomask2` (natts, its low 11 bits) and `t_infomask` (HEAP_HASNULL at
@@ -260,8 +348,8 @@ const T_WORD: i32 = 18;
 const NATTS_MASK: i64 = 0x7ff;
 
 /// The tuple at visible index `i` (`offs[i]` → its line pointer, v2 `tuple_at`; `iota`, a `PAGE_IOTA` page: the index's
-/// line pointer) and its `t_hoff`.
-fn tuple_at(b: &mut FunctionBuilder<'_>, w: &PWin<'_>, i: Value, iota: bool) -> (Value, Value) {
+/// line pointer), its header word not loaded.
+fn tuple_at(b: &mut FunctionBuilder<'_>, w: &PWin<'_>, i: Value, iota: bool) -> Tup {
     let lpp = if iota {
         b.ptr_add(w.page, i, 4, PAGE_HEADER)
     } else {
@@ -273,13 +361,14 @@ fn tuple_at(b: &mut FunctionBuilder<'_>, w: &PWin<'_>, i: Value, iota: bool) -> 
     let m = b.iconst(Type::I64, LP_OFF_MASK);
     let lp_off = b.int_bin(IntBinOp::And, lp, m);
     let tup = b.ptr_add(w.page, lp_off, 1, 0);
-    (tup, b.load_zext(Type::I8, tup, T_HOFF))
+    Tup { at: tup, hoff: b.load_zext(Type::I8, tup, T_HOFF), lp, word: None }
 }
 
 /// `tuple_at` and the tuple's header word.
-fn tuple_word(b: &mut FunctionBuilder<'_>, w: &PWin<'_>, i: Value, iota: bool) -> (Value, Value, Value) {
-    let (tup, hoff) = tuple_at(b, w, i, iota);
-    (tup, b.load_zext_unaligned(Type::I32, tup, T_WORD), hoff)
+fn tuple_word(b: &mut FunctionBuilder<'_>, w: &PWin<'_>, i: Value, iota: bool) -> (Tup, Value) {
+    let t = tuple_at(b, w, i, iota);
+    let word = b.load_zext_unaligned(Type::I32, t.at, T_WORD);
+    (Tup { word: Some(word), ..t }, word)
 }
 
 /// `page_flags & m` and the mask.
@@ -457,6 +546,67 @@ fn null_cells(b: &mut FunctionBuilder<'_>, (zero, one): (Value, Value), (tup, ho
     off
 }
 
+/// The cells of tuple `t`'s attributes in `e` that `read` answers, in their order, as `(word, null)` pairs into `out`: each
+/// lies its own length and those of the present ones behind it before the tuple's end. `nulls`: the tuple has a null
+/// bitmap. A tuple has the attributes up to `full`; one written before a later column was added ends sooner.
+fn behind_cells<'g>(b: &mut FunctionBuilder<'_>, zero: Value, t: Tup, nulls: bool, (e, full): (&Behind<'_>, usize), read: &dyn Fn(usize) -> bool, out: &mut PgVec<'g, Value>) {
+    let n = e.from + e.atts.len();
+    let Some(first) = (e.from..n).find(|&a| read(a)) else { return };
+    let len = shr(b, t.lp, 17);
+    let natts = (n > full).then(|| {
+        let word = t.word.unwrap_or_else(|| b.load_zext_unaligned(Type::I32, t.at, T_WORD));
+        low(b, word, 11)
+    });
+    let bits = (nulls && e.atts[first - e.from..].iter().any(|x| !x.1)).then(|| null_word(b, t.at, first / 64, n));
+    // the bytes behind the attribute: a constant and the present ones among those that may be missing
+    let (mut fixed, mut some) = (0i64, None::<Value>);
+    let start = out.len();
+    for a in (first..n).rev() {
+        let (att, notnull) = e.atts[a - e.from];
+        let size = match att {
+            Att::Fixed(len) => len as i64,
+            Att::Ref { len, .. } => len as i64,
+            Att::Varlena(_) => 0,
+        };
+        let bit = bits.filter(|_| !notnull).map(|w| {
+            let v = shr(b, w, a % 64);
+            low(b, v, 1)
+        });
+        let has = natts.filter(|_| a >= full).map(|have| {
+            let at = b.iconst(Type::I64, a as i64);
+            let has = b.icmp(IntCond::Ugt, have, at);
+            b.conv(ConvOp::Zext, Type::I64, has)
+        });
+        let here = match (bit, has) {
+            (Some(x), Some(y)) => Some(b.int_bin(IntBinOp::And, x, y)),
+            (x, y) => x.or(y),
+        };
+        if read(a) {
+            let off = some.map_or(len, |s| b.int_bin(IntBinOp::Sub, len, s));
+            let mut p = b.ptr_add(t.at, off, 1, -((fixed + size) as i32));
+            let null = match here {
+                Some(h) => {
+                    // an absent one reads the tuple's header, a valid address
+                    let absent = b.icmp(IntCond::Eq, h, zero);
+                    p = b.select(absent, t.at, p);
+                    absent
+                }
+                None => b.bconst(false),
+            };
+            let v = match att {
+                Att::Fixed(len) => load_word(b, p, len),
+                _ => b.conv(ConvOp::PtrToInt, Type::I64, p),
+            };
+            out.extend_in([null, v]);
+        }
+        match here {
+            None => fixed += size,
+            Some(h) => some = Some(past(b, some.unwrap_or(zero), h, 1, size)),
+        }
+    }
+    out[start..].reverse();
+}
+
 impl<'g> PagesMech<'g> {
     fn hosts(&self) -> [HostFn; 3] {
         match self.hosts.get() {
@@ -548,7 +698,8 @@ impl<'g> PagesMech<'g> {
             let (out, _, off) = self.fixed(b, data, None, p);
             return (out, off);
         }
-        let tys = mcx::pg_vec![in self.mcx; Type::I64; p.idx.len() + p.tail as usize];
+        let front = p.idx.iter().filter(|&&x| self.cols[x].attno as usize <= self.walk.len()).count();
+        let tys = mcx::pg_vec![in self.mcx; Type::I64; front + p.tail as usize];
         let (l_join, l_full) = (b.create_block(&tys[..]), b.create_block(&[]));
         b.mark_cold(l_full);
         let (mut short, ok, so) = self.fixed(b, data, Some(l_full), p);
@@ -601,15 +752,15 @@ impl<'g> PagesMech<'g> {
     /// The general body's cells: a full or unread page's tuple (`tuple_cells`), else the host's lanes.
     fn general(&self, b: &mut FunctionBuilder<'_>, env: &Env, w: &PWin<'_>, i: Value, p: Part<'_>) -> (PgVec<'g, Value>, Option<Value>) {
         let (l_done, l_tup, l_lane) = (self.pair_block(b, p), b.create_block(&[]), b.create_block(&[]));
-        if !self.walk.is_empty() {
+        if self.full > 0 {
             // a page the host walked with both flags known (a gap in its line pointers: no PAGE_IOTA) reads its fixed offsets
             let (l_known, l_rest) = (b.create_block(&[]), b.create_block(&[]));
             let (bw, both) = page_flag(b, w.flags, site::PAGE_FULL | site::PAGE_NONULLS);
             let known = b.icmp(IntCond::Eq, bw, both);
             b.cond_br(known, (l_known, &[]), (l_rest, &[]));
             b.switch_to(l_known);
-            let (tup, hoff) = tuple_at(b, w, i, false);
-            let (mut args, off) = self.fixed_flat(b, tup, hoff, p);
+            let t = tuple_at(b, w, i, false);
+            let (mut args, off) = self.fixed_flat(b, env, t, p);
             if p.tail {
                 args.push_in(as_value(b, off));
             }
@@ -620,8 +771,8 @@ impl<'g> PagesMech<'g> {
         let full = b.icmp(IntCond::Ne, fw, env.zero);
         b.cond_br(full, (l_tup, &[]), (l_lane, &[]));
         b.switch_to(l_tup);
-        let (tup, word, hoff) = tuple_word(b, w, i, false);
-        let (mut args, off) = self.tuple_cells(b, env, i, [tup, word, hoff], p);
+        let (t, word) = tuple_word(b, w, i, false);
+        let (mut args, off) = self.tuple_cells(b, env, i, (t, word), p);
         args.extend_in(off);
         b.br(l_done, &args[..]);
         b.switch_to(l_lane);
@@ -642,44 +793,54 @@ impl<'g> PagesMech<'g> {
     fn checked(&self, b: &mut FunctionBuilder<'_>, env: &Env, w: &PWin<'_>, i: Value, l_row: Block, (j, carry): (Value, &Carry), p: Part<'_>) -> (PgVec<'g, Value>, Off) {
         let (l_long, l_other, l_fixed) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
         b.mark_cold(l_other);
-        let (tup, word, hoff) = tuple_word(b, w, i, true);
+        let (t, word) = tuple_word(b, w, i, true);
         let hasnull = word_test(b, env, word, None);
         b.cond_br(hasnull, (l_other, &[]), (l_long, &[]));
         b.switch_to(l_long);
-        let short = word_test(b, env, word, Some(self.walk.len()));
+        let short = word_test(b, env, word, Some(self.full));
         b.cond_br(short, (l_other, &[]), (l_fixed, &[]));
         b.switch_to(l_other);
         b.br(l_row, &mcx::concat_in(&[&[j][..], &carry.params()[..]], self.mcx)[..]);
         b.switch_to(l_fixed);
-        self.fixed_flat(b, tup, hoff, p)
+        self.fixed_flat(b, env, t, p)
     }
 
     /// A tuple without a null bitmap: its fixed-offset cells, flat `(word, false)` pairs.
-    fn fixed_flat(&self, b: &mut FunctionBuilder<'_>, tup: Value, hoff: Value, p: Part<'_>) -> (PgVec<'g, Value>, Off) {
-        let (data, f) = (b.ptr_add(tup, hoff, 1, 0), b.bconst(false));
+    fn fixed_flat(&self, b: &mut FunctionBuilder<'_>, env: &Env, t: Tup, p: Part<'_>) -> (PgVec<'g, Value>, Off) {
+        let (data, f) = (b.ptr_add(t.at, t.hoff, 1, 0), b.bconst(false));
         let (cells, off) = self.fixed_cells(b, data, p);
-        (cells.into_iter().flat_map(|v| [v, f]).collect_in(self.mcx), off)
+        let mut flat = cells.into_iter().flat_map(|v| [v, f]).collect_in(self.mcx);
+        self.behind(b, env, t, false, p, &mut flat);
+        (flat, off)
     }
 
-    /// A tuple's flat `(word, null)` cells by its header word `[tup, word, hoff]`: fewer attributes than the walk (an unread
+    /// The part's cells read from the tuple's end, behind those along the walk (`behind_cells`).
+    fn behind(&self, b: &mut FunctionBuilder<'_>, env: &Env, t: Tup, nulls: bool, p: Part<'_>, out: &mut PgVec<'g, Value>) {
+        if let Some(e) = &self.behind {
+            behind_cells(b, env.zero, t, nulls, (e, self.full), &|a| self.reads(p, a), out);
+        }
+    }
+
+    /// A tuple's flat `(word, null)` cells by its header word: fewer attributes than the last read one (an unread
     /// page's: `short_cells`, cold), a null bitmap (the null walk), else the fixed offsets.
-    fn tuple_cells(&self, b: &mut FunctionBuilder<'_>, env: &Env, i: Value, [tup, word, hoff]: [Value; 3], p: Part<'_>) -> (PgVec<'g, Value>, Option<Value>) {
+    fn tuple_cells(&self, b: &mut FunctionBuilder<'_>, env: &Env, i: Value, (t, word): (Tup, Value), p: Part<'_>) -> (PgVec<'g, Value>, Option<Value>) {
         let (l_done, l_short, l_long, l_fixed, l_walk) = (self.pair_block(b, p), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
         b.mark_cold(l_short);
-        let short = word_test(b, env, word, Some(self.walk.len()));
+        let short = word_test(b, env, word, Some(self.full));
         b.cond_br(short, (l_short, &[]), (l_long, &[]));
         b.switch_to(l_long);
         let hasnull = word_test(b, env, word, None);
         b.cond_br(hasnull, (l_walk, &[]), (l_fixed, &[]));
         b.switch_to(l_fixed);
-        let (mut args, off) = self.fixed_flat(b, tup, hoff, p);
+        let (mut args, off) = self.fixed_flat(b, env, t, p);
         if p.tail {
             args.push_in(as_value(b, off));
         }
         b.br(l_done, &args[..]);
         b.switch_to(l_walk);
-        let (pairs, off) = self.null_walk(b, env, tup, hoff, p);
+        let (pairs, off) = self.null_walk(b, env, t.at, t.hoff, p);
         let mut args = pairs.into_iter().flat_map(|(v, nl)| [v, nl]).collect_in(self.mcx);
+        self.behind(b, env, t, true, p, &mut args);
         if p.tail {
             args.push_in(off);
         }
@@ -783,7 +944,7 @@ impl<'g> PagesMech<'g> {
                 let (cells, end) = self.general(b, env, &w, i, p);
                 (cells, end.map_or(Off::K(0), Off::V))
             }
-            Some(_) if self.walk.is_empty() => (PgVec::new_in(self.mcx), Off::K(0)), // a count-only walk reads no tuple
+            Some(_) if self.full == 0 => (PgVec::new_in(self.mcx), Off::K(0)), // a count-only walk reads no tuple
             Some(l_row) => self.checked(b, env, &w, i, l_row, (j, &carry), p),
         };
         if which.is_some() {
@@ -949,8 +1110,8 @@ impl<'g> SourceMech for PagesMech<'g> {
         let cells = match self.early_fast.get() {
             false => self.general(b, env, &w, i, p).0,
             true => {
-                let (tup, hoff) = tuple_at(b, &w, i, true);
-                self.fixed_flat(b, tup, hoff, p).0
+                let t = tuple_at(b, &w, i, true);
+                self.fixed_flat(b, env, t, p).0
             }
         };
         for (pair, &x) in cells.chunks(2).zip(p.idx.iter()) {
@@ -990,15 +1151,17 @@ impl<'g> SourceMech for PagesMech<'g> {
 mod tests {
     use super::*;
 
-    /// A random tuple of `walk` in PostgreSQL's layout (`heap_fill_tuple`), some attributes NULL: its image (8-aligned), per
-    /// attribute its offset from the tuple's start (`None`: NULL), and the running offset before each and after the last.
-    fn tuple(walk: &[Att], rnd: &mut dyn FnMut(usize) -> usize) -> (Vec<u64>, Vec<Option<usize>>, Vec<usize>) {
+    /// A random tuple of `walk` in PostgreSQL's layout (`heap_fill_tuple`), some attributes but those of `notnull` NULL: its
+    /// image (8-aligned), per attribute its offset from the tuple's start (`None`: NULL), and the running offset before each
+    /// and after the last.
+    fn tuple(walk: &[Att], notnull: &[bool], rnd: &mut dyn FnMut(usize) -> usize) -> (Vec<u64>, Vec<Option<usize>>, Vec<usize>) {
         let hoff = (T_BITS as usize + walk.len().div_ceil(8)).next_multiple_of(8);
         let (mut img, mut at, mut ends) = (vec![0u8; hoff], Vec::new(), vec![0]);
         img[T_HOFF as usize] = hoff as u8;
+        img[T_WORD as usize..][..2].copy_from_slice(&(walk.len() as u16).to_le_bytes());
         let dense = rnd(4);
         for (a, &att) in walk.iter().enumerate() {
-            if rnd(4) < dense {
+            if rnd(4) < dense && !notnull[a] {
                 at.push(None);
                 ends.push(img.len() - hoff);
                 continue;
@@ -1063,7 +1226,7 @@ mod tests {
             }
             let prog = pb.finish();
             for _ in 0..6 {
-                let (img, at, ends) = tuple(&walk, &mut rnd);
+                let (img, at, ends) = tuple(&walk, &vec![false; walk.len()], &mut rnd);
                 let mut out = vec![0u64; 2 * walk.len()];
                 let args = [img.as_ptr() as u64, ends[from] as u64, out.as_mut_ptr() as u64];
                 let got = gravity_interp::Interp::new(&prog).run(f, &args).expect("runs");
@@ -1084,5 +1247,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The cells read from the tuple's end, over random attribute lists, NULLs, tuples of fewer attributes than the relation
+    /// and line pointer lengths that are no multiple of 8, equal to where the tuple was built.
+    #[test]
+    fn the_columns_behind_the_last_varlena_are_found_from_the_end() {
+        let mut s = 0x1d87_2b41_c9f3_5e6du64;
+        let mut rnd = move |n: usize| {
+            (s ^= s << 13, s ^= s >> 7, s ^= s << 17);
+            (s >> 20) as usize % n
+        };
+        let cx = mcx::MemoryContext::new("behind");
+        let mcx = cx.mcx();
+        let kinds = [Att::Fixed(8), Att::Ref { len: 16, align: 8 }, Att::Ref { len: 12, align: 4 }, Att::Fixed(4), Att::Ref { len: 6, align: 2 }, Att::Fixed(2), Att::Fixed(1), Att::Ref { len: 16, align: 1 }];
+        let (mut read, mut short) = (0, 0);
+        for round in 0..2000 {
+            let mut walk: Vec<Att> = (0..rnd(70)).map(|_| kinds[rnd(kinds.len())]).collect();
+            walk.push(Att::Varlena(4));
+            // mostly falling alignments, so that a long part has no padding
+            let mut tail: Vec<usize> = (0..1 + rnd(8)).map(|_| rnd(kinds.len())).collect();
+            if round % 4 > 0 {
+                tail.sort();
+            }
+            walk.extend(tail.iter().map(|&k| kinds[k]));
+            let n = walk.len();
+            let (mut from, mut most) = (n, 1);
+            while flush(walk[from - 1], &mut most) {
+                from -= 1;
+            }
+            let from = from + rnd(n - from);
+            let full = from + 1 + rnd(n - from);
+            if !bits_reach(from, full, n) {
+                continue;
+            }
+            let notnull: Vec<bool> = (0..n).map(|_| round % 3 == 0 || rnd(3) == 0).collect();
+            let e = Behind { from, atts: walk[from..].iter().copied().zip(notnull[from..].iter().copied()).collect_in(mcx) };
+            let want: Vec<usize> = (from..full).filter(|&a| a == from || a + 1 == full || rnd(2) == 0).collect();
+            let mut pb = ProgramBuilder::new();
+            let f = pb.declare_func("t", &[Type::Ptr, Type::I64, Type::Ptr], &[Type::I64]);
+            {
+                let mut b = pb.define(f);
+                let entry = b.entry();
+                b.switch_to(entry);
+                let p = b.block_params(entry).to_vec();
+                let zero = b.iconst(Type::I64, 0);
+                let hoff = b.load_zext(Type::I8, p[0], T_HOFF);
+                let mut cells = PgVec::new_in(mcx);
+                behind_cells(&mut b, zero, Tup { at: p[0], hoff, lp: p[1], word: None }, round % 3 > 0, (&e, full), &|a| want.contains(&a), &mut cells);
+                assert_eq!(cells.len(), 2 * want.len());
+                for (i, pair) in cells.chunks(2).enumerate() {
+                    b.store(p[2], 16 * i as i32, pair[0]);
+                    let null = b.conv(ConvOp::Zext, Type::I64, pair[1]);
+                    b.store(p[2], 16 * i as i32 + 8, null);
+                }
+                b.ret(&[zero]);
+            }
+            let prog = pb.finish();
+            for _ in 0..6 {
+                let have = full + rnd(n - full + 1);
+                let (img, at, ends) = tuple(&walk[..have], &notnull, &mut rnd);
+                let hoff = (T_BITS as usize + have.div_ceil(8)).next_multiple_of(8);
+                let mut out = vec![0u64; 2 * want.len()];
+                let lp = ((hoff + ends[have]) as u64) << 17 | 1 << 15 | 0x1234;
+                gravity_interp::Interp::new(&prog).run(f, &[img.as_ptr() as u64, lp, out.as_mut_ptr() as u64]).expect("runs");
+                let bytes = |o: usize, n: usize| (0..n).fold(0u64, |v, i| v | ((img[(o + i) / 8] >> (8 * ((o + i) % 8))) & 0xff) << (8 * i));
+                for (cell, &a) in out.chunks(2).zip(&want) {
+                    let Some(o) = at[a] else {
+                        assert_eq!(cell[1], 1, "attribute {a} of {walk:?} is NULL");
+                        continue;
+                    };
+                    let v = match walk[a] {
+                        Att::Fixed(8) => bytes(o, 8),
+                        Att::Fixed(l) => (((bytes(o, l as usize) << (64 - 8 * l as u32)) as i64) >> (64 - 8 * l as u32)) as u64,
+                        _ => img.as_ptr() as u64 + o as u64,
+                    };
+                    assert_eq!((cell[0], cell[1]), (v, 0), "attribute {a} of {walk:?}, {have} there");
+                    read += 1;
+                }
+                short += (have < n) as usize;
+            }
+        }
+        assert!(read > 10_000 && short > 1_000, "{read} cells read, {short} short tuples");
     }
 }

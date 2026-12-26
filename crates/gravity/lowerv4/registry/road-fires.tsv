@@ -39,6 +39,7 @@ expr.fusion	expr.fusion.word
 expr.monotone	answer.mono
 finals.cse	finals.cse
 group.hashchain	group.hashchain
+heap.pages	heap.pages.behind
 hoist	hoist.late.leaf_images
 join.buildside	join.buildside
 join.dense	join.dense

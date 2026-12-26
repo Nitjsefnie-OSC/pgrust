@@ -388,6 +388,14 @@ impl<A: CompilerAdaptor, F: X64Frontend<A>> CompilerTarget<A, 2> for CompilerX64
     ) -> PgResult<()> {
         emission::keep_flags(machine, None, || emission::spill_reg(machine, reg, offset, size))
     }
+    fn spill_constant<'m, M: TargetMachine<'m, A, 2, Target = Self>>(
+        machine: &M,
+        bits: u64,
+        offset: i32,
+        size: u32,
+    ) -> PgResult<bool> {
+        emission::keep_flags(machine, None, || emission::spill_constant(machine, bits, offset, size))
+    }
     fn load_from_stack<'m, M: TargetMachine<'m, A, 2, Target = Self>>(
         machine: &M,
         reg: Reg,

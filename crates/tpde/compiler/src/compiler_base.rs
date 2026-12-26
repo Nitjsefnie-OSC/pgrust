@@ -1915,6 +1915,9 @@ impl<
     fn spill_reg(&self, reg: Reg, offset: i32, size: u32) -> PgResult<()> {
         T::spill_reg(self, reg, offset, size)
     }
+    fn spill_constant(&self, bits: u64, offset: i32, size: u32) -> PgResult<bool> {
+        T::spill_constant(self, bits, offset, size)
+    }
     fn allocate_stack_slot(&self, size: u32) -> PgResult<i32> {
         self.frame
             .borrow_mut()

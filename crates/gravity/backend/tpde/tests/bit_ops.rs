@@ -66,10 +66,31 @@ fn a_mask_of_a_mask_is_one_mask() {
 #[test]
 fn two_choices_by_one_flag_test_it_once() {
     for c in [0i64, 1] {
-        let (got, code) = run("(x (load i64 p 0)) (z (const i64 0)) (a (load i64 p 8)) (b (load i64 p 16)) (d (load i64 p 24)) (e (load i64 p 32)) (c (icmp ne x z)) (r (select c a b)) (s (select c d e)) (t (isub r s)) (u (zext i64 c)) (v (iadd t u)) (return v)", &[c, 10, 20, 300, 4000]);
+        let (got, code) = run("(x (load i64 p 0)) (z (const i64 0)) (a (load i64 p 8)) (b (load i64 p 16)) (d (load i64 p 24)) (e (load i64 p 32)) (one (const i64 1)) (y (iand x one)) (c (icmp ne y z)) (r (select c a b)) (s (select c d e)) (t (isub r s)) (u (zext i64 c)) (v (iadd t u)) (return v)", &[c, 10, 20, 300, 4000]);
         assert_eq!(got, if c == 1 { 10 - 300 + 1 } else { 20 - 4000 });
         // `test r64, r64`: REX.W 85 with a register form
         let tests = code.windows(3).filter(|w| (0x48..0x50).contains(&w[0]) && w[1] == 0x85 && w[2] >= 0xc0).count();
-        assert!(tests <= 2, "{tests}: {code:x?}");
+        assert_eq!(tests, 0, "the `and` made the flags: {code:x?}");
     }
+}
+
+#[test]
+fn a_constant_goes_to_a_values_place_in_the_frame_at_once() {
+    // twenty values joined from two ways, more than there are registers: one way loads them, the other names constants
+    let n = 20;
+    let each = |f: &dyn Fn(i64) -> String| (0..n).map(f).collect::<String>();
+    let k = |i: i64| [i, -i, i << 40][i as usize % 3];
+    let body = format!(
+        "(c (load i64 p 0)) (z (const i64 0)) (t (icmp ne c z)) (condbr t (a) (b))) (block a () {} (br j{})) (block b () {} (br j{})) (block j ({}) (s0 (iadd c x0)) {} (return s{})",
+        each(&|i| format!("(l{i} (load i64 p {})) ", 8 * i)), each(&|i| format!(" l{i}")),
+        each(&|i| format!("(k{i} (const i64 {})) ", k(i))), each(&|i| format!(" k{i}")),
+        each(&|i| format!("(x{i} i64) ")), (1..n).map(|i| format!("(m{i} (const i64 {})) (y{i} (imul x{i} m{i})) (s{i} (iadd s{} y{i})) ", i + 1, i - 1)).collect::<String>(), n - 1,
+    );
+    let mut cells: Vec<i64> = (0..n).map(|i| 100 + i).collect();
+    assert_eq!(run(&body, &cells).0, 100 + (0..n).map(|i| (100 + i) * (i + 1)).sum::<i64>());
+    cells[0] = 0;
+    let (got, code) = run(&body, &cells);
+    assert_eq!(got, (0..n).map(|i| k(i) * (i + 1)).sum::<i64>());
+    // `mov qword [rbp + d], imm32`
+    assert!(code.windows(3).any(|w| w == [0x48, 0xc7, 0x85] || w == [0x48, 0xc7, 0x45]), "{code:x?}");
 }

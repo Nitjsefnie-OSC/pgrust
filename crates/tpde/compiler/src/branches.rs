@@ -72,6 +72,10 @@ pub trait BranchMachine<const N: usize>: GuardMachine<N> {
     fn allocate_spill_part(&self, local: ValLocalIdx, part: u32) -> PgResult<()>;
     fn load_from_stack(&self, reg: Reg, offset: i32, size: u32) -> PgResult<()>;
     fn spill_reg(&self, reg: Reg, offset: i32, size: u32) -> PgResult<()>;
+    /// `bits` stored to a frame slot without a register; `false` where the target has no such instruction.
+    fn spill_constant(&self, _bits: u64, _offset: i32, _size: u32) -> PgResult<bool> {
+        Ok(false)
+    }
     fn allocate_stack_slot(&self, size: u32) -> PgResult<i32>;
     fn free_stack_slot(&self, offset: i32, size: u32);
     /// `free_stack_slot(offset, freed_size)` of a slot allocated with
@@ -600,11 +604,13 @@ fn move_to_phi<M: BranchMachine<N>, const N: usize>(
             machine.materialize_constant(&[bits], bank, size, destination)?;
             machine.regalloc_event(RegallocEvent::PhiMove);
         } else {
-            let source = scratch.alloc_from_bank(bank)?;
-            machine.materialize_constant(&[bits], bank, size, source)?;
             machine.allocate_phi_slot(local, 0)?;
             let offset = machine.with_part(local, 0, |ap| ap.frame_off());
-            machine.spill_reg(source, offset, size)?;
+            if !machine.spill_constant(bits, offset, size)? {
+                let source = scratch.alloc_from_bank(bank)?;
+                machine.materialize_constant(&[bits], bank, size, source)?;
+                machine.spill_reg(source, offset, size)?;
+            }
             machine.regalloc_event(RegallocEvent::PhiStore);
             machine.with_part(local, 0, |ap| ap.set_stack_valid());
         }

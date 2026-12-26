@@ -35,6 +35,8 @@ mod t_disasm;
 mod t_edge_evict;
 #[path = "edge_region.rs"]
 mod t_edge_region;
+#[path = "entry_regs.rs"]
+mod t_entry_regs;
 #[path = "fixedregs.rs"]
 mod t_fixedregs;
 #[path = "func_align.rs"]

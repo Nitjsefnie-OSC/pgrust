@@ -12,6 +12,7 @@ use types_nodes::rawnodes::{ImportForeignSchemaStmt, ImportForeignSchemaType};
 use crate::connection;
 
 const ATTRIBUTE_GENERATED_STORED: u8 = b's';
+const ATTRIBUTE_GENERATED_VIRTUAL: u8 = b'v';
 
 fn push_quoted_ident(out: &mut String, mcx: Mcx<'_>, s: &str) -> PgResult<()> {
     let q = adt_quote::quote_identifier(mcx, s.as_bytes())?;
@@ -209,13 +210,19 @@ pub(crate) fn column_def_tail(
     }
     if opts.import_generated {
         if let Some(g) = attgenerated {
-            if g.as_bytes().first() == Some(&ATTRIBUTE_GENERATED_STORED) {
+            let kind = match g.as_bytes().first() {
+                Some(&ATTRIBUTE_GENERATED_STORED) => Some("STORED"),
+                Some(&ATTRIBUTE_GENERATED_VIRTUAL) => Some("VIRTUAL"),
+                _ => None,
+            };
+            if let Some(kind) = kind {
                 // postgres_fdw.c:5712 only Asserts attdefault != NULL; a
                 // production build prints "%s" of NULL as "(null)"
                 // (src/port/snprintf.c:691) rather than aborting.
                 sql.push_str(" GENERATED ALWAYS AS (");
                 sql.push_str(attdefault.unwrap_or("(null)"));
-                sql.push_str(") STORED");
+                sql.push_str(") ");
+                sql.push_str(kind);
             }
         }
     }
@@ -467,6 +474,10 @@ mod tests {
             " GENERATED ALWAYS AS ((a * 2)) STORED NOT NULL"
         );
         let with_default = ImportOptions { import_default: true, ..ImportOptions::default() };
+        assert_eq!(
+            column_def_tail(&with_default, "t", Some("a * 3"), Some("v")),
+            " GENERATED ALWAYS AS (a * 3) VIRTUAL NOT NULL"
+        );
         assert_eq!(column_def_tail(&with_default, "f", Some("7"), None), " DEFAULT 7");
         assert_eq!(column_def_tail(&with_default, "f", Some("7"), Some("")), " DEFAULT 7");
         assert_eq!(

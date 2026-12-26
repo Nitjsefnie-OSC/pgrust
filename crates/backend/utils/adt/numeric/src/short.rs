@@ -4,6 +4,7 @@
 
 use crate::var::{make_result_into, short_header, NumericImage, VarView};
 use crate::arith::div_scale;
+use crate::ops::{is_valid_numeric_typmod, numeric_typmod_precision, numeric_typmod_scale};
 use crate::{
     numeric_can_be_short, select_div_scale, Num, NumericDigit, DEC_DIGITS, NBASE, NUMERIC_DSCALE_MAX,
     NUMERIC_NEG, NUMERIC_POS, NUMERIC_SHORT, NUMERIC_SHORT_SIGN_MASK,
@@ -170,6 +171,35 @@ pub(crate) fn to_int(v: &VarView<'_>) -> Option<i64> {
     Some(if v.sign == NUMERIC_NEG { -mag } else { mag })
 }
 
+/// `num` under the length coercion `typmod`, as `numeric_apply_typmod`; `None`: it is not short, the coercion raises, or
+/// the typmod rounds left of the point or is none.
+#[inline]
+pub fn short_typmod(num: Num<'_>, typmod: i32) -> Option<ShortImage> {
+    let (precision, scale) = (numeric_typmod_precision(typmod), numeric_typmod_scale(typmod));
+    if num.is_special() || !is_valid_numeric_typmod(typmod) || scale < 0 {
+        return None;
+    }
+    let v = num.view();
+    let digits = v.digits.get(..v.ndigits as usize)?;
+    let at = |i: i32| digits.get(i as usize).map_or(0, |&d| d as u64);
+    // the digits of NBASE that hold the scale's last decimal, all of them kept
+    let places = (scale + DEC_DIGITS - 1) / DEC_DIGITS;
+    let keep = v.weight + 1 + places;
+    if !(0..=4).contains(&keep) {
+        return None;
+    }
+    let mag = (0..keep).fold(0, |t, i| t * NBASE as u64 + at(i));
+    // half away from zero: the first decimal dropped decides
+    let mag = match POW10[(places * DEC_DIGITS - scale) as usize] as u64 {
+        1 => mag + (at(keep) >= NBASE as u64 / 2) as u64,
+        unit => (mag + unit / 2) / unit * unit,
+    };
+    if POW10.get((precision - scale + places * DEC_DIGITS) as usize).is_some_and(|&end| mag as u128 >= end) {
+        return None;
+    }
+    image(v.sign == NUMERIC_NEG, mag as u128, -places, scale)
+}
+
 /// The four operations of `short_op`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -286,7 +316,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let (mut served, mut quotients, mut whole, mut sums) = (0, 0, 0, 0);
+        let (mut served, mut quotients, mut whole, mut sums, mut fitted) = (0, 0, 0, 0, 0);
         for round in 0..200_000 {
             let mut text = |n: u64| {
                 let mag = next() % 10u64.pow((n % 17) as u32);
@@ -323,6 +353,12 @@ mod tests {
                 assert_eq!(img.as_bytes(), general.unwrap().as_bytes(), "{op:?}: {x:?}, {y:?}");
                 sums += matches!(op, Op::Add | Op::Sub) as u32;
             }
+            // every precision from 1 to 40, scales from -2 to 21
+            let typmod = (((round % 40 + 1) << 16 | ((round / 40 % 24) as i64 - 2) as u64 & 0x7ff) + 4) as i32;
+            if let Some(img) = short_typmod(a.num(), typmod) {
+                assert_eq!(img.as_bytes(), crate::numeric_apply_typmod(a.num(), typmod).unwrap().as_bytes(), "{x:?} under {typmod}");
+                fitted += 1;
+            }
             if let Some(v) = to_int(&x) {
                 let mut r = NumericVar::from_view(x);
                 r.round(0);
@@ -331,7 +367,7 @@ mod tests {
                 whole += 1;
             }
         }
-        assert!(served > 100_000 && quotients > 50_000 && whole > 100_000 && sums > 200_000, "{sums} sums, {served} products, {quotients} quotients, {whole} casts served");
+        assert!(served > 100_000 && quotients > 50_000 && whole > 100_000 && sums > 200_000 && fitted > 60_000, "{fitted} coercions, {sums} sums, {served} products, {quotients} quotients, {whole} casts served");
         let ints = [0, 1, -1, 3, 7, 9999, 10_000, 10_001, 99_999_999, 100_000_000, i64::MAX, i64::MIN];
         let mut of_ints = 0;
         for (x, y) in ints.iter().flat_map(|&x| ints.map(|y| (x, y))).chain((0..200_000).map(|i| ((next() >> (i % 64)) as i64, (next() >> (i / 64 % 64)) as i64))) {

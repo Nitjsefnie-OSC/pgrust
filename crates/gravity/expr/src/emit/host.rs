@@ -192,6 +192,7 @@ pub fn leaf(call: &Call) -> Option<Leaf> {
         "numeric_sub" => in_region("gravity_expr::num_sub", num_sub as *const () as usize),
         "numeric_mul" => in_region("gravity_expr::num_mul", num_mul as *const () as usize),
         "numeric_div" => in_region("gravity_expr::num_div", num_div as *const () as usize),
+        "numeric" => in_region("gravity_expr::num_typmod", num_typmod as *const () as usize),
         "textcat" => in_region("gravity_expr::text_cat", text_cat as *const () as usize),
         "text_right" => in_region("gravity_expr::text_right", text_right as *const () as usize),
         _ => None,
@@ -497,6 +498,14 @@ gravity_abi::host! {
     /// # Safety — as `num_op`.
     pub unsafe fn num_div(a: u64, b: u64, region: u64, out: u64) -> u64 {
         num_op(adt_numeric::Op::Div, a, b, region, out)
+    }
+}
+
+gravity_abi::host! {
+    /// The leaf of `numeric`, the length coercion: short numerics.
+    /// # Safety — as `num_op`, `a` alone.
+    pub unsafe fn num_typmod(a: u64, typmod: u64, region: u64, out: u64) -> u64 {
+        put_num(digits_of(a, |a| adt_numeric::short_typmod(adt_numeric::Num::from_payload(a), typmod as i32)), region, out)
     }
 }
 

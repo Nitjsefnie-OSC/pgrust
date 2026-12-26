@@ -46,6 +46,7 @@
 //! producer's window again after the stop, which computes it from the words it kept (ops/window/running.rs).
 //! A helper file (no rows). Owner lockrows.
 use gravity_decompose::ops::shared::sort::SortForm;
+use gravity_decompose::ops::shared::subplan::SubForm;
 use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
@@ -151,10 +152,6 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
     if r >= ps.len() || !matches!(ps[r].source, Source::Breaker { slot } if from_k(r, slot)) {
         return None;
     }
-    // `k` reads its own runs while `r` pulls it: none of their numbers is filled again by then (decompose breakers.rs `free_slot`)
-    if p.desc.consumes.iter().any(|&s| (k + 1..=r).any(|q| ps[q].desc.produces() == Some(s))) {
-        return None;
-    }
     let pull = match lock_bound(px, r) {
         _ if run => match window_reader(gx, r) {
             true => Pull::Window,
@@ -169,6 +166,15 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
     let cte = gx.cte_write(r); // `r` is a CTE's plan (its InitPlan's link is the CTE's)
     if rerun(k) || rerun(r) || init(k) || (init(r) && !cte) {
         return None;
+    }
+    // what fills a window's producer runs ahead, in program order: not where the statement may never read it (an InitPlan's,
+    // a WITH query's or a hashed SubPlan's plan, a reader asked for exact rows)
+    if run {
+        let build = |q: &usize| ps[*q].ops.iter().any(|o| matches!(o, Op::SubPlan(d) if matches!(d.form, SubForm::Build)));
+        let demand = gx.graph.init_plans.iter().map(|i| i.pipeline as usize).chain((0..ps.len()).filter(build));
+        if !gx.graph.exact.is_empty() || gx.with_producers(demand).contains(&k) {
+            return None;
+        }
     }
     // a window's reader has no lock whose recheck reruns it; its end takes its rows whatever it is
     if pull != Pull::Window && !cte && gx.end_kind(r) != EndKind::Sink {

@@ -24,10 +24,20 @@ fn a_window_over_a_window_streams_its_second_sort() {
     assert_eq!(streams(&format!("{head}{rank}{tail}")), 0, "the producer keeps a partition");
 }
 
-/// The reader ends in a third sort, whose run took the number of the first one's while the stream still read it.
+fn streams_in(name: &str) -> usize {
+    let p = common::manifest_dir().join("tests/window").join(name);
+    streams(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+}
+
+/// The reader ends in a third sort, whose run took the number of the first one's while the stream still read it; an
+/// Append's arms fill the first one's run together.
 #[test]
 fn a_streamed_sort_whose_reader_sorts_keeps_its_producers_run() {
-    let p = common::manifest_dir().join("tests/window/stream-sort.plan");
-    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    assert_eq!(streams(&text), 1);
+    assert_eq!((streams_in("stream-sort.plan"), streams_in("stream-union.plan")), (1, 1));
+}
+
+/// What a stream reads runs ahead of it: never for an InitPlan, which the statement may not read.
+#[test]
+fn a_window_over_a_window_in_an_initplan_keeps_its_sort() {
+    assert_eq!(streams_in("stream-init.plan"), 0);
 }

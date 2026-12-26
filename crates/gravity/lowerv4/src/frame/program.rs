@@ -594,18 +594,20 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
             }
             // only a lone production the CTE alone reads: arms, or a table another pipeline before the CTE also touches
             // (a hashed INTERSECT's probe arm reads and writes its build's table), or a production another object names
-            // (a SetOp pairing two tables, any peer), keep the number and the pull; a build `a` probes and its filter name
-            // that table's slot, and a run's merge its own (`peer` a key count), which `rename_slot` renames
-            let other = |x: &gravity_program::protos::Proto| x.slot != slot && matches!(x.kind, ProtoKind::BuildSide | ProtoKind::RtFilter);
-            let plain = px.protos.iter().filter(|x| x.pipeline as usize == a || x.pipeline as usize == p || x.peer as usize == a).all(|x| other(x) || matches!(x.kind, ProtoKind::Verdicts | ProtoKind::Facts | ProtoKind::Observe | ProtoKind::Width | ProtoKind::Spool | ProtoKind::Cte | ProtoKind::SortMerge));
+            // (a SetOp pairing two tables, any peer), keep the number and the pull
+            let plain = px.protos.iter().filter(|x| x.pipeline as usize == a || x.pipeline as usize == p || x.peer as usize == a).all(|x| matches!(x.kind, ProtoKind::Verdicts | ProtoKind::Facts | ProtoKind::Observe | ProtoKind::Width | ProtoKind::Spool | ProtoKind::Cte));
             let alone = plain && held.iter().filter(|h| h.1 == slot).count() == 1 && (a + 1..p).all(|j| pipelines[j].produces() != Some(slot) && !pipelines[j].consumes.contains(&slot));
+            // the run a streamed sort's producer reads has no other reader: every arm of it is renamed, as `renumber_deferred` does
+            let stream = px.protos[i].arg & crate::ops::sort::inc_stream::SORT_STREAM != 0;
             let used = |t: u8| pipelines.iter().any(|q| q.produces() == Some(t) || q.consumes.contains(&t));
-            let Some(to) = (0..=u8::MAX).find(|&t| !used(t)).filter(|_| alone) else {
+            let Some(to) = (0..=u8::MAX).find(|&t| !used(t)).filter(|_| alone || stream) else {
                 stuck = true;
                 break;
             };
-            frame::rename_slot(arena, &mut pipelines, &mut px.protos, a, slot, to);
-            held[k].1 = to;
+            for h in held.iter_mut().filter(|h| h.1 == slot) {
+                frame::rename_slot(arena, &mut pipelines, &mut px.protos, h.0, slot, to);
+                h.1 = to;
+            }
         }
         if stuck || held.iter().any(|&(a, slot)| reused(&pipelines, &held, a, slot)) {
             // D4203: a CTE whose producers must run before any row (ops/ctescan/lower.rs `licensed_first`) is never pulled

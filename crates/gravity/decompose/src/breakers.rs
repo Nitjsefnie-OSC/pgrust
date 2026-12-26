@@ -79,12 +79,6 @@ pub fn free_slot(g: &PipelineGraph<'_>, producer: &Open<'_>) -> Option<u8> {
     let mut taken = leased(g);
     for c in producer.desc.consumes.iter() {
         slot_set(&mut taken, *c);
-        // the reader of an Incremental Sort may pull its producer on (lowerv4 ops/sort/inc_stream.rs `Pull::Window`): the
-        // run that producer reads keeps its number until the reader ends
-        let Some(p) = decl_of(g, *c).map(|d| &g.pipelines[d.producer as usize]) else { continue };
-        if matches!(p.source, crate::graph::Source::Breaker { .. }) && matches!(p.ops.last(), Some(crate::graph::Op::Sort(s)) if s.presorted > 0) {
-            p.desc.consumes.iter().for_each(|s| slot_set(&mut taken, *s));
-        }
     }
     (0..limits::BREAKERS as u16).map(|s| s as u8).find(|&s| !slot_has(&taken, s))
 }

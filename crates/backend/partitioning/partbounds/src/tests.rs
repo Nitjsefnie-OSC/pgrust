@@ -407,3 +407,14 @@ fn support_function_error_surfaces_from_check_new_partition_bound() {
     .expect("list bound bsearch must surface the support function error");
     assert_cmp_failed(&e);
 }
+
+// PostgreSQL 3fe8f2c3: remainder + modulus passes i32::MAX.
+#[test]
+fn check_new_hash_partition_with_a_modulus_near_i32_max() {
+    let cx = MemoryContext::new("t");
+    let mcx = cx.mcx();
+    let key = test_key(PARTITION_STRATEGY_HASH);
+    let (info, _) = partition_bounds_create(mcx, &[hash_spec(mcx, 3, 1)], &key).unwrap();
+    let new_spec = hash_spec(mcx, i32::MAX - 1, 2);
+    check_new_partition_bound(mcx, "p_new", &key, Some(&info), &[100], new_spec, None).unwrap();
+}

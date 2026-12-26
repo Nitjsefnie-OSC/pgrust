@@ -746,8 +746,9 @@ pub fn check_new_partition_bound<'mcx>(
                         }
                     }
                 }
-                let greatest_modulus = boundinfo.indexes.len() as i32;
-                let mut remainder = spec.remainder;
+                // 64 bits: remainder + modulus can pass i32::MAX.
+                let greatest_modulus = boundinfo.indexes.len() as i64;
+                let mut remainder = spec.remainder as i64;
                 if remainder >= greatest_modulus {
                     remainder %= greatest_modulus;
                 }
@@ -758,7 +759,7 @@ pub fn check_new_partition_bound<'mcx>(
                         with = boundinfo.indexes[remainder as usize];
                         break;
                     }
-                    remainder += spec.modulus;
+                    remainder += spec.modulus as i64;
                     if remainder >= greatest_modulus {
                         break;
                     }

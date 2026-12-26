@@ -190,8 +190,32 @@ fn differ<'mcx>(run: &mut PlannerRun<'mcx>, mcx: mcx::Mcx<'mcx>, a: i16, b: i16)
     let last = crate::planmain::fetch_final_rel(run);
     let rows = run.root.path(run.root.rel(last).cheapest_total_path.expect("a planned subquery has a cheapest path")).base().rows.max(1.0);
     let groups = if keys.is_empty() { 1.0 } else { crate::selfuncs::estimate_num_groups(run, &keys, rows)? };
-    let firsts = (groups / rows).clamp(0.0, 1.0);
+    let mut most = 1.0;
+    for k in &keys {
+        most *= crate::selfuncs::estimate_num_groups(run, core::slice::from_ref(k), rows)?;
+    }
     let holds = crate::clausesel::clause_selectivity_node(run, was, 0, types_pathnodes::JOIN_INNER, None)?.clamp(0.0, 1.0);
     let same = if first { holds } else { 1.0 - holds };
+    let firsts = first_share(same, groups, most, rows);
     Ok(Some((same * (1.0 - firsts) + firsts * (1.0 - same)).clamp(0.0, 1.0)))
+}
+
+/// The share of first rows among `rows`. The groups of several columns are known within bounds only: `estimate_num_groups` caps
+/// them at a tenth of the table (`groups`), and there are at most as many as the product of the columns' values (`most`). A
+/// column compared with a partition's first row most often holds an earlier answer to the same question, so its own share of
+/// that value (`same`) is taken where it lies between the two.
+fn first_share(same: f64, groups: f64, most: f64, rows: f64) -> f64 {
+    same.clamp((groups / rows).min(1.0), (most.max(groups) / rows).min(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_first_rows_share_stays_within_what_the_keys_allow() {
+        let f = super::first_share;
+        assert_eq!(f(0.97, 200.0, 200.0, 1000.0), 0.2, "one key: its groups");
+        assert_eq!(f(0.97, 100.0, 1e9, 1000.0), 0.97, "several keys: the column's share");
+        assert_eq!(f(0.97, 100.0, 500.0, 1000.0), 0.5, "no more than the keys' product");
+        assert_eq!(f(0.01, 100.0, 1e9, 1000.0), 0.1, "no fewer than the capped groups");
+    }
 }

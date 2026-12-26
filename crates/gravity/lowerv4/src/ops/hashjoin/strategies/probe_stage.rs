@@ -150,7 +150,7 @@ pub(crate) fn block(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (
     let m = mode();
     let (hs, firsts) = (array(b, 64 * rows.nw), array(b, 64 * rows.nw));
     let (kept, hits) = (array(b, rows.nw), array(b, rows.nw));
-    let key = (&cells, &widths[..], &keys[..]);
+    let key = (&cells, &widths[..], &keys);
     hashes(p, b, env, &hv, key, rows, (hs, firsts, kept), m.head_hint);
     each(b, env, (kept, rows.nw), Some(hits), true, &mut |b, env, t, bit, acc| {
         let at = b.ptr_add(hs, t, 8, 0);

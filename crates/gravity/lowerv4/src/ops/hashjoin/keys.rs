@@ -58,7 +58,7 @@ impl core::ops::Deref for Keys<'_> {
 
 impl<'g> Keys<'g> {
     /// The keys `list` of one side of pairs `decls`, computed at node `id`.
-    pub(crate) fn of<'p>(px: &mut Px<'g, 'p>, list: &NodeList<'p>, id: i32, decls: &[JoinKeyDecl<'_>]) -> Keys<'g> {
+    pub(crate) fn of<'p>(px: &mut Px<'g, 'p>, list: &types_nodes::list::NodeList<'p>, id: i32, decls: &[JoinKeyDecl<'_>]) -> Keys<'g> {
         let (mcx, pack) = (px.mcx(), packs(px.gx.facts, decls));
         Keys { src: list.iter().zip(decls.iter()).map(|(n, d)| key_src(px, n, id, d)).collect_in(mcx), pack }
     }

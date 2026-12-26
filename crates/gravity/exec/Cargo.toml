@@ -125,6 +125,9 @@ plancache_portal_seams = { path = "../../backend/utils/cache/plancache_portal_se
 gravity_entry_seams = { path = "../../backend/tcop/gravity_entry_seams" }
 sql_functions_seams = { path = "../../backend/executor/sql_functions_seams" } # d1217_sqlfn_store.rs
 xact_seams = { path = "../../backend/access/transam/xact_seams" } # inputs/front.rs src07_spread: pg_tzset reads the subtransaction id
+xact_portal_seams = { path = "../../backend/access/transam/xact_portal_seams" } # portal_status.rs, with the two below
+resowner_seams = { path = "../../backend/utils/resowner/resowner_seams" }
+resowner_portal_seams = { path = "../../backend/utils/resowner/resowner_portal_seams" }
 
 # The integration tests (tests/*.rs). The files that can share one process are modules of ONE test binary,
 # gravity_exec_suite (tests/gravity_exec_suite.rs: `#[path = "<stem>.rs"]` and `mod t_<stem>;` per file); ct runs it
@@ -208,6 +211,10 @@ path = "tests/table_owner_floor.rs"
 [[test]]
 name = "table_owner_leader"
 path = "tests/table_owner_leader.rs"
+
+[[test]]
+name = "portal_status"
+path = "tests/portal_status.rs"
 
 [[test]]
 name = "table_owner_past_grant"

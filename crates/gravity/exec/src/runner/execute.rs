@@ -11,7 +11,15 @@ use types_nodes::nodes_enums::CmdType;
 /// savepoint begun after the Bind and ended before the next Execute leaves them to it); portalmem ends the run under that
 /// owner too (PortalDrop, AtAbort_Portals, AtSubAbort_Portals).
 pub fn execute(portal: &Portal<'static>, max_rows: i64, receiver: &mut DestReceiver<'_>) -> PgResult<Option<Option<QueryCompletion>>> {
-    let r = pquery::with_portal_owner(portal, || step(portal, max_rows, receiver))?;
+    if portal.borrow().gravity == 0 {
+        return Ok(None);
+    }
+    // active while it runs, as PortalRun marks it: a function of the statement cannot close its own portal
+    portalmem::MarkPortalActive(portal)?;
+    let r = pquery::with_portal_owner(portal, || step(portal, max_rows, receiver)).inspect_err(|_| {
+        let _ = portalmem::MarkPortalFailed(portal);
+    })?;
+    portal.borrow_mut().status = types_portal::PORTAL_READY;
     if let Some(done) = &r {
         // D2085: the portal's position, kept as PortalRunSelect keeps it, so a later SQL FETCH of the portal moves on from here
         let count = if max_rows == FETCH_ALL || max_rows <= 0 { 0 } else { max_rows };

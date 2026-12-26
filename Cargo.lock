@@ -8071,6 +8071,8 @@ dependencies = [
  "pquery",
  "procsignal_seams",
  "relcache_seams",
+ "resowner_portal_seams",
+ "resowner_seams",
  "snapmgr",
  "spi",
  "sql_functions_seams",
@@ -8098,6 +8100,7 @@ dependencies = [
  "types_tuple",
  "waitevent",
  "xact",
+ "xact_portal_seams",
  "xact_seams",
 ]
 

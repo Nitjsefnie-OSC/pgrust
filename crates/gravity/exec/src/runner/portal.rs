@@ -469,6 +469,9 @@ fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamLi
             // FETCH / MOVE of it runs (pquery's PortalRunSelect asks `fetch` for the rows)
             let mut p = portal.borrow_mut();
             (p.strategy, p.status, p.atStart, p.atEnd, p.portalPos) = (types_portal::PORTAL_ONE_SELECT, types_portal::PORTAL_READY, true, false, 0);
+        } else {
+            // a write's portal is set up too: the next Bind may drop it (portalmem refuses one that is not)
+            portal.borrow_mut().status = types_portal::PORTAL_READY;
         }
         crate::phases::mark("bind");
         Ok(true)

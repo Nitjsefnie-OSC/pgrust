@@ -8,6 +8,7 @@ pub mod stream;
 pub mod passenger;
 pub mod hoist;
 pub mod nest;
+pub mod notnull;
 pub mod pinned;
 pub mod record;
 pub mod record_union;

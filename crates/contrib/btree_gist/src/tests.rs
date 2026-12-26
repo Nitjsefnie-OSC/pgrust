@@ -45,9 +45,7 @@ fn float_opclass_distance_is_nan_aware() {
     assert_eq!(Float8::dist(inf, inf, c).unwrap(), 0.0);
     assert_eq!(Float8::dist(-inf, inf, c).unwrap(), inf);
     assert_eq!(Float8::dist(1.0, 3.0, c).unwrap(), 2.0);
-    let err = Float8::dist(f64::MAX, -f64::MAX, c).unwrap_err();
-    assert_eq!(err.sqlstate(), ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
-    assert_eq!(err.message(), "value out of range: overflow");
+    assert_eq!(Float8::dist(f64::MAX, -f64::MAX, c).unwrap(), inf);
     assert_eq!(Float4::dist(f32::NAN, f32::NAN, c).unwrap(), 0.0);
     assert_eq!(Float4::dist(f32::NAN, 1.0, c).unwrap(), inf);
     assert_eq!(Float4::dist(2.5, f32::NAN, c).unwrap(), inf);
@@ -242,4 +240,56 @@ fn gbtreekey_in_direct_call_has_no_typioparam() {
     .unwrap_err();
     assert_eq!(err.message(), "cannot accept a value of type -");
     assert_eq!(err.sqlstate(), ERRCODE_FEATURE_NOT_SUPPORTED);
+}
+
+// PostgreSQL 6b90b651, 7d289c76, 2d67f400: extreme and infinite values have a distance and a penalty, never an error.
+#[test]
+fn infinite_and_far_values_have_a_distance() {
+    let c = &mut ctx();
+    let inf = f64::INFINITY;
+    let (dmin, dmax) = (i32::MIN, i32::MAX);
+    assert_eq!(DateT::dist(dmax, dmax, c).unwrap(), 0.0);
+    assert_eq!(DateT::dist(dmin, dmax, c).unwrap(), inf);
+    assert_eq!(DateT::dist(5, dmin, c).unwrap(), inf);
+    assert_eq!(DateT::dist(5, 8, c).unwrap(), 3.0);
+    assert!(DateT::penalty((1, 5), (dmax, dmax), 1, c).unwrap() > 0.0);
+    assert_eq!(DateT::penalty((1, dmax), (dmax, dmax), 1, c).unwrap(), 0.0);
+
+    assert_eq!(Ts::dist(i64::MAX, i64::MAX, c).unwrap(), 0.0);
+    assert_eq!(Ts::dist(i64::MIN, i64::MAX, c).unwrap(), inf);
+    let far = i64::MAX / 10 * 9;
+    assert_eq!(Ts::dist(far, -far, c).unwrap(), 2.0 * far as f64 / 1e6);
+
+    let day = Interval { time: 0, day: 1, month: 0 };
+    assert_eq!(IntervalT::dist(INTERVAL_NOEND, INTERVAL_NOEND, c).unwrap(), 0.0);
+    assert_eq!(IntervalT::dist(INTERVAL_NOBEGIN, INTERVAL_NOEND, c).unwrap(), inf);
+    assert_eq!(IntervalT::dist(day, INTERVAL_NOEND, c).unwrap(), inf);
+    assert!(IntervalT::penalty((day, day), (INTERVAL_NOEND, INTERVAL_NOEND), 1, c).unwrap().is_finite());
+}
+
+#[test]
+fn interval_distance_is_infinite_only_beyond_every_finite_interval() {
+    let iv = |month, day, time| Interval { month, day, time };
+    assert_eq!(interval_distance(INTERVAL_NOEND, INTERVAL_NOEND), iv(0, 0, 0));
+    assert_eq!(interval_distance(INTERVAL_NOBEGIN, iv(0, 1, 0)), INTERVAL_NOEND);
+    assert_eq!(interval_distance(iv(0, 1, 0), iv(1, 0, 5)), iv(1, -1, 5));
+    // The months overflow by one, which becomes 30 days.
+    let (a, b) = (iv(i32::MAX, 0, 0), iv(-1, 0, 0));
+    assert_eq!(interval_distance(b, a), iv(i32::MAX, 30, 0));
+    // Opposite signs: far fields, near values.
+    let (a, b) = (iv(1, i32::MAX, 0), iv(0, -30, 0));
+    assert_eq!(interval_distance(a, b), iv(i32::MAX / 30 + 2, 7, 0));
+    let (most, least) = (iv(i32::MAX, i32::MAX, i64::MAX - 1), iv(i32::MIN, i32::MIN, i64::MIN + 1));
+    assert_eq!(interval_distance(least, most), INTERVAL_NOEND);
+}
+
+// PostgreSQL c20e3163: timetz values of one instant in different zones have equal keys, only the recheck tells them
+// apart.
+#[test]
+fn inexact_keys_weaken_the_strategy() {
+    use crate::num::*;
+    assert_eq!(weaken_strategy(BT_LESS), Some(BT_LESS_EQUAL));
+    assert_eq!(weaken_strategy(BT_GREATER), Some(BT_GREATER_EQUAL));
+    assert_eq!(weaken_strategy(BT_NOT_EQUAL), None);
+    assert_eq!(weaken_strategy(BT_EQUAL), Some(BT_EQUAL));
 }

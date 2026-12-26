@@ -18,7 +18,7 @@ use types_fmgr::{byref_result, FmgrInfo, FunctionCallInfoBaseData as Fcinfo, PGF
 use types_gist::{GistEntryVector, GistSortSupportShim, GistSplitVec, GISTENTRY};
 use types_tuple::varatt;
 
-use adt_datetime::consts::Interval;
+use adt_datetime::consts::{Interval, DAYS_PER_MONTH, USECS_PER_DAY, USECS_PER_SEC};
 use num::{float_penalty_num, interval_to_sec, penalty_check_max_float, penalty_num, Ctx, NumOps};
 use var::VarOps;
 
@@ -384,13 +384,10 @@ float_numops!(
     adt_float::float8_le, adt_float::float8_lt, adt_float::float8_cmp_internal
 );
 impl Float8 {
-    // gbt_float8_dist: error when the subtraction overflows to infinity.
+    // gbt_float8_dist: a difference that overflows is an infinite distance, not an error: a KNN search computes it
+    // for entries it never returns.
     fn dist_impl(a: f64, b: f64) -> PgResult<f64> {
-        let r = a - b;
-        if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
-            return Err(float_overflow_error());
-        }
-        Ok(nan_aware_abs(r, a, b))
+        Ok(nan_aware_abs(a - b, a, b))
     }
 }
 impl NumProc for Float8 {
@@ -489,7 +486,11 @@ impl NumOps for Ts {
     const HAS_DIST: bool = true;
     fn dist(a: i64, b: i64, _: &mut Ctx) -> PgResult<f64> {
         if adt_timestamp::TIMESTAMP_NOT_FINITE(a) || adt_timestamp::TIMESTAMP_NOT_FINITE(b) {
-            return Ok(f64::INFINITY);
+            return Ok(if a == b { 0.0 } else { f64::INFINITY });
+        }
+        // Too far apart for timestamp_mi, which would raise an error.
+        if a.checked_sub(b).is_none() {
+            return Ok(((a as f64 - b as f64) / USECS_PER_SEC as f64).abs());
         }
         let i = adt_timestamp::interval::timestamp_mi(a, b)?;
         Ok(interval_to_sec(&i).abs())
@@ -614,7 +615,11 @@ impl NumOps for DateT {
     }
     const HAS_DIST: bool = true;
     fn dist(a: i32, b: i32, _: &mut Ctx) -> PgResult<f64> {
-        Ok((adt_date::date_mi(a, b)? as f64).abs())
+        if adt_date::DATE_NOT_FINITE(a) || adt_date::DATE_NOT_FINITE(b) {
+            return Ok(if a == b { 0.0 } else { f64::INFINITY });
+        }
+        // No two finite dates are i32::MAX apart.
+        Ok((a - b).abs() as f64)
     }
 }
 impl NumProc for DateT {
@@ -624,18 +629,8 @@ impl NumProc for DateT {
     fn fetch_datum(l: i32, _: Datum) -> Datum {
         Datum::from_i32(l)
     }
-    fn penalty(o: (i32, i32), n: (i32, i32), natts: u16, _: &mut Ctx) -> PgResult<f32> {
-        let mut res = adt_date::date_mi(n.1, o.1)?.max(0);
-        res += adt_date::date_mi(o.0, n.0)?.max(0);
-        let mut result = 0.0f32;
-        if res > 0 {
-            let diff = adt_date::date_mi(o.1, o.0)?;
-            result += f32::MIN_POSITIVE;
-            result += (res as f64 / (res as f64 + diff as f64)) as f32;
-            result *= f32::MAX / (natts as f32 + 1.0);
-        }
-        Ok(result)
-    }
+    // Not date_mi: it raises an error on infinite dates.
+    scalar_penalty!();
     fn ssup_cmp(x: Datum, y: Datum, _c: Oid, _m: Mcx<'_>) -> PgResult<i32> {
         Ok(adt_date::date_cmp_internal(
             Self::read(num_key::<Self>(x)),
@@ -682,7 +677,23 @@ impl NumOps for IntervalT {
     }
     const HAS_DIST: bool = true;
     fn dist(a: Interval, b: Interval, _: &mut Ctx) -> PgResult<f64> {
-        Ok((interval_to_sec(&a) - interval_to_sec(&b)).abs())
+        let (a, b) = (interval_to_num(&a), interval_to_num(&b));
+        // Infinity - Infinity is NaN.
+        Ok(if a == b { 0.0 } else { (a - b).abs() })
+    }
+}
+
+const INTERVAL_NOEND: Interval = Interval { time: i64::MAX, day: i32::MAX, month: i32::MAX };
+const INTERVAL_NOBEGIN: Interval = Interval { time: i64::MIN, day: i32::MIN, month: i32::MIN };
+
+// intr2num.
+fn interval_to_num(i: &Interval) -> f64 {
+    if *i == INTERVAL_NOEND {
+        f64::INFINITY
+    } else if *i == INTERVAL_NOBEGIN {
+        f64::NEG_INFINITY
+    } else {
+        interval_to_sec(i)
     }
 }
 impl NumProc for IntervalT {
@@ -698,11 +709,11 @@ impl NumProc for IntervalT {
         natts: u16,
         _: &mut Ctx,
     ) -> PgResult<f32> {
-        Ok(penalty_num(
-            interval_to_sec(&o.0),
-            interval_to_sec(&o.1),
-            interval_to_sec(&n.0),
-            interval_to_sec(&n.1),
+        Ok(float_penalty_num(
+            interval_to_num(&o.0),
+            interval_to_num(&o.1),
+            interval_to_num(&n.0),
+            interval_to_num(&n.1),
             natts,
         ))
     }
@@ -945,6 +956,14 @@ fn num_consistent<T: NumProc>(f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> 
     let mcx = unsafe { fcinfo.result_mcx_detached() };
     let query = T::val_from_datum(fcinfo.arg(1), mcx)?;
     out_bool(fcinfo, 4, T::CONSISTENT_RECHECK);
+    let strategy = if T::CONSISTENT_RECHECK {
+        match num::weaken_strategy(strategy) {
+            Some(s) => s,
+            None => return Ok(Datum::from_bool(true)),
+        }
+    } else {
+        strategy
+    };
     let key = num::read_pair::<T>(num_key::<T>(entry.key));
     let mut c = ctx(f, fcinfo);
     let r = num::consistent::<T>(key, query, strategy, entry.page_is_leaf, &mut c)?;
@@ -1047,10 +1066,12 @@ fn fc_gbt_timetz_compress(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgR
 fn fc_gbt_timetz_consistent(f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     // SAFETY: gist fmgr protocol.
     let entry = unsafe { entry_arg(fcinfo, 0) };
-    let strategy = strategy_arg(fcinfo);
     let query = timetz_to_time(fcinfo.arg(1));
     // All cases served by this function are inexact.
     out_bool(fcinfo, 4, true);
+    let Some(strategy) = num::weaken_strategy(strategy_arg(fcinfo)) else {
+        return Ok(Datum::from_bool(true));
+    };
     let key = num::read_pair::<TimeT>(num_key::<TimeT>(entry.key));
     let mut c = ctx(f, fcinfo);
     let r = num::consistent::<TimeT>(key, query, strategy, entry.page_is_leaf, &mut c)?;
@@ -1340,14 +1361,19 @@ fn fc_gbt_numeric_penalty(f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRe
     fn num(v: &[u8]) -> adt_numeric::Num<'_> {
         adt_numeric::Num::from_payload(&v[VARHDRSZ..])
     }
-    let us = nm::numeric_sub_common(num(uk.upper), num(uk.lower))?;
-    let os = nm::numeric_sub_common(num(ok.upper), num(ok.lower))?;
-    let ds = nm::numeric_sub_common(us.num(), os.num())?;
+    // A width numeric cannot hold is infinite, not an error.
+    let us = nm::numeric_sub_common(num(uk.upper), num(uk.lower)).unwrap_or_else(|_| nm::NumericImage::pinf());
+    let os = nm::numeric_sub_common(num(ok.upper), num(ok.lower)).unwrap_or_else(|_| nm::NumericImage::pinf());
 
     let mut result: f32;
     if nm::numeric_is_nan(us.num()) {
         result = if nm::numeric_is_nan(os.num()) { 0.0 } else { 1.0 };
+    } else if nm::numeric_is_inf(us.num()) {
+        // Free where the original key is just as wide.
+        result = if nm::numeric_is_inf(os.num()) { 0.0 } else { 1.0 };
     } else {
+        // The union holds the original key: with a finite `us` this cannot fail.
+        let ds = nm::numeric_sub_common(us.num(), os.num())?;
         let nul = nm::int64_to_numeric(0);
         result = 0.0;
         if nm::numeric_gt(ds.num(), nul.num()) {
@@ -1538,8 +1564,14 @@ fn fc_float8_dist(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Da
 }
 
 fn fc_date_dist(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    let diff = adt_date::date_mi(fcinfo.arg(0).as_i32(), fcinfo.arg(1).as_i32())?;
-    Ok(Datum::from_i32(diff.abs()))
+    let (a, b) = (fcinfo.arg(0).as_i32(), fcinfo.arg(1).as_i32());
+    // An infinite distance is i32::MAX, more than between any two finite dates: the order of DateT::dist.
+    let diff = if adt_date::DATE_NOT_FINITE(a) || adt_date::DATE_NOT_FINITE(b) {
+        if a == b { 0 } else { i32::MAX }
+    } else {
+        (a - b).abs()
+    };
+    Ok(Datum::from_i32(diff))
 }
 
 fn abs_interval(a: Interval) -> PgResult<Interval> {
@@ -1559,8 +1591,8 @@ fn fc_time_dist(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datu
 fn ts_dist_common(fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     let (a, b) = (fcinfo.arg(0).as_i64(), fcinfo.arg(1).as_i64());
     if adt_timestamp::TIMESTAMP_NOT_FINITE(a) || adt_timestamp::TIMESTAMP_NOT_FINITE(b) {
-        let p = Interval { time: i64::MAX, day: i32::MAX, month: i32::MAX };
-        return interval_result(fcinfo, &p);
+        let zero = Interval { time: 0, day: 0, month: 0 };
+        return interval_result(fcinfo, if a == b { &zero } else { &INTERVAL_NOEND });
     }
     let r = adt_timestamp::interval::timestamp_mi(a, b)?;
     interval_result(fcinfo, &abs_interval(r)?)
@@ -1577,8 +1609,42 @@ fn fc_tstz_dist(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datu
 fn fc_interval_dist(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     let a = read_interval(deref_bytes(fcinfo.arg(0), 16));
     let b = read_interval(deref_bytes(fcinfo.arg(1), 16));
-    let diff = adt_timestamp::interval::interval_mi(&a, &b)?;
-    interval_result(fcinfo, &abs_interval(diff)?)
+    interval_result(fcinfo, &interval_distance(a, b))
+}
+
+/// |a - b|, infinite only when no finite interval is large enough; never an error.
+fn interval_distance(mut a: Interval, mut b: Interval) -> Interval {
+    let infinite = |i: &Interval| *i == INTERVAL_NOEND || *i == INTERVAL_NOBEGIN;
+    if infinite(&a) || infinite(&b) {
+        return if a == b { Interval { time: 0, day: 0, month: 0 } } else { INTERVAL_NOEND };
+    }
+    if adt_timestamp::interval::interval_cmp_internal(&a, &b) < 0 {
+        core::mem::swap(&mut a, &mut b);
+    }
+    if let (Some(month), Some(day), Some(time)) =
+        (a.month.checked_sub(b.month), a.day.checked_sub(b.day), a.time.checked_sub(b.time))
+    {
+        let r = Interval { time, day, month };
+        if !infinite(&r) {
+            return r;
+        }
+    }
+
+    // A field overflowed: take the difference in microseconds as interval comparison does (a month is 30 days, a day
+    // 24 hours) and fill months, then days, then time.
+    let linear = |i: &Interval| {
+        (i.month as i128 * DAYS_PER_MONTH as i128 + i.day as i128) * USECS_PER_DAY as i128 + i.time as i128
+    };
+    let usecs_per_month = DAYS_PER_MONTH as i128 * USECS_PER_DAY as i128;
+    let mut span = linear(&a) - linear(&b);
+    let month = (span / usecs_per_month).min(i32::MAX as i128);
+    span -= month * usecs_per_month;
+    let day = (span / USECS_PER_DAY as i128).min(i32::MAX as i128);
+    span -= day * USECS_PER_DAY as i128;
+    match i64::try_from(span) {
+        Ok(time) => Interval { time, day: day as i32, month: month as i32 },
+        Err(_) => INTERVAL_NOEND,
+    }
 }
 
 // ===========================================================================

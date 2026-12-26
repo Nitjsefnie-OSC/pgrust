@@ -49,6 +49,17 @@ pub fn make_key<T: NumOps>(lower: T::V, upper: T::V) -> Vec<u8> {
     img
 }
 
+// The strategy to search with where the key holds less than the value (inet, timetz): values that compare as
+// different can have equal keys. None: every entry can match.
+pub fn weaken_strategy(strategy: u16) -> Option<u16> {
+    match strategy {
+        BT_LESS => Some(BT_LESS_EQUAL),
+        BT_GREATER => Some(BT_GREATER_EQUAL),
+        BT_NOT_EQUAL => None,
+        _ => Some(strategy),
+    }
+}
+
 // gbt_num_consistent.
 pub fn consistent<T: NumOps>(
     key: (T::V, T::V),

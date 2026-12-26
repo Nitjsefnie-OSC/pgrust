@@ -630,7 +630,8 @@ fn createdb_guts<'mcx>(
     if dblocale_v.is_none() && dblocprovider == src.datlocprovider {
         dblocale_v = src_locale;
     }
-    if dbicurules.is_none() {
+    // A template0 with ICU rules can be copied to a database of another provider, which has none.
+    if dbicurules.is_none() && dblocprovider == COLLPROVIDER_ICU {
         dbicurules = src_icurules;
     }
 

@@ -1,14 +1,15 @@
-//! 16-bit tag in the directory head, road `join.bloomtag` (H23, R5-L16; an AB road: its twin A/B cell decides). Budget
+//! 32-bit tag in the directory head, road `join.bloomtag` (H23, R5-L16; an AB road: its twin A/B cell decides). Budget
 //! 160 lines. Owner M1-JOIN.
 //!
-//! Each KeyHash directory head keeps, above its record bits, one of 16 tag bits per record in its chain (picked by the
-//! record's stored tag, `KeyHash::stored`). A probe whose tag bit is clear in its head misses without touching a record;
+//! Each KeyHash directory head keeps, above its record bits, one of 32 tag bits per record in its chain (picked by the
+//! hash bits from 32 on, `KeyHash::high`: below the home's in a directory of up to 2^27 heads, which costs a probe one
+//! shift and lets 1 % of the misses through at the lay-out's load, over sequential, strided and random keys). A probe whose tag bit is clear in its head misses without touching a record;
 //! a set bit is a hint only, never an equality (the chain's images decide).
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
 use gravity_abi::hash::{Depth, KeyHash};
-use gravity_expr::emit::hash::emit_stored;
+use gravity_expr::emit::hash::emit_high;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
 
@@ -22,27 +23,26 @@ pub(crate) use raw::{lay, put};
 pub(crate) struct BloomTag;
 
 crate::strategies! {
-    /// 16-bit tag in the directory head.
+    /// 32-bit tag in the directory head.
     JOIN_BLOOMTAG = 53, "join.bloomtag", Join;
 }
 
 pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { strategies: &[(crate::face::strategy::JOIN_BLOOMTAG, &BloomTag)], ..crate::ops::NONE };
 
-/// The first tag bit's position in a head (the record bits are below it).
-const TAG_AT: u32 = 48;
+/// The first tag bit's position in a head (the record bits are below it), and how many there are: a tag's position is
+/// this or the hash's low bits, all a shift reads of its count.
+const TAG_AT: u32 = 32;
 
 /// The head's tag bit of a record whose hash is `h`.
 pub(crate) fn bit(h: KeyHash) -> u64 {
-    1u64 << (TAG_AT + (h.stored() & 15))
+    1u64 << (TAG_AT | (h.high() % TAG_AT))
 }
 
 /// Whether `head`'s tags admit a probe of hash `h` (`Bool`): its tag bit is set.
 pub(crate) fn admits(b: &mut FunctionBuilder<'_>, head: Value, h: Value) -> Value {
-    let s = emit_stored(b, h);
-    let fifteen = b.iconst(Type::I64, 15);
-    let low = b.int_bin(IntBinOp::And, s, fifteen);
+    let s = emit_high(b, h);
     let at = b.iconst(Type::I64, TAG_AT as i64);
-    let n = b.int_bin(IntBinOp::Add, low, at);
+    let n = b.int_bin(IntBinOp::Or, s, at); // the shift takes it modulo 64
     let tags = b.int_bin(IntBinOp::Ushr, head, n);
     let one = b.iconst(Type::I64, 1);
     let t = b.int_bin(IntBinOp::And, tags, one);

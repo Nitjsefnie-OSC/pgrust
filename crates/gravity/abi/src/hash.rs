@@ -209,6 +209,12 @@ impl KeyHash {
         ((self.0 << at.used) >> (64 - SPLIT_BITS)) as u32
     }
 
+    /// The hash's upper half: a hint's bits for a table that homes on fewer of the top ones, never an equality test.
+    #[inline(always)]
+    pub const fn high(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
     /// The record's 32-bit tag where one is kept: a hint only, never an equality test.
     #[inline(always)]
     pub const fn stored(self) -> u32 {

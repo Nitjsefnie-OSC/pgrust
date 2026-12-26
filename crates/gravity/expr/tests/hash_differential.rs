@@ -3,7 +3,7 @@
 //! all-ones, the sign bit, top-bits-only, small ints), run-time and lowering-time bit counts, nullable images with their
 //! flags word, and image equality in registers and against stored words.
 use gravity_abi::hash::{route_and_full, Depth, KeyHash};
-use gravity_expr::emit::hash::{emit_home, emit_home_at, emit_home_shift, emit_image, emit_image_eq, emit_image_eq_at, emit_key_hash, emit_part, emit_route_and_full, emit_split, emit_stored, emit_sub, Bits, ImageValues, KeyPart};
+use gravity_expr::emit::hash::{emit_home, emit_home_at, emit_home_shift, emit_high, emit_image, emit_image_eq, emit_image_eq_at, emit_key_hash, emit_part, emit_route_and_full, emit_split, emit_stored, emit_sub, Bits, ImageValues, KeyPart};
 use gravity_ir::builder::ProgramBuilder;
 use gravity_ir::{ConvOp, Func, IntBinOp, IntCond, Program, Type};
 
@@ -19,7 +19,7 @@ struct Frame {
     pbits: u64,
     depth: u64,
     nulls: u64,
-    out: [u64; 15],
+    out: [u64; 16],
 }
 const OUT: i32 = 104;
 const CONST_CAP: u32 = 12;
@@ -73,6 +73,7 @@ fn program(n: usize) -> (Program, Func) {
     let cap1 = b.select(none, one, cap);
     let shift = emit_home_shift(&mut b, cap1);
     outs.push(emit_home_at(&mut b, h, shift, Bits::Dyn(used)));
+    outs.push(emit_high(&mut b, h));
     for (i, v) in outs.into_iter().enumerate() {
         b.store(fr, OUT + 8 * i as i32, v);
     }
@@ -82,7 +83,7 @@ fn program(n: usize) -> (Program, Func) {
 }
 
 /// What the runtime half says for `fr` (the IR half must write exactly this).
-fn expect(n: usize, fr: &Frame) -> [u64; 15] {
+fn expect(n: usize, fr: &Frame) -> [u64; 16] {
     let img = &fr.words[..n];
     let h = KeyHash::of(img);
     let (route, full) = route_and_full(img, n / 2);
@@ -108,6 +109,7 @@ fn expect(n: usize, fr: &Frame) -> [u64; 15] {
         (fr.other[..n] == fr.words[..n]) as u64,
         KeyHash::of(&nullable).to_abi(),
         h.home(cap.max(1), Depth::new(used, 0).unwrap()) as u64,
+        h.high() as u64,
     ]
 }
 

@@ -218,6 +218,12 @@ pub fn emit_split(b: &mut FunctionBuilder<'_>, h: Value, used: Bits) -> Value {
     top(b, below, Bits::Const(SPLIT_BITS))
 }
 
+/// `KeyHash::high()`: the hash's upper half (zero-extended in an `I64`), a hint only, never an equality test.
+pub fn emit_high(b: &mut FunctionBuilder<'_>, h: Value) -> Value {
+    let s = k(b, 32);
+    b.int_bin(IntBinOp::Ushr, h, s)
+}
+
 /// `KeyHash::stored()`: the 32-bit tag (zero-extended in an `I64`), a hint only, never an equality test.
 pub fn emit_stored(b: &mut FunctionBuilder<'_>, h: Value) -> Value {
     let s = k(b, 32);

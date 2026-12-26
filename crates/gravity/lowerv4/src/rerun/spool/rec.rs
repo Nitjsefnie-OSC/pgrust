@@ -1,5 +1,6 @@
 //! nest.spool's record (M8-NEST S1; a helper of nest/spool.rs, reused by nest.cte and nest.memo): one spooled row as its
-//! columns' datum words then one null byte per column (8-aligned), appended at `base + n * rec` of RT-1s's spool object
+//! columns, a by-value one of 1, 2 or 4 bytes at that width and any other as its datum word, the wider ones first, then a
+//! null bit per column (8-aligned), appended at `base + n * rec` of RT-1s's spool object
 //! (exec v4/m8_spool.rs, kernels host_abi/v4/m8.rs `SpoolCell`). A by-reference datum is copied into the object's arena
 //! (`m8_spool_copy`, never moved in the execution) by `spool_keep`, so a record never points into a page the scan moved
 //! past; an expanded or indirect value is flattened first (PostgreSQL's tuplestore flattens it into the minimal tuple). The
@@ -52,7 +53,7 @@ impl<'g> Rec<'g> {
         if px.protos.iter().any(|p| p.kind == ProtoKind::Spool && p.peer as usize == fill) {
             crate::refuse!(node, Reason::Bug { payload: "a second spool declared for one fill pipeline" })
         }
-        let bytes = record_bytes(tfs.len());
+        let bytes = record_bytes(&tfs);
         let h = px.proto_words(2 + extra);
         // the proto names every word (the handle, the count, the extras), so a recheck that reruns the
         // fill can lay its own empty spool over all of them (exec rerun/epq.rs `fresh_spools`)
@@ -106,14 +107,18 @@ impl<'g> Rec<'g> {
         };
         let h = p.words.base;
         let owned = p.arg & m8::SPOOL_OWNED != 0;
-        Rec { bytes: record_bytes(tfs.len()), tfs, h, n: h + 1, node, owned, put: None }
+        let bytes = record_bytes(&tfs);
+        if p.arg & (m8::SPOOL_OWNED - 1) != bytes as u64 {
+            crate::refuse!(node, Reason::Bug { payload: "a spool's reader types its columns otherwise than its fill" })
+        }
+        Rec { bytes, tfs, h, n: h + 1, node, owned, put: None }
     }
 
     /// setop.recursive's two tables (worklist setop P6): the record a spool declared at handle word `h` holds (its count
     /// word after it), found by the word, never by a peer: the recursive union swaps two spools' words each generation.
     pub(crate) fn by_words(px: &Px<'g, '_>, h: u16, node: i32, cols: &NodeList<'_>) -> Rec<'g> {
         let tfs = types(px, node, cols);
-        Rec { bytes: record_bytes(tfs.len()), tfs, h, n: h + 1, node, owned: false, put: None }
+        Rec { bytes: record_bytes(&tfs), tfs, h, n: h + 1, node, owned: false, put: None }
     }
 
     /// D3054: whether the spool is owned (`owned`): its count is the sealed one, read after the fill.
@@ -259,12 +264,7 @@ impl<'g> Rec<'g> {
             }
             None => self.at(b, env, n),
         };
-        let nc = self.tfs.len() as i32;
-        for (c, (w, &(_, null))) in words.iter().zip(vals.iter()).enumerate() {
-            b.store(rec, 8 * c as i32, *w);
-            let nb = b.conv(ConvOp::Zext, Type::I8, null);
-            b.store(rec, 8 * nc + c as i32, nb);
-        }
+        lay(b, env.mcx, &widths(&self.tfs, env.mcx), rec, &words, &vals);
         if bump {
             let n1 = b.int_bin(IntBinOp::Add, n, env.one);
             match slot {
@@ -294,11 +294,7 @@ impl<'g> Rec<'g> {
             None => self.at(b, env, j),
         };
         let (nc, mcx) = (self.tfs.len() as i32, env.mcx);
-        let vals = (0..nc).map(|c| {
-            let v = b.load(Type::I64, rec, 8 * c);
-            let nb = b.load_zext(Type::I8, rec, 8 * nc + c);
-            (v, Some(b.icmp(IntCond::Ne, nb, env.zero)))
-        }).collect_in(mcx);
+        let vals = get(b, mcx, &widths(&self.tfs, mcx), rec);
         let cells = self.tfs.iter().enumerate().map(|(c, tf)| {
             let life = CellLife { until: Until::Row, home: CellHome::FrameSlot };
             Cell { rep: Rep::of_storage(tf.typlen, tf.byval), typid: tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null: Nullable::Maybe }
@@ -316,10 +312,75 @@ fn types<'g>(px: &Px<'g, '_>, node: i32, cols: &NodeList<'_>) -> PgVec<'g, TypeF
     }).collect_in(px.mcx())
 }
 
-/// A record's bytes: a datum word per column, then a null byte per column, 8-aligned (8 at least).
-fn record_bytes(nc: usize) -> i64 {
-    let nc = nc as i64;
-    (8 * nc + (nc + 7) / 8 * 8).max(8)
+/// The bytes a column takes in a record.
+fn width(tf: &TypeFacts) -> u8 {
+    if tf.byval && matches!(tf.typlen, 1 | 2 | 4) { tf.typlen as u8 } else { 8 }
+}
+
+fn widths<'m>(tfs: &[TypeFacts], mcx: mcx::Mcx<'m>) -> PgVec<'m, u8> {
+    tfs.iter().map(width).collect_in(mcx)
+}
+
+/// Each column's offset in a record, the wider ones first so that every one is aligned, and the null bits' offset.
+fn places<'m>(w: &[u8], mcx: mcx::Mcx<'m>) -> (PgVec<'m, i32>, i32) {
+    let mut at: PgVec<'m, i32> = w.iter().map(|_| 0).collect_in(mcx);
+    let mut end = 0;
+    for n in [8, 4, 2, 1] {
+        for c in (0..w.len()).filter(|&c| w[c] == n) {
+            at[c] = end;
+            end += n as i32;
+        }
+    }
+    (at, end)
+}
+
+/// The columns' datum words and null flags laid into the record at `rec`.
+fn lay(b: &mut FunctionBuilder<'_>, mcx: mcx::Mcx<'_>, w: &[u8], rec: Value, words: &[Value], vals: &[(Value, Value)]) {
+    let (at, nulls) = places(w, mcx);
+    let zero = b.iconst(Type::I64, 0);
+    for (c, &v) in words.iter().enumerate() {
+        let ty = match w[c] {
+            8 => Type::I64,
+            4 => Type::I32,
+            2 => Type::I16,
+            _ => Type::I8,
+        };
+        let v = if ty == Type::I64 { v } else { b.conv(ConvOp::Trunc, ty, v) };
+        b.store(rec, at[c], v);
+    }
+    for (g, of) in vals.chunks(8).enumerate() {
+        let mut bits = zero;
+        for (i, &(_, null)) in of.iter().enumerate() {
+            let bit = b.iconst(Type::I64, 1 << i);
+            let bit = b.select(null, bit, zero);
+            bits = b.int_bin(IntBinOp::Or, bits, bit);
+        }
+        let bits = b.conv(ConvOp::Trunc, Type::I8, bits);
+        b.store(rec, nulls + g as i32, bits);
+    }
+}
+
+/// What `lay` laid at `rec`: a narrow column as a scan reads it (`load_word`).
+fn get<'m>(b: &mut FunctionBuilder<'_>, mcx: mcx::Mcx<'m>, w: &[u8], rec: Value) -> PgVec<'m, (Value, Option<Value>)> {
+    let (at, nulls) = places(w, mcx);
+    let zero = b.iconst(Type::I64, 0);
+    let mut bits = zero;
+    w.iter().enumerate().map(|(c, &n)| {
+        let p = b.ptr_add(rec, zero, 1, at[c]);
+        let v = crate::ops::scan::heap::load_word(b, p, n);
+        if c % 8 == 0 {
+            bits = b.load_zext(Type::I8, rec, nulls + c as i32 / 8);
+        }
+        let bit = b.iconst(Type::I64, 1 << (c % 8));
+        let bit = b.int_bin(IntBinOp::And, bits, bit);
+        (v, Some(b.icmp(IntCond::Ne, bit, zero)))
+    }).collect_in(mcx)
+}
+
+/// A record's bytes: its columns (`widths`), then a null bit per column, 8-aligned (8 at least).
+fn record_bytes(tfs: &[TypeFacts]) -> i64 {
+    let cells: usize = tfs.iter().map(|tf| width(tf) as usize).sum();
+    (cells + tfs.len().div_ceil(8)).next_multiple_of(8).max(8) as i64
 }
 
 fn shape(node: i32, why: &'static str) -> ! {
@@ -336,4 +397,47 @@ fn raise_below_zero(b: &mut FunctionBuilder<'_>, env: &Env, st: Value) {
     let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
     b.br(env.l_raise, &[e]);
     b.switch_to(l_ok);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gravity_ir::builder::ProgramBuilder;
+
+    /// Eleven columns of every width, in an order that is not the record's, over NULLs at either side of a null byte's end:
+    /// each comes back as the word it went in as, the record's bytes behind the last null byte untouched.
+    #[test]
+    fn a_record_gives_its_columns_back_whatever_their_width() {
+        let w: [u8; 11] = [1, 8, 4, 2, 4, 1, 8, 2, 4, 1, 4];
+        let ctx = mcx::MemoryContext::new("test");
+        let mcx = ctx.mcx();
+        let (at, nulls) = places(&w, mcx);
+        assert_eq!((nulls, w.iter().zip(at.iter()).all(|(&n, &a)| a % n as i32 == 0)), (39, true));
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("rec", &[Type::Ptr, Type::Ptr, Type::Ptr], &[]);
+        let mut b = pb.define(f);
+        let (src, rec, dst) = (b.params()[0], b.params()[1], b.params()[2]);
+        let zero = b.iconst(Type::I64, 0);
+        let vals: Vec<(Value, Value)> = (0..11).map(|c| {
+            let (v, n) = (b.load(Type::I64, src, 16 * c), b.load(Type::I64, src, 16 * c + 8));
+            (v, b.icmp(IntCond::Ne, n, zero))
+        }).collect();
+        let words: Vec<Value> = vals.iter().map(|&(v, _)| v).collect();
+        lay(&mut b, mcx, &w, rec, &words, &vals);
+        for (c, (v, n)) in get(&mut b, mcx, &w, rec).into_iter().enumerate() {
+            b.store(dst, 16 * c as i32, v);
+            let n = b.conv(ConvOp::Zext, Type::I64, n.unwrap());
+            b.store(dst, 16 * c as i32 + 8, n);
+        }
+        b.ret(&[]);
+        let prog = pb.finish();
+        for nulls in [0u32, 1, 0x80, 0x100, 0x555, 0x7ff] {
+            let least = |n: u8| (i64::MIN >> (64 - 8 * n as u32)) as u64; // the width's least value, sign-extended
+            let src: Vec<u64> = (0..11).flat_map(|c| [if nulls >> c & 1 != 0 { 0 } else if c % 3 == 0 { least(w[c]) } else { 90 + c as u64 }, (nulls >> c & 1) as u64]).collect();
+            let (mut rec, mut dst) = (vec![0xa5a5_a5a5_a5a5_a5a5u64; 6], vec![7u64; 22]);
+            gravity_interp::Interp::new(&prog).run(f, &[src.as_ptr() as u64, rec.as_mut_ptr() as u64, dst.as_mut_ptr() as u64]).expect("runs");
+            assert_eq!(dst, src, "nulls {nulls:#x}");
+            assert_eq!(rec[5] >> 8, 0xa5_a5a5_a5a5_a5a5, "nothing behind the null bits");
+        }
+    }
 }

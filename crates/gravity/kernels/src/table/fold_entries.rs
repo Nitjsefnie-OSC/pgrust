@@ -298,8 +298,11 @@ pub(crate) unsafe fn agg_flush(ctx: *mut Ctx, st: *mut AggState) -> Result<(), i
 /// records of a key are in row order, so `fold(into, from)` folds the newer into the older (`Rec::fold_newer`: an
 /// order-key layout's tie takes the newer member, as PostgreSQL does).
 /// A `T1_FLOOR` table commits its floor before any of this (`floor_grown`), but one of `T1_FOLD_FIRST` bytes folds before
-/// each doubling where that halves its records at least: every fold then frees what the next one reads anew, so a record
-/// is read again about once, and a group's repeated rows do not wait in memory for the owner phase.
+/// each doubling, and does not double where at most five eighths of its records stay: such a fold frees three eighths of the
+/// pool at least, so a record is read again under three times, and a group's repeated rows do not wait in memory for the
+/// owner phase. (Half was the bar: a grouping of 1.4 million records of 176 bytes kept 58 % at 107 MiB, doubled and ended at
+/// 212 MiB for 167.) Its sample stops it above three quarters only: the first chains can keep
+/// more than five eighths where the pool does not.
 /// The compact's block map and index (and the image reclaim's lists) are one scratch arena of this call on the table's
 /// own breaker slot owner (`OpArena::own_owner_kind`: the allocator's road, charged to that owner under its kind) when
 /// they may reach `ARENA_SCRATCH_MIN` (LEDGER2 step 5's rule: a smaller cut asks no owner and stays uncharged, where a
@@ -337,11 +340,11 @@ unsafe fn folded_in_memory(ctx: *mut Ctx, st: *mut AggState) -> Result<bool, i64
         let before = (*t).next_block;
         let mut index = AVec::<u32>::new();
         index.resize(&a, (2 * (*t).longest_chain()).max(2).next_power_of_two(), 0).map_err(refused)?;
-        let (_, whole) = T1::compact(t, index.as_mut_slice(&a), map.as_mut_slice(&a), if first { 2 } else { 3 }, &mut |into, from| Rec::at(into, layout).fold_newer(&Rec::at(from as *mut u8, layout)).is_ok());
+        let (_, whole) = T1::compact(t, index.as_mut_slice(&a), map.as_mut_slice(&a), 3, &mut |into, from| Rec::at(into, layout).fold_newer(&Rec::at(from as *mut u8, layout)).is_ok());
         // the newest carve back: the map's growth below extends it in place
         index.release(&a);
         if first {
-            if whole && 2 * ((*t).nblocks - (*t).next_block) >= (*t).nblocks && T1::drain(t) {
+            if whole && 8 * ((*t).nblocks - (*t).next_block) as u64 >= 3 * (*t).nblocks as u64 && T1::drain(t) {
                 crate::table::img_reclaim::reclaim(t, &a).map_err(refused)?;
                 return Ok(true);
             }

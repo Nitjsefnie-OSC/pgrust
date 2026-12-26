@@ -4,12 +4,13 @@
 //! modeled share under the floor, a compact first re-read the whole pool every time it filled (a two-key group-by at W0 1.08x).
 //! A set operation side's reservation (no `RESERVE_FLOOR`) keeps option c''s order: compact first, commit only when the
 //! compact leaves no room. Either way every row is held and nothing spills. A floor's pool of `T1_FOLD_FIRST` bytes folds
-//! before it doubles where that halves its records, and doubles as before where its keys do not repeat.
+//! before it doubles where five eighths of its records stay at most, and doubles as before where its keys do not repeat.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use gravity_abi::breaker::{HashAgg, KeyKind, Rec, RecordLayout, SlotKind, T1, T1_FLOOR, T1_FOLD_FIRST, T1_NOFOLD, T1_RESERVED};
+use gravity_abi::breaker::{HashAgg, KeyKind, PARTITION_DEFAULT_BITS, Rec, RecordLayout, SlotKind, T1, T1_FLOOR, T1_FOLD_FIRST, T1_NOFOLD, T1_RESERVED};
 use gravity_abi::ctx::ctx_size;
+use gravity_abi::hash::KeyHash;
 use gravity_abi::program::{partial, RESERVE_FLOOR, SPILL_ARENA_CHUNK, SPILL_REGION_COMMIT};
 use gravity_abi::{Ctx, Partials, ProgramBlock};
 use gravity_kernels::host_abi::{agg_finish, agg_miss, agg_open, AGG_STATE_BYTES};
@@ -100,12 +101,17 @@ impl Bound {
 /// records count, its records.
 fn fold(floor: bool, sized: bool) -> (u8, u64, u64, u64) {
     let (counts, spill) = if floor { (&FLOOR_COUNTS, floor_host as Host) } else { (&SETOP_COUNTS, setop_host as Host) };
-    let (flags, commits, rows, recs, _) = fold_over(counts, spill, RESERVE, sized, ROWS, KEYS);
+    let (flags, commits, rows, recs, _) = fold_over(counts, spill, RESERVE, sized, ROWS, |x| key(x % KEYS));
     (flags, commits, rows, recs)
 }
 
+/// The key numbered `k`.
+fn key(k: u64) -> u64 {
+    k.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// `fold` over any host, reservation and input; with them the bytes the pool grew to.
-fn fold_over(counts: &Counts, spill: Host, reserve: u64, sized: bool, nrows: u64, keys: u64) -> (u8, u64, u64, u64, u64) {
+fn fold_over(counts: &Counts, spill: Host, reserve: u64, sized: bool, nrows: u64, key: impl Fn(u64) -> u64) -> (u8, u64, u64, u64, u64) {
     counts.commits.store(0, Relaxed);
     counts.other.store(0, Relaxed);
     let mut b = Bound::new(spill, reserve);
@@ -119,7 +125,7 @@ fn fold_over(counts: &Counts, spill: Host, reserve: u64, sized: bool, nrows: u64
         for x in 0..nrows {
             img.fill(0);
             let src = Rec::at(img.as_mut_ptr(), &LAYOUT);
-            src.open(&[(x % keys).wrapping_mul(0x9E37_79B9_7F4A_7C15)]);
+            src.open(&[key(x)]);
             src.add_count(0, 1);
             assert_eq!(agg_miss(ctx, sp, img.as_ptr()), 0, "sized {sized}: row {x}");
         }
@@ -167,11 +173,18 @@ fn a_large_floor_folds_before_it_doubles_where_keys_repeat() {
     let rec = LAYOUT.size() as u64;
     // records of three times `T1_FOLD_FIRST`: pool enough for all of them only after two more doublings
     let nrows = 3 * T1_FOLD_FIRST / rec;
-    let (flags, _, rows, recs, pool) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, nrows / 24);
+    let (flags, _, rows, recs, pool) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, |x| key(x % (nrows / 24)));
     assert_eq!(flags & (T1_FLOOR | T1_NOFOLD), T1_FLOOR, "a floor that never ran out");
     assert_eq!(rows, nrows, "every row held");
     assert!(recs < nrows / 2 && pool < 2 * T1_FOLD_FIRST + T1_FOLD_FIRST / 8, "repeated keys fold in place: {recs} records, a pool of {pool}");
-    let (flags, _, rows, recs, pool) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, nrows);
+    // seven twelfths of a full pool's records stay: folded, the pool as it was, though the first chains, which the fold
+    // samples, keep two thirds (there every third key comes once alone)
+    let keys = pool / rec * 7 / 12;
+    let first = |k: u64| KeyHash::of(&[key(k)]).part(PARTITION_DEFAULT_BITS as u32) == 0;
+    let uneven = |x: u64| key(x % keys + (x >= keys && x % keys % 3 == 0 && first(x % keys)) as u64);
+    let (_, _, rows, _, same) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, uneven);
+    assert_eq!((rows, same), (nrows, pool), "a fold that frees three eighths of the pool spares its doubling");
+    let (flags, _, rows, recs, pool) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, key);
     assert_eq!(flags & (T1_FLOOR | T1_NOFOLD), T1_FLOOR, "a floor that never ran out");
     assert_eq!((rows, recs), (nrows, nrows), "every row held, each its own record");
     assert!(pool > 3 * T1_FOLD_FIRST, "keys that do not repeat take the floor: a pool of {pool}");

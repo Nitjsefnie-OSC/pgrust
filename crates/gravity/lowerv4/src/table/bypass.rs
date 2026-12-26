@@ -12,7 +12,7 @@
 use core::mem::offset_of;
 
 use gravity_abi::breaker::{T1, T1_BYPASS};
-use gravity_expr::emit::hash::{emit_home, emit_image_eq_at, Bits};
+use gravity_expr::emit::hash::{emit_home_at, emit_image_eq_at, Bits};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{ConvOp, HostFlags, HostFn, IntBinOp, IntCond, IntUnOp, Type, Value};
 use gravity_kernels::host_abi::{self as abi, AggState, AGG_BYPASS_WORD, AGG_STATE_BYTES};
@@ -121,8 +121,9 @@ impl Hashed {
         let (l_hit, l_miss) = (b.create_block(&[Type::Ptr]), b.create_block(&[]));
         let table = b.load(Type::Ptr, st, ST_TABLE);
         let mask = b.load(Type::I64, st, ST_MASK);
-        let cap_bits = b.int_un(IntUnOp::Popcnt, mask);
-        let home = emit_home(b, h, Bits::Dyn(cap_bits), Bits::Const(0));
+        // the mask of at least `T1_GROWN_MIN_SLOTS` slots: the bits above it are what the hash is shifted by
+        let shift = b.int_un(IntUnOp::Clz, mask);
+        let home = emit_home_at(b, h, shift, Bits::Const(0));
         let next = b.int_bin(IntBinOp::Add, home, env.one);
         let next = b.int_bin(IntBinOp::And, next, mask);
         let l_second = b.create_block(&[]);

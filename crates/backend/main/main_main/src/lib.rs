@@ -573,8 +573,9 @@ pub enum HeapThp {
     Kept,
 }
 
-/// Everything mapped so far advised off huge pages, the page pool's blocks too; its regions are mapped, and advised huge,
-/// as they are taken. What maps memory later sees to itself (shared buffers, thread stacks). False: without the pool.
+/// Everything mapped so far advised off huge pages, the page pool's blocks too; its regions are mapped as
+/// they are taken, free of advice. What maps memory later sees to itself (shared buffers, thread stacks). False: without
+/// the pool.
 #[cfg(target_os = "linux")]
 fn regions_alone_huge() -> bool {
     #[cfg(feature = "pagepool-global")]

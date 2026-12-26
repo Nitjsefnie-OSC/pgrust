@@ -113,7 +113,10 @@ pub unsafe fn give_back(lo: usize, len: usize, mapping: Mapping) -> core::ffi::c
     if let Mapping::Pool { .. } = mapping {
         name_pool(lo, len);
     }
-    if huge {
+    if huge && base_pages_kept() {
+        // huge without advice on such a host, and a fault that finds no free huge page takes a base page at once: an
+        // advised one compacts and reclaims memory first
+    } else if huge {
         // SAFETY: advice only; the bytes are unchanged. A refusal leaves base pages, which is correct.
         unsafe { libc::madvise(lo as *mut libc::c_void, len, libc::MADV_HUGEPAGE) };
     } else {

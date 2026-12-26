@@ -127,7 +127,8 @@ fn fill_cold(first: u32, n: u32, mut cold: u32) -> u32 {
 }
 
 /// Where the pool zone is on base pages, the Cold ones of the superpages `first..first + n` (held), which their span
-/// fills whole, take huge pages: one fault each in place of 512. Their give-back puts them on base pages again.
+/// fills whole, take huge pages: one fault each in place of 512, by a mapping of their own that no advice keeps off them.
+/// Their give-back puts them on base pages again.
 #[cfg(target_os = "linux")]
 fn huge_whole(first: u32, n: u32) {
     if n == 0 || !crate::base_block(superpage::addr_of(first)) {
@@ -140,7 +141,8 @@ fn huge_whole(first: u32, n: u32) {
             i += 1;
         }
         if i > from {
-            os::advise_huge(superpage::addr_of(from), (i - from) as usize * SUPER, true);
+            // SAFETY: held superpages without a page of their own.
+            unsafe { pagegive::give_back(superpage::addr_of(from), (i - from) as usize * SUPER, pagegive::Mapping::Pool { huge: true }) };
         }
         i += 1;
     }

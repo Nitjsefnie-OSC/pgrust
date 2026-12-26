@@ -216,7 +216,10 @@ pub(crate) unsafe fn open(at: usize, len: usize, huge: bool, name: &CStr) -> boo
     if p as usize != at {
         return false;
     }
-    advise_huge(at, len, huge && thp() != Thp::Never);
+    // where the kernel gives huge pages unasked, an advised range would compact memory at each fault that finds none free
+    if !(huge && pagegive::base_pages_kept()) {
+        advise_huge(at, len, huge && thp() != Thp::Never);
+    }
     set_name(at, len, name);
     true
 }

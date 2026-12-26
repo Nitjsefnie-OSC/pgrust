@@ -1,5 +1,5 @@
 //! `blocks_on_base_pages`: the pool zone's blocks on base pages, after a give-back by remap too; a span's superpages, as far
-//! as its ask fills them, and a region of `pool_lazy_min` and more advised huge.
+//! as its ask fills them, and a region of `pool_lazy_min` and more free of advice either way (huge where a page is free).
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -24,6 +24,7 @@ fn flag(p: usize, want: &str) -> bool {
 fn base_blocks() {
     let h = Hint::new(Class::Task, Tag::OTHER);
     let (small, large) = (4 * SUPER, 64 << 20);
+    let free = |p| !flag(p, "hg") && !flag(p, "nh");
     let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").is_ok_and(|s| !s.contains("[never]"));
     assert!(!blocks_on_base_pages(), "the pool is off");
     setup();
@@ -35,7 +36,7 @@ fn base_blocks() {
     assert!(flag(block, "nh"), "a block");
     let ask = small - SUPER / 2;
     let p = take(ask, 64, h).expect("a span").cast::<u8>().as_ptr() as usize;
-    assert!(!thp || flag(p, "hg") && flag(p + 2 * SUPER, "hg"), "a span's superpages its ask fills");
+    assert!(free(p) && free(p + 2 * SUPER), "a span's superpages its ask fills");
     assert!(flag(p + 3 * SUPER, "nh"), "the one it fills in part");
     // SAFETY: the span we hold, then its free.
     unsafe {
@@ -47,7 +48,7 @@ fn base_blocks() {
     assert_eq!(resident(p, small), 0, "given back");
     assert!((0..4).all(|i| flag(p + i * SUPER, "nh")), "given back by remap: on base pages again, whoever takes it next");
     let r = take(large, 64, h).expect("a region").cast::<u8>().as_ptr() as usize;
-    assert!(!thp || flag(r, "hg"), "a region past pool_lazy_min");
+    assert!(free(r), "a region past pool_lazy_min");
     // SAFETY: ours, freed once.
     unsafe { give(core::ptr::NonNull::new(r as *mut u8).unwrap(), large) };
     let base = |s: &Span| s.as_ptr() as usize;

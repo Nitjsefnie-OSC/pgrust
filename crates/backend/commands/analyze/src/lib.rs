@@ -880,7 +880,7 @@ fn do_analyze_rel<'mcx>(
         // packed by-ref args here per comparison and pfree them C-style);
         // reset wholesale per column like C's MemoryContextReset.
         let mut col_cx = anl.new_child_wholesale("Analyze Column");
-        let src = FetchSource::Heap { tupdesc, rows: &rows[..numrows as usize] };
+        let src = FetchSource::heap(anl_mcx, tupdesc, &rows[..numrows as usize])?;
         // sample_hll: the sample chose the MCV list and histogram with its own n_distinct; only the stored count is
         // the HyperLogLog's, unless the sample is the whole table (its count is then exact).
         let hll = match pgrc_mode {
@@ -2081,7 +2081,7 @@ fn pgrc_sample_unfolded<'mcx>(
         return Ok(());
     }
     let mut col_cx = anl.new_child_bump("Analyze Column");
-    let src = FetchSource::Heap { tupdesc, rows: &rows[..numrows as usize] };
+    let src = FetchSource::heap(anl_mcx, tupdesc, &rows[..numrows as usize])?;
     for &(i, fold_ndv, what) in sampled {
         let s = &mut vacattrstats[i];
         if what == pgrc_fold::Sampled::PathSlot {
@@ -2672,17 +2672,6 @@ fn copy_slot_tuple<'mcx>(mcx: Mcx<'mcx>, slot: &SlotData<'mcx>) -> PgResult<Heap
     Ok(unsafe { HeapTupleData::from_raw_parts(ptr, len, tid, oid) })
 }
 
-pub(crate) fn fetch_attr(
-    row: &HeapTupleData<'_>,
-    attnum: i32,
-    tupdesc: &TupleDescData<'_>,
-) -> (Datum, bool) {
-    let mut isnull = false;
-    // SAFETY: sampled rows are this relation's tuples under its descriptor.
-    let d = unsafe { types_tuple::heap_getattr(row, attnum, tupdesc, &mut isnull) };
-    (d, isnull)
-}
-
 // VARSIZE_ANY: stored size of any varlena form (toast pointers included).
 pub(crate) fn varlena_stored_size(d: Datum) -> usize {
     // SAFETY: non-null varlena datum readable through its header.
@@ -3012,6 +3001,8 @@ pub enum FetchSource<'a, 'd> {
     Heap {
         tupdesc: &'a TupleDescData<'d>,
         rows: &'a [HeapTupleData<'d>],
+        /// Where the last column read of each row stands: the columns come in their order.
+        places: PgVec<'a, core::cell::Cell<types_tuple::AttrPlace>>,
     },
     Expr {
         vals: &'a [Datum],
@@ -3021,10 +3012,22 @@ pub enum FetchSource<'a, 'd> {
     },
 }
 
-impl FetchSource<'_, '_> {
+impl<'a, 'd> FetchSource<'a, 'd> {
+    fn heap(mcx: Mcx<'a>, tupdesc: &'a TupleDescData<'d>, rows: &'a [HeapTupleData<'d>]) -> PgResult<Self> {
+        let mut places = mcx::vec_with_capacity_in(mcx, rows.len())?;
+        places.resize_with(rows.len(), Default::default);
+        Ok(FetchSource::Heap { tupdesc, rows, places })
+    }
+
     pub fn fetch(&self, rowno: usize, attnum: i32) -> (Datum, bool) {
         match self {
-            FetchSource::Heap { tupdesc, rows } => fetch_attr(&rows[rowno], attnum, tupdesc),
+            FetchSource::Heap { tupdesc, rows, places } => {
+                let (mut place, mut isnull) = (places[rowno].get(), false);
+                // SAFETY: sampled rows are this relation's tuples under its descriptor; the place is this row's.
+                let d = unsafe { types_tuple::heap_getattr_from(&rows[rowno], attnum, tupdesc, &mut place, &mut isnull) };
+                places[rowno].set(place);
+                (d, isnull)
+            }
             FetchSource::Expr { vals, nulls, stride, off } => {
                 let i = rowno * stride + off;
                 (vals[i], nulls[i])

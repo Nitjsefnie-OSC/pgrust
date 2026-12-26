@@ -873,3 +873,33 @@ fn row_shape_checks() {
     note_altered_rowtype(&desc(TYP + 2, &[int4, int4]), &dropped);
     assert!(ok(&stored, &dropped));
 }
+
+/// Columns read one after another from the place the last one left are those a deform gives, in any order of reading:
+/// NULLs, varlenas packed and aligned, a cstring, a tuple shorter than its descriptor.
+#[test]
+fn columns_read_from_the_last_ones_place() {
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let cols = [attr(4, true, 4), attr(-1, false, 4), attr(8, true, 8), attr(-2, false, 1), attr(2, true, 2), attr(-1, false, 8), attr(1, true, 1), attr(8, true, 8), attr(4, true, 4), attr(-1, false, 4)];
+    let (desc, short) = (make_desc(mcx, &cols), make_desc(mcx, &cols[..7]));
+    let (small, large, c) = (varlena_4b(b"abc"), varlena_4b(&[7u8; 300]), b"text\0");
+    let at = |p: *const u8| Datum::from_usize(p as usize);
+    let values = [Datum::from_i32(-7), at(small.as_ptr()), Datum::from_i64(1 << 40), at(c.as_ptr()), Datum::from_i16(-2), at(large.as_ptr()), Datum::from_bool(true), Datum::from_i64(-9), Datum::from_i32(5), at(small.as_ptr())];
+    for nulls in 0..1u32 << 10 {
+        let isnull: [bool; 10] = core::array::from_fn(|i| nulls >> i & 1 != 0);
+        for n in [10, 7] {
+            let tup = heap_form_tuple(mcx, if n == 10 { &desc } else { &short }, &values[..n], &isnull[..n]).unwrap();
+            let (mut want, mut none) = ([Datum::null(); 10], [true; 10]);
+            heap_deform_tuple(tup.as_tuple(), &desc, &mut want, &mut none);
+            for order in [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [2, 2, 5, 5, 9, 10, 1, 8, 3, 6]] {
+                let mut place = AttrPlace::default();
+                for a in order {
+                    let mut null = false;
+                    // SAFETY: the tuple's own descriptor and place.
+                    let d = unsafe { heap_getattr_from(tup.as_tuple(), a, &desc, &mut place, &mut null) };
+                    assert_eq!((d.as_usize(), null), (want[a as usize - 1].as_usize(), none[a as usize - 1]), "column {a}, nulls {nulls:b}, {n} columns");
+                }
+            }
+        }
+    }
+}

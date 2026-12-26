@@ -40,9 +40,9 @@ pub(crate) fn sort_by_cmp(
 }
 
 /// The same result for a comparator whose order is total and reached more cheaply than a comparison at a time: a type of
-/// one word sorts by a word of the same order, and a text column sorts by its bytes first, which brings equal values
+/// one word sorts by a word of the same order, a numeric by its abbreviated key first, and a text column sorts by its bytes first, which brings equal values
 /// together, so the locale compares each distinct value only. `false`: not such a comparator, nothing done. `values[i]` is
-/// at sample position `i`, a text one uncompressed under its four-byte header.
+/// at sample position `i`, a text or a numeric uncompressed under its four-byte header.
 pub(crate) fn sort_total(
     mcx: Mcx<'_>,
     cmp: SortComparator,
@@ -65,6 +65,17 @@ pub(crate) fn sort_total(
         words.sort_unstable();
         for (i, w) in words.iter().enumerate() {
             push(values[w.1 as usize], i > 0 && words[i - 1].0 == w.0);
+        }
+    } else if matches!(cmp, SortComparator::Numeric) {
+        let image = |pos: i32| text_bytes(values[pos as usize].0);
+        // the same image is the same value: most equal ones
+        let full = |a: i32, b: i32| if image(a) == image(b) { Ordering::Equal } else { ::adt_numeric::sortsupport::numeric_fast_cmp(image(a), image(b)).cmp(&0) };
+        let mut words: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, n)?;
+        // an abbreviated key's signed order is the values' reversed
+        words.extend(values.iter().map(|v| (!::adt_numeric::sortsupport::abbrev_word(text_bytes(v.0)) ^ 1 << 63, v.1)));
+        words.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| full(a.1, b.1)).then(a.1.cmp(&b.1)));
+        for (i, w) in words.iter().enumerate() {
+            push(values[w.1 as usize], i > 0 && words[i - 1].0 == w.0 && full(words[i - 1].1, w.1).is_eq());
         }
     } else if matches!(cmp, SortComparator::TextC) || matches!(cmp, SortComparator::TextLocale(l) if l.deterministic) {
         let bytes = |pos: i32| text_bytes(values[pos as usize].0);
@@ -223,7 +234,7 @@ fn order_word(cmp: SortComparator) -> Option<fn(Datum) -> u64> {
     })
 }
 
-/// The payload of a text value under a four-byte header.
+/// The payload of a varlena value under a four-byte header.
 fn text_bytes<'a>(d: Datum) -> &'a [u8] {
     &crate::varlena_image(d)[4..]
 }
@@ -271,7 +282,24 @@ mod tests {
         let floats = [f64::NAN, -f64::NAN, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.5, -1.5, f64::MIN_POSITIVE, f64::MAX, f64::MIN];
         let locale = ["en_US.UTF-8", "en_US.utf8"].iter().find_map(|n| ::pg_locale::libc_locale_for_tests(n).ok()).expect("en_US libc locale required");
         let locale: &'static ::pg_locale::PgLocale = Box::leak(Box::new(locale));
-        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 9] = [
+        // values that share their abbreviated key, scales and forms of one value, specials
+        let numerics: Vec<Vec<u8>> = (0..2_000)
+            .map(|i| {
+                let r = next();
+                let (whole, part) = ((r >> 20) as i64 % 1_000_000, r % 10_000);
+                let s = match i % 8 {
+                    0 => ["NaN", "Infinity", "-Infinity", "0", "0.000", "-1", "1e90", "-1e90", "1e-300", "2e-300"][r as usize % 10].to_string(),
+                    1 => format!("{}.{}", r % 5, "50".repeat(1 + (r >> 8) as usize % 12)),
+                    2 => format!("12345678901234567890.{part:04}"),
+                    3 => format!("-12345678901234567890.{part:04}"),
+                    4 => whole.to_string(),
+                    _ => format!("{}{whole}.{part:04}", if r >> 63 == 0 { "" } else { "-" }),
+                };
+                ::adt_numeric::numeric_in(&s, -1, None).unwrap().unwrap().as_bytes().to_vec()
+            })
+            .collect();
+        let cases: [(SortComparator, &dyn Fn(u64, usize) -> Datum); 10] = [
+            (SortComparator::Numeric, &|r, _| Datum::from_usize(numerics[r as usize % numerics.len()].as_ptr() as usize)),
             (SortComparator::SignedI64, &|r, i| Datum::from_i64(if i % 7 == 0 { i64::MIN } else { r as i64 })),
             (SortComparator::Int32, &|r, _| Datum::from_i32(r as i32)),
             (SortComparator::Int16, &|r, _| Datum::from_i16(r as i16)),

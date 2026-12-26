@@ -287,6 +287,56 @@ pub unsafe fn heap_getattr(
     }
 }
 
+/// Where a walk over one tuple's attributes stands: attribute `at` (from 0), its data at byte `off` or behind that byte's
+/// padding.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttrPlace {
+    at: u32,
+    off: u32,
+}
+
+/// [`heap_getattr`] going on from `place`, where a read of an earlier attribute of the tuple (or of this one) ended: a
+/// caller that reads a column of many tuples, then the next one, steps over each attribute once.
+///
+/// # Safety
+/// As [`heap_getattr`]; `place` is the default or was left there by reads of this tuple under this descriptor.
+#[inline]
+pub unsafe fn heap_getattr_from(
+    tup: &HeapTupleData<'_>,
+    attnum: i32,
+    tupleDesc: &TupleDescData<'_>,
+    place: &mut AttrPlace,
+    isnull: &mut bool,
+) -> Datum {
+    if attnum <= 0 || attnum > tup.t_data().natts() as i32 {
+        // SAFETY: caller contract.
+        return unsafe { heap_getattr(tup, attnum, tupleDesc, isnull) };
+    }
+    let want = attnum as usize - 1;
+    if place.at as usize > want {
+        *place = AttrPlace::default();
+    }
+    let atts = &tupleDesc.compact_attrs[place.at as usize..=want];
+    let (hasnulls, bp, tp) = (tup.has_nulls(), tup.bits_ptr(), tup.getstruct());
+    let mut off = place.off as usize;
+    // SAFETY: attributes up to `want` are present in the tuple (checked), whose image the descriptor matches.
+    unsafe {
+        for (i, att) in (place.at as usize..want).zip(atts) {
+            if !(hasnulls && att_isnull(i, bp)) {
+                off = att_pointer_alignby(off, att.attalignby, att.attlen as i32, tp.add(off));
+                off = att_addlength_pointer(off, att.attlen as i32, tp.add(off));
+            }
+        }
+        *place = AttrPlace { at: want as u32, off: off as u32 };
+        *isnull = hasnulls && att_isnull(want, bp);
+        if *isnull {
+            return Datum::null();
+        }
+        let att = &atts[atts.len() - 1];
+        fetchatt(att, tp.add(att_pointer_alignby(off, att.attalignby, att.attlen as i32, tp.add(off))))
+    }
+}
+
 pub fn heap_deform_tuple(
     tuple: &HeapTupleData<'_>,
     tupleDesc: &TupleDescData<'_>,

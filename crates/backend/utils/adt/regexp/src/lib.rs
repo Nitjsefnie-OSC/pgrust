@@ -203,13 +203,37 @@ thread_local! {
 /// A text of up to 14 bytes as a word no other text has, its low bit free for the answer; never 0.
 #[inline(always)]
 fn short_word(dat: &[u8]) -> Option<u128> {
-    if dat.len() > 14 {
-        return None;
+    let n = dat.len();
+    // its first and its last bytes, which overlap: no copy of a length known only here
+    let w = match n {
+        8..=14 => {
+            let (Some(a), Some(z)) = (dat.first_chunk::<8>(), dat.last_chunk::<8>()) else { return None };
+            u64::from_le_bytes(*a) as u128 | (u64::from_le_bytes(*z) as u128) << (8 * (n - 8))
+        }
+        4..=7 => {
+            let (Some(a), Some(z)) = (dat.first_chunk::<4>(), dat.last_chunk::<4>()) else { return None };
+            (u32::from_le_bytes(*a) as u64 | (u32::from_le_bytes(*z) as u64) << (8 * (n - 4))) as u128
+        }
+        0 => 0,
+        1..=3 => (dat[0] as u32 | (dat[n / 2] as u32) << (8 * (n / 2)) | (dat[n - 1] as u32) << (8 * (n - 1))) as u128,
+        _ => return None,
+    };
+    Some(w << 16 | (n as u128 + 1) << 8)
+}
+
+#[cfg(test)]
+#[test]
+fn a_short_texts_word_is_its_bytes_and_its_length() {
+    let t: Vec<u8> = (0..16).map(|i| 0xf1 ^ (i * 37) as u8).collect();
+    for n in 0..=16 {
+        let mut b = [0u8; 16];
+        let want = (n <= 14).then(|| {
+            b[2..2 + n].copy_from_slice(&t[..n]);
+            b[1] = n as u8 + 1;
+            u128::from_le_bytes(b)
+        });
+        assert_eq!(short_word(&t[..n]), want, "{n} bytes");
     }
-    let mut b = [0u8; 16];
-    b[2..2 + dat.len()].copy_from_slice(dat);
-    b[1] = dat.len() as u8 + 1;
-    Some(u128::from_le_bytes(b))
 }
 
 impl ShortMemo {

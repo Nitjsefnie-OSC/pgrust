@@ -1142,6 +1142,11 @@ pub fn DefineIndex<'mcx>(
                         continue;
                     }
                     let cldidx = indexam::index_open(mcx, cldidxid, lockmode)?;
+                    // Again, now that it is locked: it may have been attached elsewhere meanwhile.
+                    if pg_inherits::has_superclass(mcx, cldidxid)? {
+                        indexam::index_close(cldidx, lockmode)?;
+                        continue;
+                    }
                     let cldIdxInfo = execindexing::BuildIndexInfo(mcx, &cldidx)?;
                     if catalog_index::CompareIndexInfo(
                         mcx,

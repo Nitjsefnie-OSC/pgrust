@@ -3551,13 +3551,19 @@ pub fn table_block_relation_size(rel: &Relation<'_>, forkNumber: ForkNumber) -> 
     let h = smgr::RelationGetSmgr(rel)?;
     let mut nblocks: u64 = 0;
     if forkNumber == ForkNumber::InvalidForkNumber {
-        // C sums forks i < MAX_FORKNUM, i.e. INIT_FORKNUM excluded (bug-compat).
+        let key = ::types_storage::RelFileLocatorBackend {
+            locator: rel.rd_locator.get(),
+            backend: rel.rd_backend,
+        };
         for fork in [
             ForkNumber::MAIN_FORKNUM,
             ForkNumber::FSM_FORKNUM,
             ForkNumber::VISIBILITYMAP_FORKNUM,
+            ForkNumber::INIT_FORKNUM,
         ] {
-            nblocks += smgr::smgrnblocks_h(h, fork)? as u64;
+            if fork == ForkNumber::MAIN_FORKNUM || smgr::smgrexists(key, fork)? {
+                nblocks += smgr::smgrnblocks_h(h, fork)? as u64;
+            }
         }
     } else {
         nblocks = smgr::smgrnblocks_h(h, forkNumber)? as u64;

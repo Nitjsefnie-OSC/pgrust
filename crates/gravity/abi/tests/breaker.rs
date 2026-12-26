@@ -1093,7 +1093,8 @@ mod phase1 {
                 }
             }
             assert_eq!(cache(t).is_null(), !repeats);
-            assert!(if repeats { copied < 1200 } else { copied == T1_SHARE_TRIAL });
+            // a quarter of the 1000 texts lie three and more to a set of two, and those are copied again
+            assert!(if repeats { copied < T1_SHARE_TRIAL / 2 } else { copied == T1_SHARE_TRIAL }, "{copied} copied, repeats {repeats}");
             unsafe { T1::dedupe_flushed(t) };
             assert_eq!(cache(t).is_null(), !repeats, "a flush does not try again");
             assert_eq!(pinned.len(), 1);

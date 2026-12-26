@@ -71,6 +71,8 @@ struct HashEnd<'g, 'p> {
     light: Option<(&'static dyn CountFrontMech, CountShape<'g>, PgVec<'g, i16>)>,
     /// Road num.partial: the per-claim i64 partials' front of a plain hashed fold, its words after the table's.
     part: Option<crate::ops::agg::numeric::strategies::num_partial::Partial<'g>>,
+    /// Road agg.same_key: the last row's keys and record, their words after the table's.
+    same: Option<crate::ops::agg::same_key::Same>,
     /// D3153: the generic owner's count floor (`OwnerDesc::floor`, twopass_having `owner_floor`): its one reader's HAVING's.
     floor: Option<i64>,
     mcx: Mcx<'g>,
@@ -154,9 +156,11 @@ pub(crate) fn end_of<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, mut rec: GroupRec<'g
     let top = (!base && !pass1).then(|| crate::ops::sort::topn::lower::count_top_of(px, k)).flatten().map(|(m, n)| m.owner(px, k, rec.g, &t, n)); // claims words (V4R-113)
     let bare = one && pf.is_empty() && table.hashed() && run.is_none() && src.is_none() && pk.is_none() && walk.is_none() && top.is_none() && light.is_none(); // one: no pc, admit, split, hosted
     let part = crate::ops::agg::numeric::strategies::num_partial::plan(px, &rec, bare, count, t.state_off + table.state_bytes(&t));
+    let same = (one || hosted && admit.is_none() && split.is_none() && pc.is_none()) && pf.is_empty() && table.hashed() && run.is_none() && src.is_none() && pk.is_none() && walk.is_none() && light.is_none() && part.is_none();
+    let same = same.then(|| crate::ops::agg::same_key::plan(px, &rec, t.state_off + table.state_bytes(&t))).flatten();
     let plain = pk.is_none() && walk.is_none() && top.is_none() && part.is_none();
     let floor = (admit.is_none() && split.is_none() && pc.is_none() && !hosted && top.is_none() && !base).then(|| crate::ops::sort::topn::strategies::twopass_having::owner_floor(px, k, &rec).or_else(|| crate::ops::sort::topn::lower::top_floor(px, k, &rec))).flatten(); // claims K's word (the filter's)
-    let end: PgBox<'g, dyn EndMech + 'g> = mcx::pg_box_dyn!(mcx, HashEnd { rec, t, table, run, count, pf, admit, hoist: admit.is_some() && crate::ops::shared::twopass::hoisted(), live: core::cell::Cell::new(None), split, src, pc, pk, top, walk, light, part, floor, mcx } => dyn EndMech + 'g);
+    let end: PgBox<'g, dyn EndMech + 'g> = mcx::pg_box_dyn!(mcx, HashEnd { rec, t, table, run, count, pf, admit, hoist: admit.is_some() && crate::ops::shared::twopass::hoisted(), live: core::cell::Cell::new(None), split, src, pc, pk, top, walk, light, part, same, floor, mcx } => dyn EndMech + 'g);
     if cut && plain { crate::dict::strategies::code_cut::group_end(px, k, end) } else { end }
 }
 
@@ -265,6 +269,9 @@ impl<'p> HashEnd<'_, 'p> {
         let out = b.int_bin(IntBinOp::Add, row.carry.out, one);
         if self.run(env).is_none() && self.row_lazy(b, env, row) {
             return Carry::new(out, env.mcx); // D3224 A4: a code front's probe
+        }
+        if self.same.is_some_and(|s| self.row_same(b, env, row, s)) {
+            return Carry::new(out, env.mcx);
         }
         let mut img = self.rec.image(b, env, row);
         crate::table::emit_group::derived_index(b, env, self.rec.node, row, self.src, &mut img);
@@ -382,6 +389,37 @@ impl<'p> HashEnd<'_, 'p> {
         }
         let Some(codes) = self.rec.front_codes(b, env, row) else { return false };
         let Some((l_hot, l_cold)) = self.table.probe(b, env, &self.t, &codes) else { return false };
+        // the probe missed the run cache: the upsert refills it, never reads it
+        self.row_opened(b, env, row, (l_hot, l_cold), true, |b, env| self.rec.image(b, env, row), |_, _, _| ());
+        true
+    }
+}
+
+impl<'p> HashEnd<'_, 'p> {
+    /// Road agg.same_key: a row with the last row's keys steps that row's record, any other goes through its image and the
+    /// table, its record the last one's then. `false`: a key that is no datum word, nothing emitted that stays.
+    fn row_same(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, same: crate::ops::agg::same_key::Same) -> bool {
+        let keys = self.rec.key_vals(b, env, row);
+        let Some(words) = same.words(b, env, self.rec.node, &keys) else { return false };
+        fires::fire("agg.same_key"); // shapecheck fire signal
+        let at = same.probe(b, env, &words);
+        self.row_opened(b, env, row, at, false, |b, env| self.rec.image_of(b, env, &keys), |b, env, rec| same.keep(b, env, &words, rec));
+        true
+    }
+
+    /// The row steps the record a probe found (`l_hot(record, window)`), or in a cold block (`l_cold`) the one its image
+    /// `img` has in the table, `open` told of it (`probed`: `Env::front_probed` for that upsert).
+    #[allow(clippy::too_many_arguments)]
+    fn row_opened(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        env: &mut Env,
+        row: &RowVals,
+        (l_hot, l_cold): (Block, Block),
+        probed: bool,
+        img: impl FnOnce(&mut FunctionBuilder<'_>, &mut Env) -> ImageWords,
+        open: impl FnOnce(&mut FunctionBuilder<'_>, &mut Env, Value),
+    ) {
         env.aside(|env| {
             if self.rec.arena.is_some() {
                 env.agg_arena = self.rec.arena; // V4R-375: the hosted classes' init and step call through it
@@ -389,17 +427,18 @@ impl<'p> HashEnd<'_, 'p> {
             let l_join = b.create_block(&[Type::Ptr, Type::Bool, Type::Bool]);
             b.switch_to(l_cold);
             env.aside(|env| {
-                let img = self.rec.image(b, env, row);
+                let img = img(b, env);
                 let h = emit_key_hash(b, &img.words);
                 let m = env.mult.unwrap_or(env.one);
                 env.rec_window = None;
-                env.front_probed = true; // the probe missed the run cache: the upsert refills it, never reads it
+                env.front_probed = probed;
                 let (rec, fresh, counted) = self.table.upsert_n(b, env, &self.t, &img, h, self.count.then_some(m));
                 env.front_probed = false;
                 let window = env.rec_window.take().unwrap_or_else(|| b.bconst(false));
                 let reps = crate::table::emit_group::rep_words(&self.rec, b, env, row);
                 let reps = crate::table::emit_key::keep_datums(&self.rec, b, env, row, fresh, &self.t, reps);
                 self.open_rec(b, env, rec, fresh, &reps, None);
+                open(b, env, rec);
                 b.br(l_join, &[rec, counted, window]);
             });
             b.switch_to(l_hot);
@@ -409,7 +448,6 @@ impl<'p> HashEnd<'_, 'p> {
             let p = mcx::to_vec_in(&b.block_params(l_join)[..], self.mcx);
             self.fold_rec(b, env, row, p[0], p[1], Some(p[2]));
         });
-        true
     }
 }
 
@@ -486,7 +524,7 @@ impl<'p> EndMech for HashEnd<'_, 'p> {
     }
 
     fn state_bytes(&self) -> u32 {
-        self.table.state_bytes(&self.t) + self.pc.map_or(0, |_| crate::dict::strategies::codefront_percode::WORDS) + self.walk.map_or(0, |_| 8) + self.light.as_ref().map_or(0, |l| l.0.state_bytes(&l.1)) + self.part.as_ref().map_or(0, |p| p.state_bytes())
+        self.table.state_bytes(&self.t) + self.pc.map_or(0, |_| crate::dict::strategies::codefront_percode::WORDS) + self.walk.map_or(0, |_| 8) + self.light.as_ref().map_or(0, |l| l.0.state_bytes(&l.1)) + self.part.as_ref().map_or(0, |p| p.state_bytes()) + self.same.map_or(0, |s| s.state_bytes())
     }
 
     fn open_words(&self, w: &mut OpenWords) {
@@ -502,6 +540,7 @@ impl<'p> EndMech for HashEnd<'_, 'p> {
         self.pc.inspect(|p| p.open(b, env, &self.t));
         self.walk.inspect(|w| w.open(b, env, &self.t));
         self.part.as_ref().inspect(|p| p.open(b, env));
+        self.same.inspect(|s| s.open(b, env));
         if let Some((m, shape, _)) = self.light.as_ref() {
             let (_, w) = self.light_words(b, env);
             m.open(b, env, w, shape);
@@ -544,6 +583,7 @@ impl<'p> EndMech for HashEnd<'_, 'p> {
             run.window_end(b, env, &self.t, &c.accs, self);
         }
         self.table.window_end(b, env, &self.t);
+        self.same.inspect(|s| s.forget(b, env));
         self.pc.inspect(|p| p.window_end(b, env, &self.t));
         self.live.set(None); // the row loop's header words dominate its own rows alone
     }

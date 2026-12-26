@@ -34,6 +34,7 @@ use crate::frame::stop::Exits;
 use gravity_kernels::dict::strategies::percode::Fold as PcFold;
 
 use crate::dict::strategies::codefront_percode::Percode;
+use crate::ops::agg::same_key::{Same, Words};
 
 const I64: Type = Type::I64;
 const SHARE: usize = 16 << 20;
@@ -115,7 +116,7 @@ impl SourceMech for Src {
     }
 }
 
-struct Fold(fn(i64) -> i64, TableDecl, &'static dyn TableMech, Option<&'static dyn RunCarry>, i64, bool, i64, Option<bool>, Option<Percode>);
+struct Fold(fn(i64) -> i64, TableDecl, &'static dyn TableMech, Option<&'static dyn RunCarry>, i64, bool, i64, Option<bool>, Option<Percode>, Option<Same>);
 
 impl Fold {
     fn image(&self, b: &mut FunctionBuilder<'_>, at: Value) -> ImageWords {
@@ -190,11 +191,12 @@ impl RunFold for Fold {
 
 impl EndMech for Fold {
     fn state_bytes(&self) -> u32 {
-        self.2.state_bytes(&self.1) + self.8.map_or(0, |_| crate::dict::strategies::codefront_percode::WORDS)
+        self.2.state_bytes(&self.1) + self.8.map_or(0, |_| crate::dict::strategies::codefront_percode::WORDS) + self.9.map_or(0, |s| s.state_bytes())
     }
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
         self.2.open(b, env, &self.1);
         self.8.inspect(|p| p.open(b, env, &self.1));
+        self.9.inspect(|s| s.open(b, env));
     }
     fn carried<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>) -> mcx::PgVec<'e, Value> {
         self.3.map_or(mcx::PgVec::new_in(env.mcx), |r| r.carried(b, env, &self.1, self))
@@ -220,6 +222,27 @@ impl EndMech for Fold {
                 b.switch_to(l_done);
                 Carry { out: row.carry.out, accs: mcx::PgVec::new_in(env.mcx) }
             }
+            None if self.9.is_some() => {
+                let same = self.9.expect("the road's words");
+                // the datum word stands under a NULL too: the flag alone tells such a row from the one before it
+                let (k, _) = key_ir(b, self.0, row.at);
+                let null = (self.6 != 0).then(|| img.words.words[2]);
+                let words = Words::of(mcx::pg_vec![in env.mcx; k], null);
+                let (l_hot, l_cold) = same.probe(b, env, &words);
+                let l_done = b.create_block(&[]);
+                b.switch_to(l_cold);
+                let h = emit_key_hash(b, &img.words);
+                let (rec, _) = self.2.upsert(b, env, &self.1, &img, h);
+                self.add(b, rec, env.one, row.at);
+                same.keep(b, env, &words, rec);
+                b.br(l_done, &[]);
+                b.switch_to(l_hot);
+                let rec = b.block_params(l_hot)[0];
+                self.add(b, rec, env.one, row.at);
+                b.br(l_done, &[]);
+                b.switch_to(l_done);
+                Carry { out: row.carry.out, accs: mcx::PgVec::new_in(env.mcx) }
+            }
             None => {
                 let h = emit_key_hash(b, &img.words);
                 self.row_into(b, env, row, &img, h);
@@ -233,6 +256,7 @@ impl EndMech for Fold {
         }
         self.2.window_end(b, env, &self.1);
         self.8.inspect(|p| p.window_end(b, env, &self.1));
+        self.9.inspect(|s| s.forget(b, env));
     }
     fn finish(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &Exits) {
         self.8.inspect(|p| p.finish(b, env, &self.1, x));
@@ -263,13 +287,19 @@ fn key_ir(b: &mut FunctionBuilder<'_>, key: fn(i64) -> i64, at: Value) -> (Value
 
 /// The fold's T1 afterwards: each key's `(rows, sum)` and whether the table bypassed.
 pub fn fold(c: Case) -> (std::collections::BTreeMap<i64, (i64, i64)>, bool) {
-    let r = fold_in(c, None, None, ARENA);
+    let r = fold_in(c, None, None, ARENA, false);
+    (r.0, r.1)
+}
+
+/// `fold` by road agg.same_key: a row with the key (and the NULL flag) of the one before it steps that row's record.
+pub fn fold_same(c: Case) -> (std::collections::BTreeMap<i64, (i64, i64)>, bool) {
+    let r = fold_in(c, None, None, ARENA, true);
     (r.0, r.1)
 }
 
 /// `fold`, and the records T1 holds (its table's and its partitions' blocks').
 pub fn fold_records(c: Case) -> (std::collections::BTreeMap<i64, (i64, i64)>, bool, usize) {
-    let r = fold_in(c, None, None, ARENA);
+    let r = fold_in(c, None, None, ARENA, false);
     (r.0, r.1, r.3)
 }
 
@@ -278,19 +308,20 @@ pub fn fold_records(c: Case) -> (std::collections::BTreeMap<i64, (i64, i64)>, bo
 /// came from the arena (`pc_bytes` of it drawn; a refused one leaves every row to the per-row path).
 pub fn fold_front(c: Case, cap: u32, per_part: i64, arena: usize) -> (std::collections::BTreeMap<i64, (i64, i64)>, bool) {
     let (front, rec) = (Percode::of(PcFold::Sum64.at(0) | PcFold::Count.at(1), c.null != 0, cap), c.layout().size() as u64);
-    let (keys, _, drawn, _) = fold_in(Case { table: &crate::table::bypass::HASHED, ..c }, Some(front), Some(per_part), arena);
+    let (keys, _, drawn, _) = fold_in(Case { table: &crate::table::bypass::HASHED, ..c }, Some(front), Some(per_part), arena, false);
     (keys, drawn as u64 >= gravity_kernels::dict::strategies::percode::pc_bytes(rec))
 }
 
-fn fold_in(c: Case, front: Option<Percode>, per_part: Option<i64>, arena_bytes: usize) -> (std::collections::BTreeMap<i64, (i64, i64)>, bool, usize, usize) {
+fn fold_in(c: Case, front: Option<Percode>, per_part: Option<i64>, arena_bytes: usize, same: bool) -> (std::collections::BTreeMap<i64, (i64, i64)>, bool, usize, usize) {
     let rig = gravity_driver::mem::root::Root::new("GravityPlanRig");
     let l = c.layout();
     let lane = (crate::cell::LaneId::col(1), 0);
     let code = (c.code && c.dense.is_none()).then_some(lane);
     let dense = c.dense.map(|derived| crate::table::face::DenseFront { n: if derived { 1 } else { 2 }, derived, groups: 0 });
     let t = TableDecl { image_words: l.nkeys() as u16, record_bytes: 16, expect: None, depth: Depth::TOP, life: gravity_program::LifeId(0), layout: l, state_off: 0, key: KeyShape { code, dense, domain: Domain::Unknown }, facts: 0, copies: 0 };
+    let same = same.then(|| Same::of(c.table.state_bytes(&t), 1));
     let desc = gravity_program::Pipeline::eligible(0, gravity_program::End::Sink, 0);
-    let end = mcx::pg_box_dyn!(rig.mcx(), Fold(c.key, t, c.table, c.run, c.win, c.code, c.null, c.dense, front) => dyn EndMech);
+    let end = mcx::pg_box_dyn!(rig.mcx(), Fold(c.key, t, c.table, c.run, c.win, c.code, c.null, c.dense, front, same) => dyn EndMech);
     let mut m = Mechs { k: 0, source: mcx::pg_box_dyn!(rig.mcx(), Src(c.n, c.win, c.runs, per_part) => dyn SourceMech), steps: mcx::PgVec::new_in(rig.mcx()), end, site: Some(0), desc, words: None, state_word: None };
     let mut pb = ProgramBuilder::new();
     let core = env::declare(&mut pb);

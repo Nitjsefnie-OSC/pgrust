@@ -10,6 +10,7 @@ pub(crate) mod premise;
 pub(crate) mod raw;
 pub mod numeric;
 pub(crate) mod run_collapse;
+pub(crate) mod same_key;
 pub mod strategies;
 /// The keyed tables' test kit (tests only: no rows), in the family's raw half.
 #[cfg(test)]

@@ -113,11 +113,11 @@ pub(crate) unsafe fn fill_val(
             }
         } else if varatt_is_1b(val) {
             data_length = varsize_1b(val);
-            core::ptr::copy_nonoverlapping(val, base.add(*off), data_length);
+            mcx::copy_short(val, base.add(*off), data_length);
         } else if attispackable && varatt_can_make_short(val) {
             data_length = varatt_converted_short_size(val);
             set_varsize_short(base.add(*off), data_length);
-            core::ptr::copy_nonoverlapping(
+            mcx::copy_short(
                 val.add(VARHDRSZ),
                 base.add(*off + 1),
                 data_length - 1,
@@ -125,7 +125,7 @@ pub(crate) unsafe fn fill_val(
         } else {
             *off = att_nominal_alignby(*off, attalignby);
             data_length = varsize_4b(val);
-            core::ptr::copy_nonoverlapping(val, base.add(*off), data_length);
+            mcx::copy_short(val, base.add(*off), data_length);
         }
     } else if attlen == -2 {
         *infomask |= HEAP_HASVARWIDTH;

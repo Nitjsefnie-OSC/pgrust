@@ -795,9 +795,19 @@ pub(crate) fn UpdateMinRecoveryPoint(lsn: XLogRecPtr, force: bool) -> PgResult<(
     if !UPDATE_MIN_RECOVERY_POINT.get() || (!force && lsn <= LOCAL_MIN_RECOVERY_POINT.get()) {
         return Ok(());
     }
-    if XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get()) && xlogutils::in_recovery() {
-        UPDATE_MIN_RECOVERY_POINT.set(false);
-        return Ok(());
+    if XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get()) {
+        if xlogutils::in_recovery() {
+            UPDATE_MIN_RECOVERY_POINT.set(false);
+            return Ok(());
+        }
+        // Checkpointer or bgwriter during crash recovery: only the startup thread may switch its updates
+        // off for good, archive recovery can still follow.
+        LWLockAcquire(ControlFileLock(), LW_SHARED, init_small::globals::MyProcNumber())?;
+        LOCAL_MIN_RECOVERY_POINT.set(control_file::control_file().minRecoveryPoint);
+        LWLockRelease(ControlFileLock())?;
+        if XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get()) {
+            return Ok(());
+        }
     }
 
     LWLockAcquire(ControlFileLock(), LW_EXCLUSIVE, init_small::globals::MyProcNumber())?;
@@ -805,9 +815,9 @@ pub(crate) fn UpdateMinRecoveryPoint(lsn: XLogRecPtr, force: bool) -> PgResult<(
     LOCAL_MIN_RECOVERY_POINT.set(cf.minRecoveryPoint);
     LOCAL_MIN_RECOVERY_POINT_TLI.set(cf.minRecoveryPointTLI);
 
-    if XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get()) {
-        UPDATE_MIN_RECOVERY_POINT.set(false);
-    } else if force || LOCAL_MIN_RECOVERY_POINT.get() < lsn {
+    if !XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get())
+        && (force || LOCAL_MIN_RECOVERY_POINT.get() < lsn)
+    {
         let (new_mrp, new_mrp_tli) = xlogrecovery_seams::get_current_replay_rec_ptr::call();
         if !force && new_mrp < lsn {
             let _ = elog::elog(
@@ -1046,10 +1056,9 @@ pub fn XLogNeedsFlush(record: XLogRecPtr) -> bool {
         LOCAL_MIN_RECOVERY_POINT.set(cf.minRecoveryPoint);
         LOCAL_MIN_RECOVERY_POINT_TLI.set(cf.minRecoveryPointTLI);
         let _ = LWLockRelease(ControlFileLock());
-        if XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get()) {
-            UPDATE_MIN_RECOVERY_POINT.set(false);
-        }
-        return !(record <= LOCAL_MIN_RECOVERY_POINT.get() || !UPDATE_MIN_RECOVERY_POINT.get());
+        // Still crash recovery: nothing to flush yet, and archive recovery can still follow.
+        return !XLogRecPtrIsInvalid(LOCAL_MIN_RECOVERY_POINT.get())
+            && record > LOCAL_MIN_RECOVERY_POINT.get();
     }
 
     if record <= LOGWRT_RESULT.get().1 {

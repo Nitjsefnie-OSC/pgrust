@@ -20,7 +20,7 @@ use types_fmgr::FmgrInfo;
 use types_nodes::rawnodes::*;
 use types_portal::params::ParamExternData;
 
-use crate::ops::window::aggs::Frame as Fcinfo;
+use crate::ops::window::aggs::{Fold, Frame as Fcinfo};
 use crate::ops::window::frame::Frame;
 use crate::ops::window::object::{abi, bad, WinObj, WinSpec, CHUNK_ROWS};
 use crate::ops::window::store::Store;
@@ -136,6 +136,17 @@ pub(super) fn zeroed_words(n: usize, pool: bool) -> PgResult<Words> { // alloc: 
 pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64 {
     // SAFETY: `h` is the first field of a live `WinObj` (`call` checked its magic), laid for this execution.
     let obj = &*h.cast::<WinObj>();
+    let mut code = code;
+    if code == abi::OP_PUT_WITHIN && obj.store.try_borrow().is_ok_and(|s| s.lead.is_none()) {
+        match obj.rt.try_borrow_mut().map_err(|_| bad("window.agg: a parted put inside the object's own call")).and_then(|mut rt| rt.same_part(a as *const u64)) {
+            Ok(true) => code = abi::OP_PUT,
+            Ok(false) => return abi::PUT_OTHER,
+            Err(e) => {
+                gravity_fn::stash_error(e);
+                return ERROR;
+            }
+        }
+    }
     if code == abi::OP_OPEN {
         obj.cell.rows.set(0, 0, 0);
         obj.cell.emits.set(0, 0, 0);
@@ -144,11 +155,11 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
     let fill = match code {
         // CONVERT wave 2 (site 12): the store's heap segments go to the breaker the fill's pipeline runs for under its
         // kind (the statement's, Region, when none), looked up at its first stored row
-        abi::OP_PUT => Some(obj.store.try_borrow_mut().map_err(|_| bad("m10_win_put: the stored rows in use")).and_then(|mut s| {
+        abi::OP_PUT | abi::OP_PUT_WITHIN => Some(obj.store.try_borrow_mut().map_err(|_| bad("m10_win_put: the stored rows in use")).and_then(|mut s| {
             if s.needs_owner() {
                 s.own(OpArena::slot_owner_kind(ctx));
             }
-            s.put(a as *const u64)
+            s.put(a as *const u64, code == abi::OP_PUT_WITHIN)
         })),
         abi::OP_ARGERR => Some(obj.store.try_borrow_mut().map_err(|_| bad("m10_win_argerr: the stored rows in use")).and_then(|mut s| s.argerr(a, b))),
         // the fill's open: its rows go; the walk restarts too unless a pull of the object's own call opened it (the
@@ -188,12 +199,14 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
         // a reader's open: D3951, whether a later open walks the same stored rows again (no partition freed then)
         abi::OP_OPEN if a == abi::OPEN_READER || a == abi::OPEN_REWALK => {
             rt.rewalks = a == abi::OPEN_REWALK;
+            if let Ok(mut s) = obj.store.try_borrow_mut() {
+                s.lead.iter_mut().for_each(Lead::rewind);
+            }
             rt.open(false);
             Ok(0)
         }
         abi::OP_OPEN => Err(bad("m10_win_open: no such open")),
         abi::OP_READS => rt.reads(a, b),
-        abi::OP_SAMEPART => rt.same_part(a as *const u64).map(i64::from),
         abi::OP_ASK => rt.ask(a),
         abi::OP_PARAMS => match (rt.lazy.as_mut(), crate::ops::window::raw::param_records(a as *const u64, b)) {
             (Some(lz), Some(recs)) => lz.set_params(recs).map(|()| 0),
@@ -211,11 +224,25 @@ pub(super) unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: 
 impl Store {
     /// PG `spool_tuples`' store: the row at `p` copied (its by-reference cells carved beside it, D3345), the marked
     /// cells' errors kept with it. 1 once the rows a pull wants are stored (the fill stops after this row), else 0.
+    /// `within`: a row of another partition than the last one's is not stored (`PUT_OTHER`); only with a `lead`.
     /// # Safety
     /// `p` is null or the IR's row to store (`m10_win_put`'s `rec`: `record_bytes(ncols)` bytes, live for the call).
-    pub(crate) unsafe fn put(&mut self, p: *const u64) -> PgResult<i64> {
+    pub(crate) unsafe fn put(&mut self, p: *const u64, within: bool) -> PgResult<i64> {
         if p.is_null() {
             return Err(bad("m10_win_put: a null row"));
+        }
+        if self.lead.is_some() {
+            let same = self.nrows > 0 && self.lead.as_ref().is_some_and(|l| l.same(self.at(self.nrows - 1), p));
+            if within && !same && self.nrows > 0 {
+                return Ok(abi::PUT_OTHER);
+            }
+            if !same {
+                self.close_lead()?;
+            }
+            let (first, marked) = (self.nrows, !self.pending.is_empty());
+            if let Some(l) = self.lead.as_mut() {
+                l.fold(p, (!same).then_some(first), marked);
+            }
         }
         if self.nrows as usize % CHUNK_ROWS == 0 {
             self.lay_chunk(self.nrows)?;
@@ -272,6 +299,142 @@ impl Store {
         let dst = self.carve(size, self.nrows)?;
         mcx::copy_short(p, dst, size);
         Ok(Datum::from_u64(dst as u64))
+    }
+}
+
+/// The partitions of a window whose every function is a `Fold` over the whole partition, worked out as their rows are
+/// stored: the reader takes a partition's length and states (`take`) instead of walking its rows once more. Each finished
+/// partition's words lie in the store's segments beside its rows and go with them: the next one's address, its first row,
+/// its rows, then each function's state, its NULL flag and count. A partition with a cell whose evaluation raised is left to the walk.
+pub(crate) struct Lead {
+    /// The partition keys: their cells and the bits that decide their equality (`Frame::words`).
+    keys: Vec<(usize, u64)>, // alloc: Exec
+    aggs: Vec<LeadAgg>, // alloc: Exec
+    ncols: usize,
+    /// The partition being stored: its first row, and whether it is folded here.
+    start: u64,
+    open: bool,
+    /// The first and the last finished partition, and the next one the reader takes.
+    head: *mut u64,
+    tail: *mut u64,
+    next: *mut u64,
+}
+
+/// One function of a `Lead`: its first cell, arguments (0 or 1 read), FILTER's cell, step, first state and state.
+pub(crate) struct LeadAgg {
+    pub(crate) args: (usize, usize, Option<usize>),
+    pub(crate) fold: Fold,
+    pub(crate) init: NullableDatum,
+    pub(crate) state: (NullableDatum, i64),
+}
+
+const LEAD_HEAD: usize = 3;
+
+impl Lead {
+    pub(crate) fn new(keys: Vec<(usize, u64)>, aggs: Vec<LeadAgg>, ncols: usize) -> Lead {
+        let null = core::ptr::null_mut();
+        Lead { keys, aggs, ncols, start: 0, open: false, head: null, tail: null, next: null }
+    }
+
+    /// The reader's walk starts again.
+    pub(crate) fn rewind(&mut self) {
+        self.next = self.head;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let null = core::ptr::null_mut();
+        (self.start, self.open, self.head, self.tail, self.next) = (0, false, null, null, null);
+    }
+
+    /// Whether two records are in one partition. # Safety: both are live rows or records of the store's cells.
+    #[inline]
+    unsafe fn same(&self, x: *const u64, y: *const u64) -> bool {
+        // bounded("key-columns: one compare per partition key of two rows, at most MaxTupleAttributeNumber (1664) keys")
+        self.keys.iter().all(|&(c, bits)| {
+            let ((x, nx), (y, ny)) = (cell_at(x, self.ncols, c), cell_at(y, self.ncols, c));
+            nx == ny && (nx != 0 || (x ^ y) & bits == 0)
+        })
+    }
+
+    /// Record `p` folded; `begins`: it is that stored row and starts a partition; `marked`: an argument of it raised.
+    /// # Safety: `p` is a live record of the store's cells.
+    #[inline]
+    unsafe fn fold(&mut self, p: *const u64, begins: Option<u64>, marked: bool) {
+        if let Some(j) = begins {
+            (self.start, self.open) = (j, true);
+            self.aggs.iter_mut().for_each(|a| a.state = (a.init, 0));
+        }
+        self.open &= !marked;
+        if !self.open {
+            return;
+        }
+        // bounded("other: the WindowAgg node's aggregates, one step each: the query text bounds them, as PG's eval_windowaggregates walks the same aggregates per row with no poll")
+        for a in self.aggs.iter_mut() {
+            let (base, n, filter) = a.args;
+            let taken = filter.is_none_or(|c| matches!(cell_at(p, self.ncols, c), (v, 0) if Datum::from_u64(v).as_bool()));
+            if taken && (base..base + n).all(|c| cell_at(p, self.ncols, c).1 == 0) {
+                a.state = (a.fold.step(a.state.0, if n > 0 { cell_at(p, self.ncols, base).0 } else { 0 }), a.state.1 + 1);
+            }
+        }
+    }
+}
+
+impl Store {
+    /// The partition being stored ends: its length and states written beside its rows.
+    fn close_lead(&mut self) -> PgResult<()> {
+        let Some(l) = self.lead.as_ref().filter(|l| l.open && self.nrows > l.start) else { return Ok(()) };
+        let words = LEAD_HEAD + 3 * l.aggs.len();
+        // as long as the partition's last row
+        let at = self.carve(8 * words, self.nrows - 1)? as *mut u64;
+        let nrows = self.nrows;
+        let Some(l) = self.lead.as_mut() else { return Ok(()) };
+        // SAFETY: `at` is `words` words carved for this partition; `tail`, the partition before it, is unreleased: only the
+        // reader releases rows, and it starts once the fill has ended.
+        unsafe {
+            at.write(0);
+            at.add(1).write(l.start);
+            at.add(2).write(nrows - l.start);
+            // bounded("other: three words per window function, which the query text bounds")
+            for (i, a) in l.aggs.iter().enumerate() {
+                let s = at.add(LEAD_HEAD + 3 * i);
+                s.write(a.state.0.value.as_u64());
+                s.add(1).write(a.state.0.isnull as u64);
+                s.add(2).write(a.state.1 as u64);
+            }
+            if l.tail.is_null() {
+                (l.head, l.next) = (at, at);
+            } else {
+                l.tail.write(at as u64);
+            }
+        }
+        (l.tail, l.open) = (at, false);
+        Ok(())
+    }
+
+    /// The rows of the partition that starts at stored row `j`, each function's state and count given to `put`; `None`: it
+    /// was not worked out. The fill has ended, and the reader asks at each partition's first row, in order.
+    pub(crate) fn take_lead(&mut self, j: u64, mut put: impl FnMut(usize, NullableDatum, i64)) -> Option<i64> {
+        let nrows = self.nrows;
+        let l = self.lead.as_mut()?;
+        if l.open && l.start == j {
+            // the last one, never closed
+            l.aggs.iter().enumerate().for_each(|(i, a)| put(i, a.state.0, a.state.1));
+            return Some((nrows - j) as i64);
+        }
+        // SAFETY: `next` is a finished partition's words, whose last row the reader has not passed: its segment is held.
+        unsafe {
+            if l.next.is_null() || l.next.add(1).read() != j {
+                return None;
+            }
+            let at = l.next;
+            l.next = at.read() as *mut u64;
+            // bounded("other: three words per window function, which the query text bounds")
+            for i in 0..l.aggs.len() {
+                let s = at.add(LEAD_HEAD + 3 * i);
+                put(i, NullableDatum { value: Datum::from_u64(s.read()), isnull: s.add(1).read() != 0 }, s.add(2).read() as i64);
+            }
+            Some(at.add(2).read() as i64)
+        }
     }
 }
 
@@ -495,6 +658,59 @@ mod store_tests {
             store_row(&mut s, n, 24);
         }
         (0..2 * CHUNK_ROWS as u64).for_each(|n| read_row(&s, n, 24));
+    }
+
+    /// Partitions folded as their rows are stored are what a walk over the stored rows gives, on a second reading too; one
+    /// with a cell that raised is left to that walk, and a row of another partition is not stored where only one may be.
+    #[test]
+    fn a_partition_is_folded_as_it_is_stored() {
+        use super::{Datum, Fold, Lead, LeadAgg, NullableDatum};
+        let mut s = Store::new(uncharged(&[(4, true), (8, true), (1, true)]), uncharged(&[false; 3]), MemoryContext::new("t")); // alloc: Cold
+        let agg = |args, fold, init| LeadAgg { args, fold, init, state: (init, 0) };
+        let zero = NullableDatum { value: Datum::from_u64(0), isnull: false };
+        s.lead = Some(Lead::new(vec![(0, 0xffff_ffff)], vec![agg((1, 1, None), Fold::Max8, NullableDatum::null()), agg((1, 1, Some(2)), Fold::Count, zero)], 3)); // alloc: Cold
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut want = Vec::new(); // alloc: Cold
+        for part in 0..3000u64 {
+            let (first, rows, bad) = (s.nrows, 1 + rnd(if part % 50 == 0 { 2000 } else { 9 }), part % 7 == 3);
+            let (mut max, mut count) = (None, 0);
+            for r in 0..rows {
+                let (x, null, f, fnull) = (rnd(1000) as i64 - 500, rnd(4) == 0, rnd(2), rnd(5) == 0);
+                // the key's high half is no part of it
+                let rec = [part / 3 << 32 | part, x as u64, f, u64::from_ne_bytes([0, null as u8, fnull as u8, 0, 0, 0, 0, 0])];
+                if bad && r == rows / 2 {
+                    s.pending.push((1, types_error::PgError::error("raised".to_string()).into())); // alloc: Cold
+                }
+                // SAFETY: `rec` is a record of three cells
+                unsafe {
+                    if r == 0 && part > 0 {
+                        assert_eq!(s.put(rec.as_ptr(), true).unwrap(), super::abi::PUT_OTHER);
+                    }
+                    assert_eq!(s.put(rec.as_ptr(), r > 0).unwrap(), 0);
+                }
+                if !null {
+                    max = max.max(Some(x));
+                    count += (f == 1 && !fnull) as i64;
+                }
+            }
+            want.push((first, rows as i64, (!bad).then_some((max, count))));
+        }
+        for _ in 0..2 {
+            s.lead.as_mut().unwrap().rewind();
+            for &(first, rows, led) in &want {
+                let mut got = [(NullableDatum::null(), 0); 2];
+                let n = s.take_lead(first, |i, v, c| got[i] = (v, c));
+                assert_eq!(n, led.map(|_| rows), "the partition at {first}");
+                if let Some((max, count)) = led {
+                    assert_eq!((!got[0].0.isnull).then(|| got[0].0.value.as_u64() as i64), max, "the partition at {first}");
+                    assert_eq!((got[1].0.value.as_u64() as i64, got[1].1), (count, count), "the partition at {first}");
+                }
+            }
+        }
     }
 
     /// The IR reads a row of the chunk last asked for by the chunk's address, and only the rows stored by then.

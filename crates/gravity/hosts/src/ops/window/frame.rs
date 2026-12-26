@@ -176,6 +176,11 @@ impl Frame {
         self.keep.reset();
     }
 
+    /// The partition keys' cells and the bits that decide their equality, where words decide every one of them.
+    pub(crate) fn words(&self) -> Option<Vec<(usize, u64)>> {
+        self.part.iter().map(|k| if let Same::Word(bits) = k.same { Some((k.col, bits)) } else { None }).collect() // alloc: Exec
+    }
+
     fn offset(&self, i: usize) -> PgResult<Datum> {
         self.off.map(|o| o[i]).ok_or_else(|| bad("window.agg: a frame offset read before m10_win_offsets"))
     }
@@ -215,7 +220,7 @@ impl Rt {
         Ok(true)
     }
 
-    /// D3336 (win.partruns, `OP_SAMEPART`): whether the record at `rec` (the fill's `m10_win_put` layout: the cells'
+    /// D3336 (win.partruns, `OP_PUT_WITHIN`): whether the record at `rec` (the fill's `m10_win_put` layout: the cells'
     /// datum words, then their NULL bytes) is in the partition of the last stored row (ExecBuildGroupingEqual over the
     /// partition keys: two NULLs match, one NULL does not); true when no row is stored. Asked on the fill's thread (the
     /// leader: a window read by claims keeps its fill serial) before the record is stored.

@@ -76,6 +76,8 @@ pub(crate) struct Store {
     /// The rows a pull of the fill takes (the exact request): `put` answers 1 once `nrows` reaches it, the fill then
     /// stopping resumably after that row; `u64::MAX` (an eager fill): never.
     pub(crate) want: u64,
+    /// The partitions worked out as their rows are stored.
+    pub(crate) lead: Option<crate::ops::window::raw::Lead>,
 }
 
 /// D3345: one block the store carves in order: chunks and by-reference copies. `last` is the last row whose words or
@@ -97,7 +99,7 @@ impl Store {
     pub(crate) fn new(cols: memledger::ChargedVec<(i16, bool)>, defer: memledger::ChargedVec<bool>, copies: MemoryContext) -> Store {
         let budget = (crate::inputs::work_mem_kb().max(64) as usize) << 10;
         let byref = cols.iter().enumerate().filter(|(_, c)| !c.1).map(|(i, _)| i).collect(); // alloc: Exec
-        Store { byref, charge: Charge::NONE, charged: 0, pool_charge: Charge::NONE, pool_charged: 0, pool: false, owned: false, on: false, rw: abi::record_bytes(cols.len()) / 8, cols, defer, chunks: VecDeque::new(), base: 0, nrows: 0, released: 0, segs: VecDeque::new(), heap: 0, pooled: 0, budget, mapped: 0, spare: None, copies, pending: Vec::new(), errs: HashMap::new(), want: u64::MAX } // alloc: Exec
+        Store { byref, charge: Charge::NONE, charged: 0, pool_charge: Charge::NONE, pool_charged: 0, pool: false, owned: false, on: false, rw: abi::record_bytes(cols.len()) / 8, cols, defer, chunks: VecDeque::new(), base: 0, nrows: 0, released: 0, segs: VecDeque::new(), heap: 0, pooled: 0, budget, mapped: 0, spare: None, copies, pending: Vec::new(), errs: HashMap::new(), want: u64::MAX, lead: None } // alloc: Exec
     }
 
     /// Whether the store still waits for its owner (`own`): the first `m10_win_put`'s caller reads it, so the lookup is once.
@@ -159,6 +161,7 @@ impl Store {
         self.copies.reset();
         self.release_segs(u64::MAX);
         self.chunks.clear();
+        self.lead.iter_mut().for_each(crate::ops::window::raw::Lead::clear);
         (self.base, self.released) = (0, 0);
     }
 

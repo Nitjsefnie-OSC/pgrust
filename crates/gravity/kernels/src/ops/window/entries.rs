@@ -95,9 +95,10 @@ pub const OP_OPEN: u64 = 8;
 pub const OP_READS: u64 = 9;
 pub const OP_PARAMS: u64 = 10;
 pub const OP_ASK: u64 = 11;
-/// D3336 (win.partruns): 1 when the record at `a` (the `m10_win_put` layout) is in the partition of the object's last
-/// stored row, or the object stores none; 0 when it starts another partition.
-pub const OP_SAMEPART: u64 = 12;
+/// D3336 (win.partruns): `OP_PUT` of a record of the last stored row's partition (or the first record); a record of
+/// another partition is not stored: `PUT_OTHER`.
+pub const OP_PUT_WITHIN: u64 = 12;
+pub const PUT_OTHER: i64 = 2;
 
 /// `m10_win_open`'s `fill` word (`OP_OPEN`'s argument): a reader's open whose walk is the only one over the rows its fill
 /// stored, so each passed partition's rows are freed as the walk leaves it (D3345, PG's release_partition).

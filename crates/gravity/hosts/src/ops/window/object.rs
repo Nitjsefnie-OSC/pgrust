@@ -232,6 +232,9 @@ impl WinObj {
         let store = Rc::new(RefCell::new(crate::ops::window::store::Store::new(cols, defer, rcx.new_child_wholesale("gravity window rows")))); // alloc: Exec
         let ended = spec.pull.is_none();
         let stands = f.whole && spec.funcs.iter().all(|w| w.winagg) && aggs.stand();
+        if stands && ended && !spec.lazy {
+            store.borrow_mut().lead = aggs.lead(&spec).zip(f.words()).map(|(a, keys)| crate::ops::window::raw::Lead::new(keys, a, ncols));
+        }
         let rt = Rt {
             spec,
             store: store.clone(),

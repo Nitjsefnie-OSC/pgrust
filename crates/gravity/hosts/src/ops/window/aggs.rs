@@ -26,7 +26,7 @@ pub(super) type Frame = LocalFcinfo<{ types_core::FUNC_MAX_ARGS }>;
 
 /// A builtin transition over by-value words that raises nothing, folded without its call (`Rt::fold_whole`).
 #[derive(Clone, Copy)]
-enum Fold {
+pub(crate) enum Fold {
     Max8,
     Min8,
     Max4,
@@ -55,7 +55,7 @@ impl Fold {
 
     /// The state behind one more row whose arguments are not NULL, the (first) argument's word `x`.
     #[inline]
-    fn step(self, t: NullableDatum, x: u64) -> NullableDatum {
+    pub(super) fn step(self, t: NullableDatum, x: u64) -> NullableDatum {
         let (s, first) = (t.value.as_u64(), t.isnull);
         let v = match self {
             Fold::Max8 if first => x,
@@ -150,6 +150,12 @@ impl Aggs {
     /// Whether the partition's results, once worked out, stand for its every row: whole frames, by-value results.
     pub(crate) fn stand(&self) -> bool {
         self.v.iter().all(|a| a.resbyval)
+    }
+
+    /// The aggregates as the store folds them (`Lead`), where every one has its `fold`.
+    pub(crate) fn lead(&self, s: &WinSpec) -> Option<Vec<crate::ops::window::raw::LeadAgg>> {
+        let of = |a: &Agg| a.fold.map(|fold| crate::ops::window::raw::LeadAgg { args: s.args[a.fno], fold, init: a.init, state: (a.init, 0) });
+        self.v.iter().map(of).collect() // alloc: Exec
     }
 
     /// The rows the current partition's aggregates have read.
@@ -539,6 +545,12 @@ impl Rt {
         }
         // the partition's first row alone reads it: every state starts at row 0
         let fold = self.f.whole && self.aggs.folds && nrestart == na && fh == 0;
+        if fold && cur == 0 {
+            let v = &mut self.aggs.v;
+            if let Some(n) = self.store.borrow_mut().take_lead(self.f.pstart, |i, trans, count| (v[i].trans, v[i].count) = (trans, count)) {
+                (self.f.n, self.f.spooled, self.aggs.upto) = (n, true, n);
+            }
+        }
         loop {
             if fold {
                 self.fold_one()?;

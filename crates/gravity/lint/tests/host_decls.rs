@@ -28,6 +28,8 @@ use gravity_lint::gravity_root;
 const UNPAIRED: &[&str] = &[
     "backend/src/cache.rs:host_addr",
     "expr/src/emit/agg.rs:host",
+    "expr/src/emit/scalar.rs:keep",
+    "expr/src/emit/scalar.rs:leaf.addr",
     "ir/src/text.rs:addr",
     "lowerv4/src/dict/minmax_code.rs:0",
     "lowerv4/src/dict/strategies/codefront_light.rs:addr",

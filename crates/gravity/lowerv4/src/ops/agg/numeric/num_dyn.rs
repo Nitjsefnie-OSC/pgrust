@@ -104,10 +104,9 @@ fn reload(b: &mut FunctionBuilder<'_>, p: Value) -> [Value; WORDS] {
 /// Datum `d`, not NULL, and times the integer `m` if given, added to the state at `slot` (`counted`: with its count word).
 fn row(b: &mut FunctionBuilder<'_>, env: &Env, slot: Value, (d, m): (Value, Option<Value>), counted: bool, images: Option<Value>) {
     let flags = HostFlags { may_error: true, touches_memory: true, ..HostFlags::default() };
-    let types = [Type::Ptr, Type::Ptr, Type::Ptr, Type::I64, Type::I64, Type::I64];
     let h = match m {
-        None => b.declare_host_once("num_dyn::row", &types[..5], Some(Type::I64), num_dyn_row as *const () as usize, flags),
-        Some(_) => b.declare_host_once("num_dyn::times", &types, Some(Type::I64), num_dyn_times as *const () as usize, flags),
+        None => b.declare_host_once("num_dyn::row", &[Type::Ptr, Type::Ptr, Type::Ptr, Type::I64, Type::I64], Some(Type::I64), num_dyn_row as *const () as usize, flags),
+        Some(_) => b.declare_host_once("num_dyn::times", &[Type::Ptr, Type::Ptr, Type::Ptr, Type::I64, Type::I64, Type::I64], Some(Type::I64), num_dyn_times as *const () as usize, flags),
     };
     let cur = match images {
         Some(v) => v,

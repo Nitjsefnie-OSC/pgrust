@@ -119,7 +119,8 @@ fn brin_xlog_insert_update(
         XLogReadBufferForRedo(record, 0)?
     };
 
-    let regpgno = bufmgr_seams::buffer_get_block_number::call(buffer);
+    // From the record: the buffer is invalid when the index was truncated later in the WAL.
+    let (_, _, regpgno) = record.block_tag(0)?;
 
     if action == BLK_NEEDS_REDO {
         let tuple = block_data(record, 0);

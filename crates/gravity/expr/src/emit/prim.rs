@@ -50,6 +50,8 @@ enum Form {
     IntNeg(u8),
     IntAbs(u8),
     Bit(IntBinOp),
+    /// A shift by an int4 count at the width: left, or right with the sign.
+    Shift(bool, u8),
     BitNot,
     IntMinMax(bool),
     /// A narrowing to width 2 / 4 with the range flag.
@@ -146,6 +148,8 @@ fn form(name: &str) -> Option<Form> {
             "and" => Form::Bit(IntBinOp::And),
             "or" => Form::Bit(IntBinOp::Or),
             "xor" => Form::Bit(IntBinOp::Xor),
+            "shl" => Form::Shift(true, a),
+            "shr" => Form::Shift(false, a),
             "not" => Form::BitNot,
             "larger" => Form::IntMinMax(true),
             "smaller" => Form::IntMinMax(false),
@@ -644,6 +648,23 @@ pub fn emit(b: &mut FunctionBuilder<'_>, funcid: Oid, a: &[Value]) -> Option<Out
             Out { value: r, err: raise(b, bad, range_code(w)) }
         }
         Form::Bit(op) => Out { value: b.int_bin(op, x, y?), err: f },
+        Form::Shift(left, w) => {
+            // the count modulo 64 is the operation's own; int2 and int4 shift as C's int does, modulo 32
+            let n = if w == 8 {
+                y?
+            } else {
+                let m = b.iconst(Type::I64, 31);
+                b.int_bin(IntBinOp::And, y?, m)
+            };
+            let r = b.int_bin(if left { IntBinOp::Shl } else { IntBinOp::Sshr }, x, n);
+            let value = if left && w != 8 {
+                let t = b.conv(ConvOp::Trunc, int_ty(w), r);
+                b.conv(ConvOp::Sext, Type::I64, t)
+            } else {
+                r
+            };
+            Out { value, err: f }
+        }
         Form::BitNot => {
             let m = b.iconst(Type::I64, -1);
             Out { value: b.int_bin(IntBinOp::Xor, x, m), err: f }

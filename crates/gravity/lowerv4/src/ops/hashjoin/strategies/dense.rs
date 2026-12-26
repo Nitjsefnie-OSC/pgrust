@@ -121,7 +121,7 @@ pub(crate) fn first(b: &mut FunctionBuilder<'_>, env: &Env, hv: &Hv, k: Value, w
     b.switch_to(l_c);
     let hp = b.ptr_add(hv.dir, off, 4, 0);
     let h1 = b.load_zext(Type::I32, hp, 0);
-    let rp = rec_at(b, env, hv, h1, rec);
+    let rp = rec_at(b, hv, h1, rec);
     let hz = b.icmp(IntCond::Eq, h1, env.zero);
     let p = b.select(hz, env.zero, rp);
     b.br(l_out, &[p]);
@@ -210,8 +210,10 @@ mod tests {
             let span = b.int_bin(IntBinOp::Add, d, env.one);
             let (ri, hdr) = (b.conv(ConvOp::PtrToInt, Type::I64, r), b.iconst(Type::I64, HDR as i64));
             let (recs, n) = (b.int_bin(IntBinOp::Add, ri, hdr), b.load(Type::I64, r, N as i32));
+            let first = b.iconst(Type::I64, HDR as i64 - sh.rec.get() as i64);
+            let rec0 = b.int_bin(IntBinOp::Add, ri, first);
             let planes = Some(crate::ops::hashjoin::strategies::dense_bits::planes(&mut b, dir, slots, &sh));
-            let hv = Hv { form, dir, bits, shift, lo, span, slots, recs, base: ri, n, planes };
+            let hv = Hv { form, dir, bits, shift, lo, span, slots, recs, base: ri, rec0, n, planes };
             let h = super::first_unique(&mut b, &env, &hv, k, &sh, 1);
             let (l_hit, l_miss) = (b.create_block(&[]), b.create_block(&[]));
             let hit = b.icmp(IntCond::Ne, h.p, env.zero);

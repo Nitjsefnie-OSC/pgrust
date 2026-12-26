@@ -3617,15 +3617,23 @@ impl T1 {
     /// D3312: the hash an image is cached by: `head` (a varlena's header word, 0 for a fixed image) and its bytes.
     #[inline]
     pub fn img_hash(head: u32, bytes: &[u8]) -> u64 {
+        // 16 bytes a step, their two words multiplied to 128 bits; the last step reads the last 16, which may overlap
+        let step = |h: u64, w: &[u8; 16]| {
+            let w = u128::from_le_bytes(*w);
+            let m = (w as u64 ^ h) as u128 * ((w >> 64) as u64 ^ crate::hash::PHI64) as u128;
+            m as u64 ^ (m >> 64) as u64
+        };
         let mut h = crate::hash::PHI64 ^ ((head as u64) << 32 | bytes.len() as u64);
-        let mut c = bytes.chunks_exact(8);
-        for w in &mut c {
-            h = (h ^ u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])).wrapping_mul(crate::hash::PHI64);
-            h ^= h >> 29;
+        if let Some(last) = bytes.last_chunk::<16>() {
+            for w in bytes[..bytes.len() - 1].chunks_exact(16) {
+                h = step(h, w.try_into().expect("a chunk of 16"));
+            }
+            h = step(h, last);
+        } else {
+            let mut t = [0u8; 16];
+            t[..bytes.len()].copy_from_slice(bytes);
+            h = step(h, &t);
         }
-        let mut t = [0u8; 8];
-        t[..c.remainder().len()].copy_from_slice(c.remainder());
-        h = (h ^ u64::from_le_bytes(t)).wrapping_mul(crate::hash::PHI64);
         h ^ h >> 32
     }
 

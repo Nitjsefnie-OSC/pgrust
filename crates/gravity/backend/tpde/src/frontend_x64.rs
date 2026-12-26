@@ -32,6 +32,7 @@ use tpde_compiler_x64::{
 };
 use tpde_core::{
     compiler::{ValRefSpecial, ValueParts},
+    ir_adaptor::IrAdaptor,
     RegBank, Reg,
 };
 use tpde_fadec::*;
@@ -242,6 +243,68 @@ fn mem(base: Reg, off: i32) -> PgResult<FeMem> {
     FE_MEM(gp(base), 0, FE_NOREG, off).map_err(encoding_error)
 }
 
+/// Where `v` lies in the frame, if it is an 8-byte integer or a pointer that is in no register and that the block does not
+/// read again: the instruction then reads it there, and no other value loses its register for it. Valid until the reference to `v` is dropped.
+fn in_frame<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, v: GValue) -> PgResult<Option<FeMem>>
+where
+    M::Target: X64CompilerState,
+{
+    let local = machine.adaptor().val_local_idx(v);
+    // a constant counts as stored without having a slot: it is made anew
+    if !machine.assignment_exists(local) || machine.adaptor().local_const(local).is_some() {
+        return Ok(None);
+    }
+    let Some(offset) = machine.with_part(local, 0, |p| (!p.register_valid() && p.stack_valid() && !p.variable_ref() && p.bank() == GP_BANK && p.part_size() == 8).then(|| p.frame_off())) else {
+        return Ok(None);
+    };
+    if machine.read_again(local) {
+        return Ok(None);
+    }
+    FE_MEM(FE_BP, 0, FE_NOREG, offset).map(Some).map_err(encoding_error)
+}
+
+/// An operand where it is.
+#[derive(Clone, Copy)]
+enum At {
+    Reg(Reg),
+    Frame(FeMem),
+}
+
+fn at<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, v: GValue, part: &mut ValuePartRef<'_, M, 2>) -> PgResult<At>
+where
+    M::Target: X64CompilerState,
+{
+    match in_frame(machine, v)? {
+        Some(m) => Ok(At::Frame(m)),
+        None => part.load_to_reg().map(At::Reg),
+    }
+}
+
+/// `cmp a, b`, at most one of the two in the frame.
+fn cmp_at<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, a: At, b: At) -> PgResult<()>
+where
+    M::Target: X64CompilerState,
+{
+    match (a, b) {
+        (At::Reg(a), At::Reg(b)) => insn!(machine, fe64_CMP64rr, gp(a), gp(b)),
+        (At::Reg(a), At::Frame(b)) => insn!(machine, fe64_CMP64rm, gp(a), b),
+        (At::Frame(a), At::Reg(b)) => insn!(machine, fe64_CMP64mr, a, gp(b)),
+        (At::Frame(_), At::Frame(_)) => Err(invalid("gravity_tpde: a compare has one memory operand")),
+    }
+}
+
+/// `cmp a, k`; `zero_only`: the flags are asked for equality alone, so a register against 0 is a `test`.
+fn cmp_imm_at<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, a: At, k: i32, zero_only: bool) -> PgResult<()>
+where
+    M::Target: X64CompilerState,
+{
+    match a {
+        At::Reg(a) if k == 0 && zero_only => insn!(machine, fe64_TEST64rr, gp(a), gp(a)),
+        At::Reg(a) => insn!(machine, fe64_CMP64ri, gp(a), k),
+        At::Frame(a) => insn!(machine, fe64_CMP64mi, a, k),
+    }
+}
+
 fn has_feat<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, feat: u32) -> bool
 where
     M::Target: X64CompilerState,
@@ -375,6 +438,14 @@ where
     let mut ap = a_ref.part(0);
     let r_ref = machine.result_ref(result)?;
     let mut rp = r_ref.part(0);
+    if let Some(from) = in_frame(machine, a)? {
+        // straight into the result's register, as if the operand had left it there
+        let r_reg = rp.alloc_reg()?;
+        insn!(machine, fe64_MOV64rm, gp(r_reg), from)?;
+        emit(machine, r_reg, r_reg)?;
+        rp.set_modified();
+        return Ok(());
+    }
     let a_reg = ap.load_to_reg()?;
     let r_reg = rp.alloc_try_reuse(&mut ap)?;
     emit(machine, r_reg, a_reg)?;
@@ -409,6 +480,18 @@ where
     let mut bp = b_ref.part(0);
     let r_ref = machine.result_ref(result)?;
     let mut rp = r_ref.part(0);
+    if let Some(from) = in_frame(machine, a)?.filter(|_| a != b) {
+        let b_reg = bp.load_to_reg()?;
+        let r_reg = rp.alloc_reg()?;
+        // the result's fixed register may be the second operand's
+        let a_reg = if r_reg == b_reg { ap.load_to_reg()? } else { r_reg };
+        if a_reg == r_reg {
+            insn!(machine, fe64_MOV64rm, gp(r_reg), from)?;
+        }
+        emit(machine, r_reg, a_reg, b_reg)?;
+        rp.set_modified();
+        return Ok(());
+    }
     let a_reg = ap.load_to_reg()?;
     let b_reg = bp.load_to_reg()?;
     let r_reg = rp.alloc_try_reuse(&mut ap)?;
@@ -573,7 +656,31 @@ where
             Ok(true)
         }
         Op::Icmp { cond, a, b } => {
-            if let Some(k) = folded_imm(machine, op) {
+            let k = folded_imm(machine, op);
+            let (fa, fb) = (in_frame(machine, g(a))?, if k.is_none() { in_frame(machine, g(b))? } else { None });
+            if let (Some(k), Some(x)) = (k, fa) {
+                let _a = machine.value_ref(g(a))?;
+                let r_ref = machine.result_ref(result.unwrap())?;
+                let mut rp = r_ref.part(0);
+                let rd = rp.alloc_reg()?;
+                cmp_imm_at(machine, At::Frame(x), k as i32, false)?;
+                set_cc(machine, icond(cond), rd)?;
+                rp.set_modified();
+                return Ok(true);
+            }
+            if let (None, Some((v, w, x, y))) = (k, if a == b { None } else if let Some(y) = fb { Some((a, b, None, Some(y))) } else { fa.map(|x| (b, a, Some(x), None)) }) {
+                // one operand is compared where it lies, the other's register may become the result's
+                let _w = machine.value_ref(g(w))?;
+                unary(machine, g(v), result.unwrap(), |m, rd, rn| {
+                    match (x, y) {
+                        (Some(x), _) => cmp_at(m, At::Frame(x), At::Reg(rn))?,
+                        (_, y) => cmp_at(m, At::Reg(rn), At::Frame(y.expect("one of the two lies in the frame")))?,
+                    }
+                    set_cc(m, icond(cond), rd)
+                })?;
+                return Ok(true);
+            }
+            if let Some(k) = k {
                 unary(machine, g(a), result.unwrap(), |m, rd, rn| {
                     insn!(m, fe64_CMP64ri, gp(rn), k as i32)?;
                     set_cc(m, icond(cond), rd)
@@ -681,15 +788,15 @@ where
             let f = machine.adaptor().view.select_cmp.get(&inst.0).copied();
             let c_ref = machine.value_ref(f.map_or(g(cond), |f| GValue(f.a.0)))?;
             let mut cp = c_ref.part(0);
-            let c = cp.load_to_reg()?;
+            let c = if f.is_none() { at(machine, g(cond), &mut cp)? } else { At::Reg(cp.load_to_reg()?) };
             let d_ref = f.and_then(|f| f.b).map(|b| machine.value_ref(GValue(b.0))).transpose()?;
             let mut dp = d_ref.as_ref().map(|r| r.part(0));
             let d = dp.as_mut().map(|p| p.load_to_reg()).transpose()?;
             // The flags, set before the result's register is written (it may be an operand's), then the jumps on which
             // the else value is taken: no move between touches the flags.
             let flags = |m: &M| -> PgResult<[Option<Jump>; 2]> {
-                let Some(f) = f else {
-                    insn!(m, fe64_TEST64rr, gp(c), gp(c))?;
+                let (Some(f), At::Reg(c)) = (f, c) else {
+                    cmp_imm_at(m, c, 0, true)?;
                     return Ok([Some(Jump::je), None]);
                 };
                 compare_flags(m, &f, c, d)
@@ -725,9 +832,15 @@ where
             let mut xp = x_ref.as_ref().map(|r| r.part(0));
             let r_ref = machine.result_ref(result.unwrap())?;
             let mut rp = r_ref.part(0);
-            let base = pp.load_to_reg()?;
-            let at = xp.as_mut().map(|p| p.load_to_reg()).transpose()?;
-            let dst = rp.alloc_reg()?;
+            let from = if ty.is_float() || ty.is_vector() || index.is_some() { None } else { in_frame(machine, base)? };
+            let (base, at, dst) = match from {
+                Some(from) => {
+                    let dst = rp.alloc_reg()?;
+                    insn!(machine, fe64_MOV64rm, gp(dst), from)?;
+                    (dst, None, dst)
+                }
+                None => (pp.load_to_reg()?, xp.as_mut().map(|p| p.load_to_reg()).transpose()?, rp.alloc_reg()?),
+            };
             let m = mem_at(base, at.zip(index.map(|x| x.1)), offset)?;
             let zext = matches!(op, Op::LoadZext { .. }) || machine.adaptor().view.load_zext.get(inst.0 as usize).copied().unwrap_or(false);
             match ty {
@@ -1036,6 +1149,29 @@ where
     M::Target: X64CompilerState,
 {
     let w = bits(ty);
+    if a != b && matches!(op, IntBinOp::Add | IntBinOp::Sub | IntBinOp::Mul | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) {
+        // the operand that lies in the frame is read there: the second, or either where the two may change places
+        let mut pair = in_frame(machine, b)?.map(|m| (a, b, m));
+        if pair.is_none() && op != IntBinOp::Sub {
+            pair = in_frame(machine, a)?.map(|m| (b, a, m));
+        }
+        if let Some((x, y, m)) = pair {
+            let _y = machine.value_ref(y)?;
+            return unary(machine, x, result, |mc, rd, rn| {
+                mov_gp(mc, rd, rn)?;
+                let d = gp(rd);
+                match op {
+                    IntBinOp::Add => insn!(mc, fe64_ADD64rm, d, m)?,
+                    IntBinOp::Sub => insn!(mc, fe64_SUB64rm, d, m)?,
+                    IntBinOp::Mul => insn!(mc, fe64_IMUL64rm, d, m)?,
+                    IntBinOp::And => insn!(mc, fe64_AND64rm, d, m)?,
+                    IntBinOp::Or => insn!(mc, fe64_OR64rm, d, m)?,
+                    _ => insn!(mc, fe64_XOR64rm, d, m)?,
+                }
+                if ty == Type::Bool { Ok(()) } else { canon(mc, rd, cty) }
+            });
+        }
+    }
     match op {
         IntBinOp::Add | IntBinOp::Sub | IntBinOp::Mul | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor => binary(machine, a, b, result, |m, rd, rn, rm| {
             if op == IntBinOp::Add && rd != rn && rd != rm {
@@ -1682,6 +1818,28 @@ where
             let jump = if let Some(f) = adaptor.view.term_fuse[block as usize] {
                 let a_ref = machine.value_ref(GValue(f.a.0))?;
                 let mut ap = a_ref.part(0);
+                let icmp = f.icond.filter(|_| f.self_ext.is_none());
+                if let (Some(c), Some(b)) = (icmp, f.b) {
+                    let b_ref = machine.value_ref(GValue(b.0))?;
+                    let mut bp = b_ref.part(0);
+                    let x = at(machine, GValue(f.a.0), &mut ap)?;
+                    let y = if matches!(x, At::Reg(_)) { at(machine, GValue(b.0), &mut bp)? } else { At::Reg(bp.load_to_reg()?) };
+                    cmp_at(machine, x, y)?;
+                    drop(bp);
+                    drop(b_ref);
+                    drop(ap);
+                    drop(a_ref);
+                    branches::generate_cond_branch(machine, icond(c), GBlock(succs[0]), GBlock(succs[1]))?;
+                    return Ok(true);
+                }
+                if let (Some(c), None) = (icmp, f.b) {
+                    let x = at(machine, GValue(f.a.0), &mut ap)?;
+                    cmp_imm_at(machine, x, f.imm as i32, matches!(c, IntCond::Eq | IntCond::Ne))?;
+                    drop(ap);
+                    drop(a_ref);
+                    branches::generate_cond_branch(machine, icond(c), GBlock(succs[0]), GBlock(succs[1]))?;
+                    return Ok(true);
+                }
                 let ra = ap.load_to_reg()?;
                 match (f.icond, f.b) {
                     (Some(c), None) if f.self_ext.is_some() => {
@@ -1717,21 +1875,6 @@ where
                             }
                         }
                         Jump::jo
-                    }
-                    (Some(c @ (IntCond::Eq | IntCond::Ne)), None) if f.imm == 0 => {
-                        insn!(machine, fe64_TEST64rr, gp(ra), gp(ra))?;
-                        icond(c)
-                    }
-                    (Some(c), None) => {
-                        insn!(machine, fe64_CMP64ri, gp(ra), f.imm as i32)?;
-                        icond(c)
-                    }
-                    (Some(c), Some(b)) => {
-                        let b_ref = machine.value_ref(GValue(b.0))?;
-                        let mut bp = b_ref.part(0);
-                        let rb = bp.load_to_reg()?;
-                        insn!(machine, fe64_CMP64rr, gp(ra), gp(rb))?;
-                        icond(c)
                     }
                     (None, Some(b)) => {
                         let b_ref = machine.value_ref(GValue(b.0))?;
@@ -1769,13 +1912,13 @@ where
                             }
                         }
                     }
-                    (None, None) => unreachable!(),
+                    (Some(_), _) | (None, None) => unreachable!(),
                 }
             } else {
                 let c_ref = machine.value_ref(GValue(cond.0))?;
                 let mut cp = c_ref.part(0);
-                let reg = gp(cp.load_to_reg()?);
-                insn!(machine, fe64_TEST64rr, reg, reg)?;
+                let c = at(machine, GValue(cond.0), &mut cp)?;
+                cmp_imm_at(machine, c, 0, true)?;
                 Jump::jne
             };
             branches::generate_cond_branch(machine, jump, GBlock(succs[0]), GBlock(succs[1]))?;

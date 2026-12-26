@@ -369,6 +369,7 @@ impl<'p> HashEnd<'_, 'p> {
         let images = self.rec.images(b, env, &self.t);
         let zeroed = core::mem::replace(&mut env.rec_zeroed, true);
         env.rec_window = window;
+        env.row_marks = Some(PgVec::new_in(env.mcx));
         for a in &self.rec.aggs {
             self.rec.step(b, env, row, a, AccAt::Slot(rec, a.d.slot, images));
         }
@@ -377,6 +378,8 @@ impl<'p> HashEnd<'_, 'p> {
             let m = env.mult.unwrap_or(env.one);
             self.bump(b, env, rec, m, counted);
         }
+        let marks = env.row_marks.take();
+        crate::ops::shared::slots::mark_all(b, rec, marks.as_deref().unwrap_or(&[]));
     }
 
     /// D3224 A4: a code front's row with no key image while its record is open (`TableMech::probe` over the codes alone,

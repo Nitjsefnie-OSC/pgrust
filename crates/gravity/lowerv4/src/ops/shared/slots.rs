@@ -4,6 +4,7 @@ use gravity_abi::breaker::{RecordLayout, SlotKind, LAYOUT_IMPLICIT_COUNT, MOVING
 use gravity_expr::emit::CellValid;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
+use mcx::GrowIn;
 
 use crate::frame::env::Env;
 
@@ -52,6 +53,30 @@ pub(crate) fn slot_ok(b: &mut FunctionBuilder<'_>, env: &Env, base: Value, v: Ce
             let two = b.iconst(Type::I64, 2);
             b.icmp(IntCond::Uge, n, two)
         }
+    }
+}
+
+/// `mark` by a step outside any branch of the row but its aggregate's own (`Env::row_marks`): a slot every row marks waits
+/// for `mark_all`, which sets the bits of one byte in one store.
+pub(crate) fn mark_row(b: &mut FunctionBuilder<'_>, env: &mut Env, base: Value, v: CellValid, when: Value) {
+    let always = b.const_of(when).is_some_and(|(_, bits)| bits & 1 != 0);
+    match (v, env.row_marks.as_mut()) {
+        (CellValid::Bit { off, bit }, Some(marks)) if always => match marks.iter_mut().find(|m| m.0 == off) {
+            Some(m) => m.1 |= 1 << bit,
+            None => marks.push_in((off, 1 << bit)),
+        },
+        _ => mark(b, env, base, v, when),
+    }
+}
+
+/// The marks `mark_row` gathered over record `base`.
+pub(crate) fn mark_all(b: &mut FunctionBuilder<'_>, base: Value, marks: &[(u32, u8)]) {
+    for &(off, bits) in marks {
+        let byte = b.load_zext(Type::I8, base, off as i32);
+        let m = b.iconst(Type::I64, bits as i64);
+        let nb = b.int_bin(IntBinOp::Or, byte, m);
+        let nb = b.conv(gravity_ir::ConvOp::Trunc, Type::I8, nb);
+        b.store(base, off as i32, nb);
     }
 }
 

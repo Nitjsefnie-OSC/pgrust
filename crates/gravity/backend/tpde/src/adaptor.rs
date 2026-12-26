@@ -284,6 +284,15 @@ impl tpde_compiler::compiler_base::CompilerAdaptor for GravityAdaptor<'_> {
         let phi = *self.view.phi_reuse.get(value.0 as usize)?;
         (phi != u32::MAX).then_some(GValue(phi))
     }
+    fn reads_ahead(&self, block: GBlock, inst: GInst, mut read: impl FnMut(ValLocalIdx) -> bool) {
+        const FAR: u32 = 64;
+        let end = self.view.blocks[block.0 as usize].inst_end.min(inst.0 + FAR);
+        for i in (inst.0..end).filter(|&i| !self.view.fused[i as usize]) {
+            if !self.view.inst_operands(i).iter().all(|&v| read(self.val_local_idx(GValue(v)))) {
+                return;
+            }
+        }
+    }
     /// A cache line: a function's code sits at the same offset in its lines whatever the host table (one 16-byte PLT
     /// slot a symbol ahead of the text) or the functions before it hold, so a program change moves no other code's
     /// placement (an IR-identical walk read 4 % slower when one host entry moved it 16 bytes).

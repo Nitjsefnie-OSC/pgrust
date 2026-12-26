@@ -54,6 +54,11 @@ pub trait CompilerAdaptor:
         let _ = value;
         None
     }
+    /// The values `block`'s instructions read from `inst` on, in order, each given to `read` until it says stop: what an
+    /// eviction asks for the value needed last (`FunctionSession::select_reg`). Bounded; default: nothing is known.
+    fn reads_ahead(&self, block: Self::BlockRef, inst: Self::InstRef, read: impl FnMut(ValLocalIdx) -> bool) {
+        let _ = (block, inst, read);
+    }
     /// Each function's start alignment (a power of two; upstream's 16). The
     /// text section takes its functions' largest (`align_reserved`) and the
     /// mapper places the section at it.
@@ -188,6 +193,8 @@ pub struct FunctionSession<
     /// The instruction being compiled when it is not its block's last (the
     /// terminator): only then may `select_reg` borrow a fixed register.
     borrow_inst: Cell<Option<A::InstRef>>,
+    /// The instruction being compiled.
+    inst: Cell<Option<A::InstRef>>,
     /// Fixed registers lent as scratch for the current instruction (D398):
     /// (register, holder, part, save slot, size); restored at its end.
     borrowed: RefCell<[(Reg, ValLocalIdx, u32, i32, u32); 4]>,
@@ -370,6 +377,7 @@ impl<'m, 'id, A: CompilerAdaptor, T: CompilerTarget<A, N>, const N: usize>
                             assigner: RefCell::new(None),
                             fed: Cell::new(INVALID_VALUE),
                             borrow_inst: Cell::new(None),
+                            inst: Cell::new(None),
                             borrowed: RefCell::new([(Reg::make_invalid(), INVALID_VALUE, 0, 0, 0); 4]),
                             nborrowed: Cell::new(0),
                             current: Cell::new(
@@ -1413,6 +1421,7 @@ impl<
                 continue;
             }
             self.fed.set(INVALID_VALUE);
+            self.inst.set(Some(instruction));
             self.borrow_inst.set(instructions.clone().next().map(|_| instruction));
             if !T::compile_inst(self, instruction, instructions.clone())? {
                 return Ok(false);
@@ -1608,7 +1617,27 @@ impl<
             let registers = self.registers;
             let slots = self.slots.borrow();
             let liveness = self.analyzer.liveness_table();
-            let candidates = registers.used.get() & RegisterFile::<N, 32>::bank_regs(bank);
+            let mut candidates = registers.used.get() & RegisterFile::<N, 32>::bank_regs(bank);
+            // The value this block reads last, or not at all, is the one to go: each read ahead takes its value out of
+            // the choice until one is left.
+            if let Some(inst) = self.inst.get() {
+                for index in BitSetIterator::<false>::new(candidates) {
+                    let reg = Reg::new(index as u64);
+                    if registers.is_fixed(reg) || registers.reg_local_idx(reg) == self.fed.get() {
+                        candidates &= !(1 << index);
+                    }
+                }
+                if candidates.count_ones() > 1 {
+                    self.adaptor.reads_ahead(self.block_ref(self.current.get()), inst, |local| {
+                        for index in BitSetIterator::<false>::new(candidates) {
+                            if registers.reg_local_idx(Reg::new(index as u64)) == local && candidates.count_ones() > 1 {
+                                candidates &= !(1 << index);
+                            }
+                        }
+                        candidates.count_ones() > 1
+                    });
+                }
+            }
             for index in BitSetIterator::<false>::new(candidates) {
                 let reg = Reg::new(index as u64);
                 if registers.is_fixed(reg) {

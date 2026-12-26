@@ -239,6 +239,9 @@ pub struct Env<'e, 'p> {
     /// over zeroed space (abi `Rec::open`) or initialised by its class (`open_rec`), and a step marks a slot valid in the
     /// store that first writes it, so an invalid sum / avg slot holds zero words: the lean adds read them untested.
     pub rec_zeroed: bool,
+    /// Inside hashagg `fold_rec`, outside a FILTER's branch: the validity bytes and bits every row of the record's steps
+    /// sets so far (ops/shared/slots.rs `mark_row`), written once behind the last step.
+    pub row_marks: Option<mcx::PgVec<'e, (u32, u8)>>,
     /// D3224 A2: inside hashagg `row_in`, whether the row's record is a code front's (dict/codefront.rs `upsert_at`, a
     /// Bool: true in the front's arm). A front record holds one window's rows alone (flushed into the table and zeroed at
     /// every window end), so a sum there is bounded by the window's rows (`SourceMech::num_kinds` sends a window past
@@ -388,6 +391,7 @@ impl<'e, 'p> Env<'e, 'p> {
             win: None,
             num_kinds: None,
             rec_zeroed: false,
+            row_marks: None,
             rec_window: None,
             front_probed: false,
             pipe_sites: PIPE_SITES.with(|c| c.borrow().clone()),

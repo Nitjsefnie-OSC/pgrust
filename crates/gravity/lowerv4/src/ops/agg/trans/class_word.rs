@@ -8,6 +8,7 @@
 //! strict with no initcond. Register words are `[value…, n]`, `n` the rows the state holds (a count's only word); an
 //! empty state holds its identity, so a step and a merge need no guard, and a slot reads back the same way.
 use gravity_decompose::ops::shared::agg::{AggDecl, Register as R};
+use gravity_expr::emit::CellValid;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
 use mcx::{GrowIn, Mcx, PgVec};
@@ -154,8 +155,9 @@ pub(crate) fn add128(b: &mut FunctionBuilder<'_>, alo: Value, ahi: Value, blo: V
 }
 
 /// One row's state `[v…, n]` (the identity where the row adds nothing): `m` rows of it under join.mult (H20), exact as
-/// `m` transitions (wrapping int8 sums, a 128-bit product, an odd count for `bit_xor`, min / max / and / or unchanged).
-fn row_words<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, f: F, a: &AggDecl<'_>, args: &[CellRef<'_>]) -> PgVec<'e, Value> {
+/// `m` transitions (wrapping int8 sums, a 128-bit product, an odd count for `bit_xor`, min / max / and / or unchanged). With
+/// it whether the row adds something.
+fn row_words<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, f: F, a: &AggDecl<'_>, args: &[CellRef<'_>]) -> (PgVec<'e, Value>, Value) {
     let (v, ok) = crate::ops::agg::trans::plain::args_ok(b, env, a, args);
     let m = env.mult.unwrap_or(env.one);
     let one = crate::ops::agg::trans::plain::n_of(b, env, ok);
@@ -176,7 +178,8 @@ fn row_words<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, f: F, a: &A
         _ => v,
     };
     let x = b.select(ok, x, id);
-    match (f, env.mult) {
+    let adds = if env.mult.is_some() { b.icmp(IntCond::Ne, n, env.zero) } else { ok };
+    let words = match (f, env.mult) {
         (F::Count, _) => mcx::pg_vec![in env.mcx; n],
         (F::Wide { .. }, Some(m)) => {
             let h = b.int_bin(IntBinOp::Smulh, v, m);
@@ -185,7 +188,43 @@ fn row_words<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, f: F, a: &A
         }
         (F::Wide { .. }, None) => widen(b, env.mcx, &[x, n]),
         _ => mcx::pg_vec![in env.mcx; x, n],
+    };
+    (words, adds)
+}
+
+/// One row's words into a record's slot: `combine` without the slot's count, which its validity stands for, so the row
+/// alone says whether to mark it. An invalid slot whose identity is 0 holds it in a zeroed record (`Env::rec_zeroed`).
+fn step_slot(b: &mut FunctionBuilder<'_>, env: &mut Env, f: F, (base, off, valid): (Value, i32, CellValid), row: &[Value], adds: Value) {
+    let w = b.load(Type::I64, base, off);
+    let ok = (f != F::Count && !(env.rec_zeroed && ident(f) == 0)).then(|| crate::ops::shared::slots::slot_ok(b, env, base, valid));
+    let id = b.iconst(Type::I64, ident(f));
+    let w = ok.map_or(w, |ok| b.select(ok, w, id));
+    match f {
+        F::Wide { .. } | F::Narrow => {
+            let row = widen(b, env.mcx, row);
+            let hi = b.load(Type::I64, base, off + 8);
+            let hi = ok.map_or(hi, |ok| b.select(ok, hi, env.zero));
+            let (lo, hi) = add128(b, w, hi, row[0], row[1]);
+            b.store(base, off, lo);
+            b.store(base, off + 8, hi);
+            if f != (F::Wide { avg: false }) {
+                let n = b.load(Type::I64, base, off + 16);
+                let n = b.int_bin(IntBinOp::Add, n, row[2]);
+                b.store(base, off + 16, n);
+            }
+        }
+        _ => {
+            let op = match f {
+                F::Min { .. } => IntBinOp::Smin,
+                F::Max { .. } => IntBinOp::Smax,
+                F::Bits(op) => op,
+                _ => IntBinOp::Add,
+            };
+            let w = b.int_bin(op, w, row[0]);
+            b.store(base, off, w);
+        }
     }
+    crate::ops::shared::slots::mark_row(b, env, base, valid, adds);
 }
 
 impl FoldClass for Word {
@@ -212,7 +251,10 @@ impl FoldClass for Word {
 
     fn step(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, a: &AggDecl<'_>, acc: Acc<'_>, args: &[CellRef<'_>]) {
         let f = form(a);
-        let row = row_words(b, env, f, a, args);
+        let (row, adds) = row_words(b, env, f, a, args);
+        if let Acc::Slot { base, off, valid } = acc {
+            return step_slot(b, env, f, (base, off, valid), &row[..], adds);
+        }
         let cur = load(b, env, f, &acc);
         let new = combine(b, env.mcx, f, &cur[..], &row[..]);
         store(b, env, f, acc, &new[..]);

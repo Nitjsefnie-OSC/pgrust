@@ -639,6 +639,7 @@ impl<'g, 'p> GroupRec<'g, 'p> {
         };
         let p = crate::step::expr::pred(b, env, self.node, row, ex);
         let l_do = b.create_block(&[]);
+        let marks = env.row_marks.take(); // a row the FILTER drops marks nothing
         match acc {
             AccAt::Slot(base, slot, images) => {
                 let l_join = b.create_block(&[]);
@@ -668,6 +669,7 @@ impl<'g, 'p> GroupRec<'g, 'p> {
                 r.copy_from_slice(b.block_params(l_join));
             }
         }
+        env.row_marks = marks;
     }
 }
 

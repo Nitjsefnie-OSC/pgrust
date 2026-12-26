@@ -19,6 +19,8 @@ mod t_asm_debug;
 mod t_coalesce;
 #[path = "coldcall.rs"]
 mod t_coldcall;
+#[path = "corpus_x64.rs"]
+mod t_corpus_x64;
 #[path = "d398_lend.rs"]
 mod t_d398_lend;
 #[path = "d414_dead_pred.rs"]

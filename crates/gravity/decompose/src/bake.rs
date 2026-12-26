@@ -49,6 +49,21 @@ pub fn derived_note(new: usize, how: Derived) {
     });
 }
 
+/// An int4 literal fixed by plan fields the front key holds (`Derived::Fixed`), in the code itself (`FIXED_CONST`).
+pub fn fixed_int4<'p>(mcx: mcx::Mcx<'p>, v: i32) -> types_error::PgResult<types_nodes::Node<'p>> {
+    let c = Const {
+        consttype: types_core::INT4OID,
+        consttypmod: -1,
+        constcollid: 0,
+        constlen: 4,
+        constvalue: Datum::from_i32(v),
+        constisnull: false,
+        constbyval: true,
+        location: gravity_abi::limits::FIXED_CONST,
+    };
+    types_nodes::Node::mk(mcx, c).inspect(|n| derived_note(n.as_raw().as_ptr() as usize, Derived::Fixed))
+}
+
 /// How constant `n` was built when decompose noted it in the innermost open scope; `None` for any other node.
 pub fn derived(n: types_nodes::Node<'_>) -> Option<Derived> {
     let (a, depth) = (n.as_raw().as_ptr() as usize, SCOPES.with(|s| s.borrow().len()));

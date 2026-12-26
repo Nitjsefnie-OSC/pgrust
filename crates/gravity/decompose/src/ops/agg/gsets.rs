@@ -1047,7 +1047,7 @@ impl<'p> RollupOrder<'p> {
         let mcx = b.alloc.ok_or(Refusal::shape(k, id, "grouping sets: no node allocator (decompose_in)"))?;
         let oom = |_| Refusal::shape(k, id, "grouping sets: out of memory building the rollup order");
         // a phase id / rolled flag: fixed by the grouping sets and chain, which the front key holds (`Derived::Fixed`)
-        let int4 = |v: i32| Node::mk_const(mcx, types_core::INT4OID, -1, 0, 4, datum::Datum::from_i32(v), false, true).inspect(|n| crate::bake::derived_note(n.as_raw().as_ptr() as usize, crate::bake::Derived::Fixed));
+        let int4 = |v: i32| crate::bake::fixed_int4(mcx, v);
         let mut l = a.plan.targetlist.clone_in(mcx).map_err(oom)?;
         // D2001: a deferred column is a NULL of its type here (the read-back evaluates it), its leaves after the keys
         for (i, d) in self.deferred.iter().enumerate() {
@@ -1277,7 +1277,7 @@ pub(super) fn arm_node<'p>(mcx: mcx::Mcx<'p>, facts: &dyn crate::catalog::Facts,
             mask = (mask << 1) | i64::from(!grouped.contains(&(c as i16)));
         }
         // fixed by the GroupingFunc's columns and the arm's set, which the front key holds (`Derived::Fixed`)
-        return Node::mk_const(mcx, types_core::INT4OID, -1, 0, 4, datum::Datum::from_i32(mask as i32), false, true).inspect(|n| crate::bake::derived_note(n.as_raw().as_ptr() as usize, crate::bake::Derived::Fixed)).map(Some);
+        return crate::bake::fixed_int4(mcx, mask as i32).map(Some);
     }
     nodes_core::expression_tree_mutator_dyn(mcx, x, &mut |y| arm_node(mcx, facts, y, grouped, all, fresh))
 }

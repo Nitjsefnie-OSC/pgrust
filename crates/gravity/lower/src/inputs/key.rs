@@ -171,6 +171,9 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
                 } else {
                     c.constvalue.as_u64().hash(h);
                 }
+            } else if c.location == gravity_abi::limits::FIXED_CONST {
+                // the program holds its value (gravity_expr `Imm`), not a word: one more field than any other literal's
+                (gravity_abi::limits::FIXED_CONST, c.constvalue.as_u64()).hash(h);
             }
         }
         NodeTag::T_Param => {

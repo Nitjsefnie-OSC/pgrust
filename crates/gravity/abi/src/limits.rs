@@ -153,6 +153,11 @@ pub const PAR_MERGE_MIN_RECORDS: usize = 32 << 10;
 /// enough parts for every claim thread at the floor, each a few L2-sized slices of records. CHOSEN, not measured.
 pub const PAR_MERGE_PART_RECORDS: usize = 8 << 10;
 
+/// The `location` of a non-null by-value Const that decompose built from the plan's shape alone (a grouping set's tag, its
+/// mask): its value is in the program's key (lower key.rs) and in the code (gravity_expr's `Imm`), never a word bound per
+/// execution. PostgreSQL's own are -1 (unknown) or an offset in the query's text.
+pub const FIXED_CONST: i32 = -2;
+
 /// D4620: the most grouping sets one node folds from a finer set's records (decompose ops/agg/gsets_tag.rs `cascade`:
 /// each is a group, a pipeline and a breaker slot of its own), and so the most cascaded sets' regions a cascade base's
 /// emit gathers after its own (kernels table/emit.rs `extra_regions`, an array of this many). A format bound with no

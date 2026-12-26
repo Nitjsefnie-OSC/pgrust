@@ -13,6 +13,7 @@
 //! Declined (the arm form serves, `fires` names why) where a set's semantics would not survive the shared key: see
 //! `decline`.
 use super::*;
+use crate::bake::fixed_int4;
 use types_nodes::primnodes::{CaseExpr, CaseWhen, FuncExpr, OpExpr};
 
 /// The empty set `()` named more than once (each needs its own sentinel row, `sentinel`), or with an aggregate calling a
@@ -489,10 +490,6 @@ fn key_semantics(a: &Agg<'_>, c: i16) -> (u32, u32) {
     (0, 0)
 }
 
-fn int4<'p>(mcx: mcx::Mcx<'p>, v: i32) -> types_error::PgResult<Node<'p>> {
-    Node::mk_const(mcx, types_core::INT4OID, -1, 0, 4, datum::Datum::from_i32(v), false, true).inspect(|c| crate::bake::derived_note(c.as_raw().as_ptr() as usize, crate::bake::Derived::Fixed))
-}
-
 /// A typed NULL of `e`'s type.
 fn null_of<'p>(b: &Builder<'p, '_>, e: Node<'p>) -> types_error::PgResult<Node<'p>> {
     let mcx = b.alloc.expect("checked by `decline`");
@@ -542,7 +539,7 @@ fn fan_out<'p>(b: &Builder<'p, '_>, mut open: Open<'p>, cols: &'p NodeList<'p>, 
         crate::ops::project(&mut open, Node::mk_list(mcx, l)?.as_list().expect("a list node"));
         pass.lappend(mcx, Node::mk_target_entry(mcx, Node::mk_var(mcx, OUTER_VAR, at.live_at(), types_core::BOOLOID, -1, 0, 0)?, at.live_at(), None, false)?)?;
     }
-    let call = Node::mk(mcx, FuncExpr { funcid: crate::catalog::srf::F_GENERATE_SERIES_INT4_INT4, funcresulttype: types_core::INT4OID, funcretset: true, args: NodeList::make2(mcx, int4(mcx, lo as i32)?, int4(mcx, hi as i32)?)?, location: -1, ..Default::default() })?;
+    let call = Node::mk(mcx, FuncExpr { funcid: crate::catalog::srf::F_GENERATE_SERIES_INT4_INT4, funcresulttype: types_core::INT4OID, funcretset: true, args: NodeList::make2(mcx, fixed_int4(mcx, lo as i32)?, fixed_int4(mcx, hi as i32)?)?, location: -1, ..Default::default() })?;
     let mut l = pass;
     l.lappend(mcx, Node::mk_target_entry(mcx, call, at.tag_at, None, false)?)?;
     let tlist = Node::mk_list(mcx, l)?.as_list().expect("a list node");
@@ -564,7 +561,7 @@ fn refan<'p>(mcx: mcx::Mcx<'p>, arena: gravity_program::ArenaRef, open: &mut Ope
         Op::Srf(d) => (d.place, d.tlist, d.functions[0].args.nth(0), d.functions[0].kind),
         _ => return Ok(false),
     };
-    let call = Node::mk(mcx, FuncExpr { funcid: crate::catalog::srf::F_GENERATE_SERIES_INT4_INT4, funcresulttype: types_core::INT4OID, funcretset: true, args: NodeList::make2(mcx, lo, int4(mcx, hi as i32)?)?, location: -1, ..Default::default() })?;
+    let call = Node::mk(mcx, FuncExpr { funcid: crate::catalog::srf::F_GENERATE_SERIES_INT4_INT4, funcresulttype: types_core::INT4OID, funcretset: true, args: NodeList::make2(mcx, lo, fixed_int4(mcx, hi as i32)?)?, location: -1, ..Default::default() })?;
     let mut l = NodeList::with_capacity(mcx, old.iter().count())?;
     for e in old.iter() {
         match e.as_target_entry().filter(|te| te.resno == at.tag_at) {
@@ -695,17 +692,17 @@ impl<'p> NoOids<'p> {
     const OIDS: types_nodes::list::OidList<'p> = types_nodes::list::OidList::nil();
 }
 
-/// `tag = i` (int4eq), its constant fixed by the plan's sets (`Derived::Fixed`, `int4`).
+/// `tag = i` (int4eq), its constant fixed by the plan's sets (`fixed_int4`).
 fn tag_is<'p>(mcx: mcx::Mcx<'p>, tag: Node<'p>, i: usize) -> types_error::PgResult<Node<'p>> {
-    int4_op(mcx, INT4_EQ, types_core::BOOLOID, tag, int4(mcx, i as i32)?)
+    int4_op(mcx, INT4_EQ, types_core::BOOLOID, tag, fixed_int4(mcx, i as i32)?)
 }
 
 /// `(mask >> tag) & 1 <> 0`: whether the tag, under 32, is one of the mask's bits (the sign a shift brings in lies
 /// above the bit read).
 fn tag_in<'p>(mcx: mcx::Mcx<'p>, tag: Node<'p>, mask: u32) -> types_error::PgResult<Node<'p>> {
-    let shifted = int4_op(mcx, INT4_SHR, types_core::INT4OID, int4(mcx, mask as i32)?, tag)?;
-    let bit = int4_op(mcx, INT4_AND, types_core::INT4OID, shifted, int4(mcx, 1)?)?;
-    int4_op(mcx, INT4_NE, types_core::BOOLOID, bit, int4(mcx, 0)?)
+    let shifted = int4_op(mcx, INT4_SHR, types_core::INT4OID, fixed_int4(mcx, mask as i32)?, tag)?;
+    let bit = int4_op(mcx, INT4_AND, types_core::INT4OID, shifted, fixed_int4(mcx, 1)?)?;
+    int4_op(mcx, INT4_NE, types_core::BOOLOID, bit, fixed_int4(mcx, 0)?)
 }
 
 fn int4_op<'p>(mcx: mcx::Mcx<'p>, (opno, opfuncid): Int4Op, opresulttype: u32, a: Node<'p>, b: Node<'p>) -> types_error::PgResult<Node<'p>> {

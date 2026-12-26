@@ -454,6 +454,9 @@ impl<'b, 'mcx> Builder<'b, 'mcx> {
             Kind::Var => var::compile(self, n.as_var().unwrap()),
             Kind::Const => {
                 let c = n.as_const().unwrap();
+                if c.location == gravity_abi::limits::FIXED_CONST && c.constbyval && !c.constisnull {
+                    return Ok(self.push(ExprNode::Imm(misc::Imm { value: konst::word_canon(c.consttype, c.constvalue).as_i64(), typ: c.consttype })));
+                }
                 let value = if c.constisnull { NullableDatum::null() } else { NullableDatum::value(c.constvalue) };
                 Ok(self.push(ExprNode::Const(ConstNode::new(value, c.consttype, c.constlen as i16, c.constbyval))))
             }

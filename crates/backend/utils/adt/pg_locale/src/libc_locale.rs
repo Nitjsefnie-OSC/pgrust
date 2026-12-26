@@ -51,10 +51,14 @@ extern "C" {
 // locale_t stored as usize so PgLocale entries stay Copy + Sync ('static
 // cache entries); 0 encodes C's NULL ("C"/"POSIX", never passed to libc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LibcLocale(usize);
+pub struct LibcLocale(usize, Option<&'static crate::first_level::Weights>);
 
 impl LibcLocale {
-    pub const NONE: LibcLocale = LibcLocale(0);
+    pub const NONE: LibcLocale = LibcLocale(0, None);
+
+    fn new(loc: locale_t) -> LibcLocale {
+        LibcLocale(loc as usize, crate::first_level::of(loc))
+    }
 
     /// The handle's address: a locale_t is never freed once built, so the address names one locale for the process.
     pub(crate) fn id(self) -> usize {
@@ -156,7 +160,7 @@ pub(crate) fn make_libc_collator(collate: &str, ctype: &str) -> PgResult<LibcLoc
         }
         let loc = newlocale(crate::lc::LC_COLLATE_MASK | crate::lc::LC_CTYPE_MASK, collate, core::ptr::null_mut())
             .ok_or_else(|| report_newlocale_failure(collate))?;
-        return Ok(LibcLocale(loc as usize));
+        return Ok(LibcLocale::new(loc));
     }
 
     let loc1 = if !is_c_or_posix(collate) {
@@ -168,7 +172,7 @@ pub(crate) fn make_libc_collator(collate: &str, ctype: &str) -> PgResult<LibcLoc
 
     if !is_c_or_posix(ctype) {
         match newlocale(crate::lc::LC_CTYPE_MASK, ctype, loc1.unwrap_or(core::ptr::null_mut())) {
-            Some(loc) => Ok(LibcLocale(loc as usize)),
+            Some(loc) => Ok(LibcLocale::new(loc)),
             None => {
                 let err = report_newlocale_failure(ctype);
                 if let Some(l1) = loc1 {
@@ -180,7 +184,7 @@ pub(crate) fn make_libc_collator(collate: &str, ctype: &str) -> PgResult<LibcLoc
             }
         }
     } else {
-        Ok(loc1.map_or(LibcLocale::NONE, |l| LibcLocale(l as usize)))
+        Ok(loc1.map_or(LibcLocale::NONE, LibcLocale::new))
     }
 }
 
@@ -199,13 +203,23 @@ pub(crate) fn strncoll_buf_admission(len1: usize, len2: usize) -> ::types_error:
 }
 
 pub(crate) fn strcoll_libc(arg1: &[u8], arg2: &[u8], lt: LibcLocale) -> i32 {
-    assert_eq!(arg1.last(), Some(&0));
-    assert_eq!(arg2.last(), Some(&0));
+    let ([text1 @ .., 0], [text2 @ .., 0]) = (arg1, arg2) else { panic!("pg_locale: strcoll of a text without its end") };
+    if let Some(told) = lt.1.and_then(|first| crate::first_level::compare(text1, text2, first)) {
+        return told;
+    }
     // SAFETY: both slices contain a terminating NUL and lt is a live locale.
     unsafe { strcoll_l(arg1.as_ptr().cast(), arg2.as_ptr().cast(), lt.get()) }
 }
 
+#[cfg(test)]
+pub(crate) fn strcoll_l_for_tests(a: &[u8], b: &[u8], loc: locale_t) -> i32 {
+    strcoll_libc(a, b, LibcLocale(loc as usize, None))
+}
+
 pub(crate) fn strncoll_libc(arg1: &[u8], arg2: &[u8], lt: LibcLocale) -> PgResult<i32> {
+    if let Some(told) = lt.1.and_then(|first| crate::first_level::compare(arg1, arg2, first)) {
+        return Ok(told);
+    }
     COLL_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();

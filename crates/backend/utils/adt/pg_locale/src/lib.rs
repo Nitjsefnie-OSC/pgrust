@@ -18,6 +18,7 @@ use types_error::{PgError, PgResult, ERRCODE_WRONG_OBJECT_TYPE, ErrorLocation, W
 
 mod builtin_case;
 mod chklocale;
+mod first_level;
 mod icu;
 mod lc;
 mod locale_time;

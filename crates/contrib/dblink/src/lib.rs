@@ -458,8 +458,7 @@ fn fc_dblink_record(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRes
         with_target(&mut target, |c| c.drain(), || ())?;
         let errmsg = target_error_message(&mut target)?;
         res_error(&errmsg, conname.as_deref(), &res, fail, "while executing query")?;
-        // fail=false: return the (empty) result the sink already holds.
-        Ok(sink.finish(unsafe { &mut *fcinfo_ptr }))
+        Ok(sink.finish_empty(unsafe { &mut *fcinfo_ptr }))
     } else if res.status == ExecStatus::CommandOk {
         sink.finish_command_status(unsafe { &mut *fcinfo_ptr }, &res.cmd_tag)
     } else {

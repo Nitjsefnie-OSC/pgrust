@@ -218,6 +218,14 @@ impl<'m, 'f> TupleSink<'m, 'f> {
         }
     }
 
+    /// The remote failed and the caller goes on: return no rows, also not those that came before the error.
+    pub fn finish_empty(mut self, fcinfo: &mut Fcinfo) -> Datum {
+        if let Some(srf) = &mut self.srf {
+            srf.restart_store();
+        }
+        self.finish(fcinfo)
+    }
+
     pub fn finish(self, fcinfo: &mut Fcinfo) -> Datum {
         restore_local_gucs(self.guc_nestlevel);
         match self.srf {

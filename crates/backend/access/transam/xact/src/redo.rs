@@ -395,7 +395,8 @@ fn xact_redo_commit(
     }
 
     if xlogutils::standby_state() == STANDBY_DISABLED {
-        transam_seams::transaction_id_commit_tree::call(xid, &parsed.subxacts)?;
+        // The LSN makes a write of the clog page move minRecoveryPoint past this record first.
+        transam_seams::transaction_id_async_commit_tree::call(xid, &parsed.subxacts, lsn)?;
     } else {
         procarray_seams::record_known_assigned_transaction_ids::call(max_xid)?;
 

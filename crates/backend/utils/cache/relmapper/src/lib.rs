@@ -839,6 +839,8 @@ pub fn relmap_redo(record: &mut XLogReaderState) -> PgResult<()> {
     let ctx = mcx::MemoryContext::new("relmap_redo");
     let dbpath = relpath_seams::get_database_path::call(ctx.mcx(), dbid, tsid)?;
 
+    // The new map may name files whose contents are valid only once this record is replayed: minRecoveryPoint first.
+    transam_xlog_seams::xlog_flush::call(record.EndRecPtr)?;
     lock_map(lwlock::LW_EXCLUSIVE)?;
     let res = write_relmap_file(&mut newmap, false, true, false, dbid, tsid, &dbpath);
     unlock_map()?;

@@ -471,6 +471,8 @@ pub fn CheckPointTwoPhase(redo_horizon: XLogRecPtr) -> PgResult<()> {
                 && !unsafe { g.ondisk.get() }
                 && unsafe { g.prepare_end_lsn.get() } <= redo_horizon
             {
+                // In recovery minRecoveryPoint must cover the PREPARE before its file is on disk.
+                transam_xlog::XLogFlush(unsafe { g.prepare_end_lsn.get() })?;
                 let buf = xlog_read_twophase_data(unsafe { g.prepare_start_lsn.get() })?;
                 files::recreate_two_phase_file(unsafe { g.xid.get() }, &buf)?;
                 unsafe { g.ondisk.set(true) };

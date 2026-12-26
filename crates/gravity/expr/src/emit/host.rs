@@ -280,8 +280,8 @@ gravity_abi::host! {
     pub unsafe fn text_cat(a: u64, b: u64, region: u64, out: u64) -> u64 {
         let (Some(a), Some(b)) = (payload(a as *const u8), payload(b as *const u8)) else { return STATUS_NULL as u64 };
         let Some(p) = new_text(region, a.len() + b.len(), out) else { return STATUS_NULL as u64 };
-        core::ptr::copy_nonoverlapping(a.as_ptr(), p, a.len());
-        core::ptr::copy_nonoverlapping(b.as_ptr(), p.add(a.len()), b.len());
+        mcx::copy_short(a.as_ptr(), p, a.len());
+        mcx::copy_short(b.as_ptr(), p.add(a.len()), b.len());
         STATUS_OK as u64
     }
 }
@@ -296,7 +296,7 @@ gravity_abi::host! {
             return STATUS_NULL as u64;
         }
         let Some(p) = new_text(region, tail.len(), out) else { return STATUS_NULL as u64 };
-        core::ptr::copy_nonoverlapping(tail.as_ptr(), p, tail.len());
+        mcx::copy_short(tail.as_ptr(), p, tail.len());
         STATUS_OK as u64
     }
 }
@@ -318,7 +318,7 @@ unsafe fn int_text(v: i64, region: u64, out: u64) -> u64 {
     let mut buf = [0u8; 24];
     let n = numutils::pg_lltoa(v, &mut buf);
     let Some(p) = new_text(region, n, out) else { return STATUS_NULL as u64 };
-    core::ptr::copy_nonoverlapping(buf.as_ptr(), p, n);
+    mcx::copy_short(buf.as_ptr(), p, n);
     STATUS_OK as u64
 }
 
@@ -414,7 +414,7 @@ unsafe fn put_num(image: Option<adt_numeric::ShortImage>, region: u64, out: u64)
     let Some(image) = image else { return STATUS_NULL as u64 };
     let b = image.as_bytes();
     let Some(p) = (*(region as *mut Region)).reserve(b.len()) else { return STATUS_NULL as u64 };
-    core::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+    mcx::copy_short(b.as_ptr(), p, b.len());
     *(out as *mut i64) = p as i64;
     STATUS_OK as u64
 }

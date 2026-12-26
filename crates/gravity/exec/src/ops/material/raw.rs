@@ -425,7 +425,7 @@ impl SpoolRt {
         let Some(c) = self.copies.last_mut() else { return Err(bad("m8_spool_copy: no open chunk")) };
         let at = c.as_mut_ptr().add(self.used);
         if len > 0 {
-            core::ptr::copy_nonoverlapping(ptr, at, len);
+            mcx::copy_short(ptr, at, len);
         }
         self.used += n;
         Ok(at as i64)

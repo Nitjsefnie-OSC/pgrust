@@ -270,7 +270,7 @@ impl Store {
             _ => return execexpr::agg_datum_copy(self.copies.mcx(), d, typlen),
         };
         let dst = self.carve(size, self.nrows)?;
-        core::ptr::copy_nonoverlapping(p, dst, size);
+        mcx::copy_short(p, dst, size);
         Ok(Datum::from_u64(dst as u64))
     }
 }

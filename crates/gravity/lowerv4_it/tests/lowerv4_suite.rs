@@ -197,5 +197,7 @@ mod t_topn_dc04_group_top_region;
 mod t_window_dropped_row;
 #[path = "../../lowerv4/tests/poolcall_wide.rs"]
 mod t_poolcall_wide;
+#[path = "../../lowerv4/tests/window_unread_row.rs"]
+mod t_window_unread_row;
 #[path = "../../lowerv4/tests/window_running.rs"]
 mod t_window_running;

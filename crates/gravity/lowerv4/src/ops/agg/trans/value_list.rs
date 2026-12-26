@@ -126,7 +126,4 @@ impl FoldClass for ValueList {
     fn shares(&self, first: &AggDecl<'_>, other: &AggDecl<'_>) -> bool {
         listed(first) && listed(other)
     }
-
-    /// The first call's step fills the list.
-    fn count(&self, _b: &mut FunctionBuilder<'_>, _env: &mut Env, _a: &AggDecl<'_>, _acc: Acc<'_>, _args: &[CellRef<'_>]) {}
 }

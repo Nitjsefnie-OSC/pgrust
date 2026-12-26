@@ -620,6 +620,10 @@ impl<'g, 'p> GroupRec<'g, 'p> {
     /// avg sharing its sum's slot (`share`, D3224 A3) steps its count alone.
     pub fn step(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, a: &Agg<'p>, acc: AccAt<'_>) {
         let shared = self.share(a).is_some();
+        // the list's first call has evaluated the same FILTER and argument for this row, as PostgreSQL's one transition does
+        if shared && crate::ops::agg::trans::value_list::listed(&a.d) {
+            return;
+        }
         let acc = if shared { acc } else {
             let Some(acc) = crate::ops::agg::numeric::strategies::num_keyed::step(self, b, env, row, a, acc) else { return };
             acc

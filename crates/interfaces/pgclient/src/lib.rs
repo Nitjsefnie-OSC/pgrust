@@ -3187,7 +3187,7 @@ impl PgConn {
         if !self.conn_ok || (res.status == ExecStatus::Error && res.diag.is_none()) {
             return Ok(Err(format!("{host_identity}{}", res.err)));
         }
-        if res.status != ExecStatus::TuplesOk || res.rows.len() != 1 {
+        if res.status != ExecStatus::TuplesOk || res.rows.len() != 1 || res.nfields != 1 {
             return Ok(Ok(None));
         }
         let v = res.rows[0].first().and_then(|c| c.as_deref()).unwrap_or(b"");

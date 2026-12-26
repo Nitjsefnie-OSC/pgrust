@@ -118,6 +118,12 @@ impl Sketch {
         self.woken.notify_all();
     }
 
+    /// The word `note` writes for `h`, hinted ahead of it: a locked write lets no two misses overlap.
+    #[inline(always)]
+    fn hint(&self, h: u64) {
+        gravity_abi::breaker::prefetch_read(&raw const self.cells[cells(self.cells.len(), h).0] as *const u8);
+    }
+
     /// `h` noted; whether its key seems alone so far.
     #[inline(always)]
     fn note(&self, h: u64) -> bool {
@@ -426,13 +432,19 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             let noting = Noting(&sketch);
             self.hi = to;
             let (mut rows, mut out) = (0, 0);
+            let mut hashes = [0u64; PAGE_ROWS];
             let mut part = sketch.keeps().then(|| Noted { from, hashes: Vec::new(), ends: Vec::with_capacity(CHUNK as usize) }); // alloc: Exec
             for blk in from..to {
                 let (buf, nvis) = self.note_page(blk as BlockNumber, recipe.rows.want, snapshot)?;
                 l.deform(&raw::pinned_page(buf), blk as BlockNumber, &self.vis[..nvis])?;
                 // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
-                for r in 0..nvis {
+                for (r, x) in hashes[..nvis].iter_mut().enumerate() {
                     let Some(h) = l.hash(keys, r) else { return Ok(None) };
+                    sketch.hint(h);
+                    *x = h;
+                }
+                // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
+                for (r, &h) in hashes[..nvis].iter().enumerate() {
                     let wanted = l.wanted(r);
                     out += (sketch.note(h) & wanted) as u64;
                     if let Some(p) = part.as_mut() {

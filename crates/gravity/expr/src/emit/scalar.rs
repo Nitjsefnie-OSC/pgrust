@@ -1252,7 +1252,7 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         let out = self.b.stack_addr(out);
         let count = self.b.iconst(Type::I64, elems.len() as i64);
         let quiet = HostFlags { may_error: false, pure: false, touches_memory: true, worker: false, state: StateMask::NONE };
-        let h = self.b.declare_host_once("gravity_expr::text_in", &[Type::I64, Type::Ptr, Type::I64, Type::Ptr], Some(Type::I64), host::text_in as *const () as usize, quiet);
+        let h = self.b.declare_host_once("gravity_expr::text_in", &[Type::I64, Type::Ptr, Type::I64, Type::Ptr], Some(Type::I64), gravity_abi::host_words!(host::text_in(scalar, list, count, out)), quiet);
         let status = self.b.call_host(h, &[scalar.value, list, count, out], Some(Type::I64)).unwrap();
         let hit = self.b.icmp(IntCond::Eq, status, z);
         let mut value = self.b.load(Type::I64, out, 0);

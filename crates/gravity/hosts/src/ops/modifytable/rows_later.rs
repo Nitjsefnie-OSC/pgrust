@@ -138,7 +138,7 @@ mod tests {
     /// A value is fresh once while its slot keeps it; a forgotten one is fresh again (one more check, never one less).
     #[test]
     fn a_value_asks_for_its_check_once() {
-        let mut seen = vec![None; SEEN];
+        let mut seen = vec![None; SEEN]; // alloc: Cold
         assert_eq!((0..100).filter(|&v| fresh(&mut seen, v)).count(), 100);
         assert!(!fresh(&mut seen, 99) && fresh(&mut seen, u64::MAX) && !fresh(&mut seen, u64::MAX));
         let many: Vec<u64> = (0..100_000).collect();

@@ -6224,7 +6224,7 @@ mod num_add_tests {
             s
         };
         let sides = |s: &NumDyn| {
-            let mut out = Vec::new();
+            let mut out = Vec::new(); // alloc: Cold
             // SAFETY: every node made here lives on
             let all: Result<(), ()> = unsafe { s.each_side(&mut |p| Ok(out.push((*p).raw[0]))) };
             all.unwrap();
@@ -6234,14 +6234,14 @@ mod num_add_tests {
         let mut a = of(-5, 2, &[1, 2, 3]);
         a.merge(&of(7, 9, &[]));
         a.merge(&of(1, 0, &[4, 5]));
-        assert_eq!((a.sum(), a.dscale(), a.n, sides(&a)), (3, 9, 3, vec![1, 2, 3, 4, 5]));
+        assert_eq!((a.sum(), a.dscale(), a.n, sides(&a)), (3, 9, 3, vec![1, 2, 3, 4, 5])); // alloc: Cold
         let mut b = NumDyn::default();
         b.merge(&a);
-        assert_eq!((b.sum(), b.n, sides(&b)), (3, 3, vec![1, 2, 3, 4, 5]), "an empty state takes the chain");
+        assert_eq!((b.sum(), b.n, sides(&b)), (3, 3, vec![1, 2, 3, 4, 5]), "an empty state takes the chain"); // alloc: Cold
         let big = (1i128 << 126) - 1;
         let mut c = of(big, 0, &[]);
         c.merge(&of(8, 0, &[]));
-        assert_eq!((c.sum(), sides(&c)), (big, vec![8]), "past the range: the source's sum aside");
+        assert_eq!((c.sum(), sides(&c)), (big, vec![8]), "past the range: the source's sum aside"); // alloc: Cold
         let mut d = of(4, 0, &[]);
         d.add_special(2);
         c.merge(&d);
@@ -6268,7 +6268,7 @@ mod num_add_tests {
             (seed % n as u64) as usize
         };
         let read = |s: &NumDyn| {
-            let mut out = Vec::new();
+            let mut out = Vec::new(); // alloc: Cold
             // SAFETY: every node made here lives on
             let all: Result<(), ()> = unsafe { s.each_side(&mut |p| Ok(out.push((*p).raw[0]))) };
             all.unwrap();
@@ -6298,7 +6298,7 @@ mod num_add_tests {
                     order.truncate(sources.len() / 2);
                 }
                 // partial states first, then one of them all
-                let mut states = std::vec![NumDyn::default(); 1 + next(3)];
+                let mut states = std::vec![NumDyn::default(); 1 + next(3)]; // alloc: Cold
                 for &i in &order {
                     let k = next(states.len());
                     states[k].merge(&sources[i]);

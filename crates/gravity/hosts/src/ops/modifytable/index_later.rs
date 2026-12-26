@@ -182,7 +182,7 @@ mod tests {
     /// lands in its own entry alone, beside its row and its NULL bits.
     #[test]
     fn an_entry_waits_for_its_place() {
-        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX), (!SIGN, 0)], floats: Vec::new(), odd: false, words: Vec::new(), unique: true, waiting: 0 };
+        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX), (!SIGN, 0)], floats: Vec::new(), odd: false, words: Vec::new(), unique: true, waiting: 0 }; // alloc: Cold
         let (at, null) = (|b, o| ItemPointerData::new(b, o), [false, true]);
         assert!(!l.push(&[Datum::from_i32(-1), Datum::from_i32(5)], &[false; 2], Some(&at(7, 3))));
         assert!(!l.push(&[Datum::from_i32(4), Datum::null()], &null, None));
@@ -201,7 +201,7 @@ mod tests {
     /// -0 and 0, and NaNs of any bits, are one key: they lie side by side, the earlier row first.
     #[test]
     fn equal_floats_of_other_bits_sort_together() {
-        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX)], floats: vec![8], odd: false, words: Vec::new(), unique: true, waiting: 0 };
+        let mut l = Later { heap: 1, index: 2, columns: vec![(SIGN, u64::MAX)], floats: vec![8], odd: false, words: Vec::new(), unique: true, waiting: 0 }; // alloc: Cold
         let mut rows = |v: &[f64]| {
             v.iter().for_each(|&f| assert!(!l.push(&[Datum::from_f64(f)], &[false], Some(&ItemPointerData::new(1, 1)))));
             let odd = core::mem::take(&mut l.odd);
@@ -210,7 +210,7 @@ mod tests {
             l.words.clear();
             (odd, order)
         };
-        assert_eq!(rows(&[2.0, 0.0, 1.0]), (false, vec![1, 2, 0]));
+        assert_eq!(rows(&[2.0, 0.0, 1.0]), (false, vec![1, 2, 0])); // alloc: Cold
         let (odd, order) = rows(&[0.0, f64::NAN, 1.0, -0.0, -f64::NAN, 0.0]);
         assert!(odd && order.windows(3).any(|w| w == [0, 3, 5]) && order.windows(2).any(|w| w == [1, 4]), "{order:?}");
     }

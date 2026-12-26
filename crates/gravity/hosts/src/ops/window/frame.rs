@@ -553,7 +553,7 @@ mod tests {
         // varlenas as the bytes in memory: 4-byte headers (length << 2), a short one (length << 1 | 1), a compressed one
         let long = |b: &[u8]| [&(((b.len() + 4) as u32) << 2).to_le_bytes()[..], b].concat();
         let (a, b, c) = (long(b"model-one"), long(b"model-one"), long(b"model-two"));
-        let mut short = vec![((10 << 1) | 1) as u8];
+        let mut short = vec![((10 << 1) | 1) as u8]; // alloc: Cold
         short.extend(b"model-one");
         let mut packed = a.clone();
         packed[0] |= 2;

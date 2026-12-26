@@ -320,7 +320,7 @@ mod tests {
                 })
                 .collect();
             let (base, rb) = (rows.as_ptr() as *const u8, 8 * WORDS);
-            let mut got = vec![0u32; n];
+            let mut got = vec![0u32; n]; // alloc: Cold
             assert!(unsafe { order_span(&rc, base, rb, &mut got) });
             let mut want: Vec<u32> = (0..n as u32).collect();
             want.sort_by(|&x, &y| unsafe { rc.cmp(base.add(x as usize * rb), base.add(y as usize * rb)) });
@@ -343,7 +343,7 @@ mod tests {
         for (round, n) in [2usize, 5, 40, 255, 300, 5000, 40_000].into_iter().cycle().take(42).enumerate() {
             let desc = round % 2 == 1;
             let rc = RowCmp::fixed(2, SortSpec::pack(&[(Some((32, 127)), desc), (None, false)]).unwrap());
-            let heads: [Vec<u8>; 4] = [Vec::new(), b"toolu_01".to_vec(), b"toolu_01-and-a-long-beginning-all-share".to_vec(), vec![b'x'; 3 + rnd(60) as usize]];
+            let heads: [Vec<u8>; 4] = [Vec::new(), b"toolu_01".to_vec(), b"toolu_01-and-a-long-beginning-all-share".to_vec(), vec![b'x'; 3 + rnd(60) as usize]]; // alloc: Cold
             let texts: Vec<Option<Vec<u8>>> = (0..n)
                 .map(|_| {
                     let mut t = heads[rnd(4) as usize].clone();
@@ -352,14 +352,14 @@ mod tests {
                     (rnd(20) != 0).then_some(t)
                 })
                 .collect();
-            let mut rows = vec![0u64; n * WORDS];
+            let mut rows = vec![0u64; n * WORDS]; // alloc: Cold
             for (i, t) in texts.iter().enumerate() {
                 let (at, r) = (rows.len(), WORDS * i);
                 let Some(t) = t else {
                     (rows[r], rows[r + 2], rows[r + 3]) = (2, 1, rnd(3));
                     continue;
                 };
-                let mut image = vec![0u8; 4];
+                let mut image = vec![0u8; 4]; // alloc: Cold
                 image.extend(t);
                 let mut word = [0u8; 8];
                 word[..t.len().min(8)].copy_from_slice(&t[..t.len().min(8)]);
@@ -370,7 +370,7 @@ mod tests {
                 rows.extend(image.chunks(8).map(|c| u64::from_ne_bytes(c.try_into().unwrap())));
             }
             let (base, rb) = (rows.as_ptr() as *const u8, 8 * WORDS);
-            let mut got = vec![0u32; n];
+            let mut got = vec![0u32; n]; // alloc: Cold
             assert!(unsafe { order_span(&rc, base, rb, &mut got) });
             let mut want: Vec<u32> = (0..n as u32).collect();
             want.sort_by(|&x, &y| {
@@ -399,7 +399,7 @@ mod tests {
             let tbl = [40, 4, 1 | VAR_TBL, 0, spec as u32, (spec >> 32) as u32, 1, 0, 0, 32, 0, KFLAG_HASHED, 0, 0];
             let rc = unsafe { RowCmp::of(tbl.as_ptr()) };
             for n in [3usize, 60, 3000] {
-                let mut rows = vec![0u64; 5 * n];
+                let mut rows = vec![0u64; 5 * n]; // alloc: Cold
                 for i in 0..n {
                     let (t, at) = (texts[i * 5 % 7], rows.len());
                     let word = (i * 5 % 7 % 3) as u64;
@@ -408,7 +408,7 @@ mod tests {
                     image.resize(image.len().next_multiple_of(8), 0);
                     rows.extend(image.chunks(8).map(|c| u64::from_ne_bytes(c.try_into().unwrap())));
                 }
-                let mut got = vec![0u32; n];
+                let mut got = vec![0u32; n]; // alloc: Cold
                 assert!(unsafe { order_span(&rc, rows.as_ptr() as *const u8, 40, &mut got) });
                 let key = |i: u32| (i as usize * 5 % 7 % 3, texts[i as usize * 5 % 7]);
                 let mut want: Vec<u32> = (0..n as u32).collect();
@@ -446,7 +446,7 @@ mod tests {
                         (key & (u128::MAX >> (128 - bits))) << INDEX | i as u128
                     })
                     .collect();
-                let (mut want, mut b) = (a.clone(), vec![0u128; spare(n)]);
+                let (mut want, mut b) = (a.clone(), vec![0u128; spare(n)]); // alloc: Cold
                 want.sort();
                 assert_eq!(order_words(&mut a, &mut b, bits, &mut Poll::new(&never)), Ok(()));
                 assert!(a == want, "{n} words of kind {kind}");
@@ -459,7 +459,7 @@ mod tests {
     fn a_pending_abort_stops_the_packed_order() {
         let rows: Vec<[u64; 2]> = (0..10_000u64).map(|i| [1, i.wrapping_mul(0x9e37_79b9) % 977]).collect();
         let rc = RowCmp::fixed(1, SortSpec(0));
-        let (yes, mut a, mut b) = (|| true, (0..rows.len()).map(unordered).collect::<Vec<_>>(), vec![0u128; rows.len()]);
+        let (yes, mut a, mut b) = (|| true, (0..rows.len()).map(unordered).collect::<Vec<_>>(), vec![0u128; rows.len()]); // alloc: Cold
         assert_eq!(unsafe { pack_order(&rc, rows.as_ptr() as *const u8, 16, &mut a, &mut b, &mut Poll::new(&yes)) }, Err(Stopped));
     }
 }

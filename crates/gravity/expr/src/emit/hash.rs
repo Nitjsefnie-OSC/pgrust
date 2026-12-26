@@ -158,12 +158,11 @@ fn top(b: &mut FunctionBuilder<'_>, x: Value, n: Bits) -> Value {
             b.int_bin(IntBinOp::Ushr, x, s)
         }
         Bits::Dyn(n) => {
-            let sixty_four = k(b, 64);
-            let s = b.int_bin(IntBinOp::Sub, sixty_four, n);
-            let r = b.int_bin(IntBinOp::Ushr, x, s);
-            let zero = k(b, 0);
-            let none = b.icmp(IntCond::Eq, n, zero);
-            b.select(none, zero, r)
+            // one of the bits first: `n` 0 leaves 63 for the second shift, and nothing of `x`
+            let (one, sixty_three) = (k(b, 1), k(b, 63));
+            let half = b.int_bin(IntBinOp::Ushr, x, one);
+            let s = b.int_bin(IntBinOp::Sub, sixty_three, n);
+            b.int_bin(IntBinOp::Ushr, half, s)
         }
     }
 }

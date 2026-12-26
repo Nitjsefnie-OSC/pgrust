@@ -205,12 +205,13 @@ mod tests {
             };
             let (form, dir, slots) = (b.load_zext(Type::I8, r, FORM as i32), at(&mut b, DIR), at(&mut b, SLOTS));
             let (bits, lo, hi) = (b.load_zext(Type::I32, r, BITS as i32), b.load(Type::I64, r, LO as i32), b.load(Type::I64, r, HI as i32));
+            let shift = gravity_expr::emit::hash::emit_home_shift(&mut b, bits);
             let d = b.int_bin(IntBinOp::Sub, hi, lo);
             let span = b.int_bin(IntBinOp::Add, d, env.one);
             let (ri, hdr) = (b.conv(ConvOp::PtrToInt, Type::I64, r), b.iconst(Type::I64, HDR as i64));
             let (recs, n) = (b.int_bin(IntBinOp::Add, ri, hdr), b.load(Type::I64, r, N as i32));
             let planes = Some(crate::ops::hashjoin::strategies::dense_bits::planes(&mut b, dir, slots, &sh));
-            let hv = Hv { form, dir, bits, lo, span, slots, recs, base: ri, n, planes };
+            let hv = Hv { form, dir, bits, shift, lo, span, slots, recs, base: ri, n, planes };
             let h = super::first_unique(&mut b, &env, &hv, k, &sh, 1);
             let (l_hit, l_miss) = (b.create_block(&[]), b.create_block(&[]));
             let hit = b.icmp(IntCond::Ne, h.p, env.zero);

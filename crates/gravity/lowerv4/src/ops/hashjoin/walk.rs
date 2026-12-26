@@ -4,7 +4,7 @@
 //! single-row body (V4R-27), D688's re-entry test and a record's address. Moved out of join/probe_inner.rs, which keeps
 //! the step (`make`, `make_swapped`, `Probe` and its `StepMech`). Declared in registry/m1.d (M1's tree: the helpers it
 //! reads are M1's). Owner M7-PROBE (files-extra). Budget 240 lines.
-use gravity_expr::emit::hash::{emit_home, emit_key_hash, Bits};
+use gravity_expr::emit::hash::{emit_home_at, emit_key_hash, Bits};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
 use mcx::{CollectIn, GrowIn, PgVec};
@@ -25,6 +25,8 @@ pub(crate) struct Hv {
     pub form: Value,
     pub dir: Value,
     pub bits: Value,
+    /// What takes a hash to its head (`emit_home_shift` of `bits`): the HASH form's alone, whose directory has at least one bit.
+    pub shift: Value,
     pub lo: Value,
     pub span: Value,
     pub slots: Value,
@@ -88,23 +90,17 @@ impl Probe<'_> {
         }
     }
 
-    /// The first record (`I64`, 0: none) of directory head word `head` for key hash `h`: the head's index, its bloom tags
-    /// tested when the build lays them.
+    /// The first record (`I64`, 0: none) of directory head word `head` for key hash `h`: the head's index, or where the
+    /// build lays them the hash's bloom tag, which only a record sets (an empty head has none).
     pub(crate) fn head_first(&self, b: &mut FunctionBuilder<'_>, env: &Env, hv: &Hv, h: Value, head: Value) -> Value {
         let idx = b.iconst(Type::I64, IDX as i64);
         let i1 = b.int_bin(IntBinOp::And, head, idx);
-        let none = b.icmp(IntCond::Eq, i1, env.zero);
-        let none = match self.sh.allow & A_TAGS {
-            0 => none,
-            _ => {
-                let ok = crate::ops::hashjoin::strategies::bloomtag::admits(b, head, h);
-                let t = b.bconst(true);
-                let miss = b.int_bin(IntBinOp::Xor, ok, t);
-                b.int_bin(IntBinOp::Or, none, miss)
-            }
+        let some = match self.sh.allow & A_TAGS {
+            0 => b.icmp(IntCond::Ne, i1, env.zero),
+            _ => crate::ops::hashjoin::strategies::bloomtag::admits(b, head, h),
         };
         let p = rec_at(b, env, hv, i1, self.sh.rec.get());
-        b.select(none, env.zero, p)
+        b.select(some, p, env.zero)
     }
 
     /// The joined row: the probe row's cells, then each payload column's record cell (`Env::inner` maps INNER_VAR to them),
@@ -348,7 +344,7 @@ pub(crate) fn later_set(b: &mut FunctionBuilder<'_>, env: &Env) -> Option<Value>
 
 /// The address of key hash `h`'s KeyHash directory head.
 pub(crate) fn head_at(b: &mut FunctionBuilder<'_>, hv: &Hv, h: Value) -> Value {
-    let s = emit_home(b, h, Bits::Dyn(hv.bits), Bits::Const(0));
+    let s = emit_home_at(b, h, hv.shift, Bits::Const(0));
     b.ptr_add(hv.dir, s, 8, 0)
 }
 

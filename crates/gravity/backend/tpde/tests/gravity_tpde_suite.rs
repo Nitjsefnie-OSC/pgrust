@@ -15,6 +15,8 @@
 mod t_anchor_loop;
 #[path = "asm_debug.rs"]
 mod t_asm_debug;
+#[path = "bit_ops.rs"]
+mod t_bit_ops;
 #[path = "coalesce.rs"]
 mod t_coalesce;
 #[path = "coldcall.rs"]

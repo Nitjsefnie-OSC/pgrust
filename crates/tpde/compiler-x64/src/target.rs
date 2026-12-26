@@ -386,7 +386,7 @@ impl<A: CompilerAdaptor, F: X64Frontend<A>> CompilerTarget<A, 2> for CompilerX64
         offset: i32,
         size: u32,
     ) -> PgResult<()> {
-        emission::spill_reg(machine, reg, offset, size)
+        emission::keep_flags(machine, None, || emission::spill_reg(machine, reg, offset, size))
     }
     fn load_from_stack<'m, M: TargetMachine<'m, A, 2, Target = Self>>(
         machine: &M,
@@ -394,7 +394,7 @@ impl<A: CompilerAdaptor, F: X64Frontend<A>> CompilerTarget<A, 2> for CompilerX64
         offset: i32,
         size: u32,
     ) -> PgResult<()> {
-        emission::load_from_stack(machine, reg, offset, size, false)
+        emission::keep_flags(machine, Some(reg), || emission::load_from_stack(machine, reg, offset, size, false))
     }
     fn mov<'m, M: TargetMachine<'m, A, 2, Target = Self>>(
         machine: &M,
@@ -402,7 +402,7 @@ impl<A: CompilerAdaptor, F: X64Frontend<A>> CompilerTarget<A, 2> for CompilerX64
         source: Reg,
         size: u32,
     ) -> PgResult<()> {
-        emission::mov(machine, destination, source, size)
+        emission::keep_flags(machine, Some(destination), || emission::mov(machine, destination, source, size))
     }
     fn materialize_constant<'m, M: TargetMachine<'m, A, 2, Target = Self>>(
         machine: &M,
@@ -411,7 +411,9 @@ impl<A: CompilerAdaptor, F: X64Frontend<A>> CompilerTarget<A, 2> for CompilerX64
         size: u32,
         reg: Reg,
     ) -> PgResult<()> {
-        emission::materialize_constant(machine, words, bank, size, reg)
+        let make = || emission::materialize_constant(machine, words, bank, size, reg);
+        // a zero is an `xor`, a vector's constant may be anything
+        if bank.id() == 0 && words.first().is_some_and(|&w| w != 0) { emission::keep_flags(machine, Some(reg), make) } else { make() }
     }
     fn generate_raw_intext<'m, M: TargetMachine<'m, A, 2, Target = Self>>(
         machine: &M,

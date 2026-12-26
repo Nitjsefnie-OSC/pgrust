@@ -293,12 +293,23 @@ where
     }
 }
 
+/// `op` has just written `reg`: whether its flags spare a `test` (`emission::note_flags`).
+fn logic_flags<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, op: IntBinOp, reg: Reg)
+where
+    M::Target: X64CompilerState,
+{
+    if matches!(op, IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) {
+        emission::note_flags(machine, reg);
+    }
+}
+
 /// `cmp a, k`; `zero_only`: the flags are asked for equality alone, so a register against 0 is a `test`.
 fn cmp_imm_at<'m, 'p, M: TargetMachine<'m, A<'p>, 2>>(machine: &M, a: At, k: i32, zero_only: bool) -> PgResult<()>
 where
     M::Target: X64CompilerState,
 {
     match a {
+        At::Reg(a) if k == 0 && zero_only && emission::flags_hold(machine, a) => Ok(()),
         At::Reg(a) if k == 0 && zero_only => insn!(machine, fe64_TEST64rr, gp(a), gp(a)),
         At::Reg(a) => insn!(machine, fe64_CMP64ri, gp(a), k),
         At::Frame(a) => insn!(machine, fe64_CMP64mi, a, k),
@@ -638,6 +649,7 @@ where
                         IntBinOp::Rotl => insn!(m, fe64_ROL64ri, d, k as i8)?,
                         _ => unreachable!(),
                     }
+                    logic_flags(m, bop, rd);
                     canon(m, rd, cty)
                 })?;
                 return Ok(true);
@@ -1053,8 +1065,7 @@ where
             }
             insn!(machine, fe64_CMP64rr, gp(ra), gp(t))?;
         }
-        (None, None) if f.imm == 0 && matches!(f.icond, Some(IntCond::Eq | IntCond::Ne)) => insn!(machine, fe64_TEST64rr, gp(ra), gp(ra))?,
-        (None, None) => insn!(machine, fe64_CMP64ri, gp(ra), f.imm as i32)?,
+        (None, None) => cmp_imm_at(machine, At::Reg(ra), f.imm as i32, matches!(f.icond, Some(IntCond::Eq | IntCond::Ne)))?,
         (None, Some(rb)) => insn!(machine, fe64_CMP64rr, gp(ra), gp(rb))?,
     }
     Ok([Some(match f.icond.expect("a select's compare is an integer or a float one") {
@@ -1168,6 +1179,7 @@ where
                     IntBinOp::Or => insn!(mc, fe64_OR64rm, d, m)?,
                     _ => insn!(mc, fe64_XOR64rm, d, m)?,
                 }
+                logic_flags(mc, op, rd);
                 if ty == Type::Bool { Ok(()) } else { canon(mc, rd, cty) }
             });
         }
@@ -1190,6 +1202,7 @@ where
                     _ => insn!(m, fe64_XOR64rr, d, s),
                 }
             })?;
+            logic_flags(m, op, rd);
             // Bool operands are 0/1, so and/or/xor results already are.
             if ty == Type::Bool { Ok(()) } else { canon(m, rd, cty) }
         }),

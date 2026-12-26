@@ -46,6 +46,43 @@ where
     machine.with_target(|target| target.x64().cpu_feats & features == features)
 }
 
+/// An `and`, `or` or `xor` of 64 bits has just written `reg`: the flags are what `test reg, reg` would make them.
+pub fn note_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M, reg: Reg)
+where
+    M::Target: X64CompilerState,
+{
+    let at = machine.with_output(|output| output.offset());
+    machine.with_target(|target| target.x64_mut().flags = Some((reg, machine.current_block(), at)));
+}
+
+/// `test reg, reg` would change nothing. The block is asked for as well: a label may stand at the same offset.
+pub fn flags_hold<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M, reg: Reg) -> bool
+where
+    M::Target: X64CompilerState,
+{
+    let at = machine.with_output(|output| output.offset());
+    machine.with_target(|target| target.x64().flags) == Some((reg, machine.current_block(), at))
+}
+
+/// Runs `emit`, a move that leaves the flags alone and writes `dst` (none: memory): what `note_flags` said goes on holding
+/// for another register.
+pub(crate) fn keep_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M, dst: Option<Reg>, emit: impl FnOnce() -> PgResult<()>) -> PgResult<()>
+where
+    M::Target: X64CompilerState,
+{
+    let before = machine.with_output(|output| output.offset());
+    emit()?;
+    let after = machine.with_output(|output| output.offset());
+    machine.with_target(|target| {
+        if let Some((reg, _, at)) = &mut target.x64_mut().flags {
+            if *at == before && Some(*reg) != dst {
+                *at = after;
+            }
+        }
+    });
+    Ok(())
+}
+
 fn may_clobber_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M) -> bool
 where
     M::Target: X64CompilerState,

@@ -344,10 +344,7 @@ pub fn TimestampTimestampTzRequiresRewrite() -> bool {
 /// The session zone's constant UTC offset in seconds (east positive) when
 /// it has one (`pg_get_timezone_offset`); None for DST-varying zones.
 pub fn session_fixed_offset() -> Option<i64> {
-    tz::with_session_timezone(|zone| {
-        let mut offset: i64 = 0;
-        tz::pg_get_timezone_offset(zone?, &mut offset).then_some(offset)
-    })
+    localtime::globals::session_timezone_offset()
 }
 
 pub fn session_offset_at(ts: Timestamp) -> Option<i64> {

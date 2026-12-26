@@ -678,7 +678,11 @@ pub fn blocks_on_base_pages() -> bool {
 /// Whether the range at `a`, given back by remap, is advised huge again.
 #[cfg(target_os = "linux")]
 pub(crate) fn huge_again(a: usize) -> bool {
-    !(BASE_BLOCKS.load(Relaxed) && reserve::zones().pool.has(a))
+    let z = reserve::zones();
+    if z.lazy.has(a) {
+        return span::lazy_info(a).is_none_or(|i| span::region_huge(i.tag));
+    }
+    !(BASE_BLOCKS.load(Relaxed) && z.pool.has(a))
 }
 
 /// `pagegive::give_back` over dead whole pages of a live block from either allocator: named the pool's when the pool owns

@@ -653,6 +653,13 @@ fn lazy_slot(a: usize) -> u32 {
     if l_state(w) == TAIL { i - l_n(w) } else { i }
 }
 
+/// Whether the regions of `tag` are advised huge: a program arena reserves 1 GiB and touches some 260 KiB of it, which
+/// would hold 2 MiB in every session.
+#[inline]
+pub(crate) fn region_huge(tag: Tag) -> bool {
+    tag != Tag::PROGRAM
+}
+
 pub(crate) fn lazy_info(a: usize) -> Option<crate::RunInfo> {
     let h = lazy_slot(a);
     let w = slot(h).word.load(Acquire);
@@ -857,6 +864,9 @@ fn lazy_span_locked(n: u32, bytes: usize, hint: Hint, trim: bool) -> Option<(Spa
             stats::claim(-(c as isize));
             return None;
         }
+        if region_huge(hint.tag) != region_huge(l_tag(w)) {
+            os::advise_huge(base, len as usize * SUPER, region_huge(hint.tag));
+        }
         mark_lazy(h, len, len, LIVE, class, hint.tag);
         stats::LAZY_WARM.fetch_sub(c as isize, Relaxed);
         stats::in_use(hint.tag, c as isize);
@@ -869,7 +879,7 @@ fn lazy_span_locked(n: u32, bytes: usize, hint: Hint, trim: bool) -> Option<(Spa
     let h = find_va(n + f).or_else(|| find_va_dropping_warm(n + f))?;
     let base = slot_addr(h);
     // SAFETY: free lazy-zone address space, PROT_NONE until now (the fence slot past it stays so).
-    if !unsafe { os::open(base, n as usize * SUPER, true, c"pgrust:pool") } {
+    if !unsafe { os::open(base, n as usize * SUPER, region_huge(hint.tag), c"pgrust:pool") } {
         drop_va(h, n);
         return None;
     }
@@ -935,7 +945,7 @@ fn lazy_grow_locked(s: &mut Span, h: u32, n: u32, want: u32) -> bool {
     let w = slot(h).word.load(Relaxed);
     if free_after {
         // SAFETY: free lazy-zone address space after our own span.
-        if !unsafe { os::open(slot_addr(end), (want - n) as usize * SUPER, true, c"pgrust:pool") } {
+        if !unsafe { os::open(slot_addr(end), (want - n) as usize * SUPER, region_huge(s.tag), c"pgrust:pool") } {
             return false;
         }
         if end + (want - n) > b {
@@ -952,7 +962,7 @@ fn lazy_grow_locked(s: &mut Span, h: u32, n: u32, want: u32) -> bool {
     let Some(to) = find_va(want + f) else { return false };
     let dst = slot_addr(to);
     // SAFETY: free lazy-zone address space past where the span lands. The tail first: a refusal never moves the span.
-    if w & GUARDED != 0 || !unsafe { os::open(dst + n as usize * SUPER, (want - n) as usize * SUPER, true, c"pgrust:pool") } {
+    if w & GUARDED != 0 || !unsafe { os::open(dst + n as usize * SUPER, (want - n) as usize * SUPER, region_huge(s.tag), c"pgrust:pool") } {
         drop_va(to, want);
         return false;
     }

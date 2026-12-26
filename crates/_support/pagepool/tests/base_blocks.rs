@@ -45,4 +45,20 @@ fn base_blocks() {
     assert!(!thp || flag(r, "hg"), "a region past pool_lazy_min");
     // SAFETY: ours, freed once.
     unsafe { give(core::ptr::NonNull::new(r as *mut u8).unwrap(), large) };
+    let base = |s: &Span| s.as_ptr() as usize;
+    let regions = |tag| span(1 << 30, Hint::new(Class::Session, tag)).expect("a region");
+    let arena = regions(Tag::PROGRAM);
+    assert!(flag(base(&arena), "nh"), "a program arena, of which a session touches the start alone");
+    let at = base(&arena);
+    // SAFETY: ours, given once each.
+    unsafe { give_span(arena) };
+    let region = regions(Tag::REGION);
+    assert_eq!(base(&region), at, "the warm region is taken again");
+    assert!(!thp || flag(at, "hg"), "by an owner that fills it");
+    // SAFETY: as above.
+    unsafe { give_span(region) };
+    let arena = regions(Tag::PROGRAM);
+    assert!(base(&arena) == at && flag(at, "nh"), "and by an arena once more");
+    // SAFETY: as above.
+    unsafe { give_span(arena) };
 }

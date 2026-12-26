@@ -42,6 +42,8 @@ pub(crate) unsafe fn reserve(_len: usize, _align: usize) -> Option<usize> {
     None
 }
 
+pub(crate) fn advise_huge(_at: usize, _len: usize, _huge: bool) {}
+
 pub(crate) unsafe fn open(_at: usize, _len: usize, _huge: bool, _name: &CStr) -> bool {
     false
 }

@@ -222,7 +222,7 @@ pub(crate) unsafe fn open(at: usize, len: usize, huge: bool, name: &CStr) -> boo
 }
 
 #[cfg(target_os = "linux")]
-fn advise_huge(at: usize, len: usize, huge: bool) {
+pub(crate) fn advise_huge(at: usize, len: usize, huge: bool) {
     let advice = if huge { libc::MADV_HUGEPAGE } else { libc::MADV_NOHUGEPAGE };
     // SAFETY: advice only, over our own mapping; a refusal leaves base pages.
     unsafe { libc::madvise(at as *mut c_void, len, advice) };
@@ -230,7 +230,7 @@ fn advise_huge(at: usize, len: usize, huge: bool) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn advise_huge(_at: usize, _len: usize, _huge: bool) {}
+pub(crate) fn advise_huge(_at: usize, _len: usize, _huge: bool) {}
 
 #[cfg(target_os = "linux")]
 fn set_name(at: usize, len: usize, name: &CStr) {

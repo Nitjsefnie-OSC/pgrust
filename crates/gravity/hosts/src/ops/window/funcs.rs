@@ -95,8 +95,7 @@ impl Rt {
     /// `m10_win_reads(h, j, f)` (D2246): what PG's ExecWindowAgg reads at stored row `j`, the next row: `READS_RUN` when
     /// its functions are evaluated (run mode, or the first row of a partition, which leaves a pass-through mode), with
     /// `READS_FIRST` when function `f - 1` (`f` 0: none) reads its first-call argument there: the row begins a partition,
-    /// or the function is an ntile whose every earlier call in the partition found its buckets NULL (window_ntile returns
-    /// NULL without setting its context, so the next row reads them again); 0 for the row just answered and once done.
+    /// or the function is an ntile not called in it yet; 0 for the row just answered and once done.
     /// The step evaluates a `step_arg` cell only where its function reads it, as PG evaluates the argument at
     /// WinGetFuncArgCurrent.
     pub(crate) fn reads(&mut self, j: u64, f: u64) -> PgResult<i64> {
@@ -439,6 +438,8 @@ impl Rt {
             let total = self.part_rows()?;
             let nb = self.arg_current(i, 0)?;
             if nb.isnull {
+                // The partition's answer: a later row's buckets are not asked.
+                self.fns.local[i].ntile = -1;
                 return Ok(NullableDatum::null());
             }
             let nb = nb.value.as_i32();
@@ -457,6 +458,9 @@ impl Rt {
             }
         }
         let l = &mut self.fns.local[i];
+        if l.ntile == -1 {
+            return Ok(NullableDatum::null());
+        }
         l.rows_per_bucket += 1;
         if l.boundary < l.rows_per_bucket {
             if l.remainder != 0 && l.ntile as i64 == l.remainder {

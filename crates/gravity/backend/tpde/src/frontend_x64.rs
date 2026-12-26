@@ -28,7 +28,7 @@ use tpde_compiler::{
 use tpde_compiler_x64::{
     calls,
     emission::{self, gp, xmm},
-    emit, encoding_error, regs, Jump, X64CompilerState, X64Frontend, CPU_BMI2, CPU_POPCNT, CPU_SSE4_1, CPU_SSE4_2,
+    emit, encoding_error, regs, Jump, X64CompilerState, X64Frontend, CPU_BMI1, CPU_BMI2, CPU_LZCNT, CPU_POPCNT, CPU_SSE4_1, CPU_SSE4_2,
 };
 use tpde_core::{
     compiler::{ValRefSpecial, ValueParts},
@@ -1436,9 +1436,13 @@ where
 {
     let w = bits(ty);
     let popcnt = has_feat(machine, CPU_POPCNT);
+    let (lzcnt, tzcnt) = (has_feat(machine, CPU_LZCNT), has_feat(machine, CPU_BMI1));
     unary(machine, a, result, |m, rd, rn| {
         let d = gp(rd);
         match op {
+            // both answer the width for zero
+            IntUnOp::Clz if w == 64 && lzcnt => insn!(m, fe64_LZCNT64rr, d, gp(rn)),
+            IntUnOp::Ctz if w == 64 && tzcnt => insn!(m, fe64_TZCNT64rr, d, gp(rn)),
             IntUnOp::Neg => {
                 mov_gp(m, rd, rn)?;
                 insn!(m, fe64_NEG64r, d)?;

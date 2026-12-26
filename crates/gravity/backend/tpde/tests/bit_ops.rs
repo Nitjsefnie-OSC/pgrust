@@ -1,5 +1,5 @@
 //! Bit work of x86-64 programs in few instructions: a variable shift needs no `cl` (BMI2), one bit of a word is a flag
-//! as it stands, and a mask of a masked or widened value is one mask.
+//! as it stands, a mask of a masked or widened value is one mask, and zeros are counted by `lzcnt` and `tzcnt`.
 #![cfg(target_arch = "x86_64")]
 
 use gravity_ir::text::parse_program;
@@ -93,4 +93,15 @@ fn a_constant_goes_to_a_values_place_in_the_frame_at_once() {
     assert_eq!(got, (0..n).map(|i| k(i) * (i + 1)).sum::<i64>());
     // `mov qword [rbp + d], imm32`
     assert!(code.windows(3).any(|w| w == [0x48, 0xc7, 0x85] || w == [0x48, 0xc7, 0x45]), "{code:x?}");
+}
+
+#[test]
+fn zeros_at_either_end_are_counted_by_one_instruction() {
+    for x in [0i64, 1, -1, 0x0010_0000, i64::MIN, 0x00ff_0000_0000_0000] {
+        for (op, want, has) in [("clz", x.leading_zeros(), std::is_x86_feature_detected!("lzcnt")), ("ctz", x.trailing_zeros(), std::is_x86_feature_detected!("bmi1"))] {
+            let (got, code) = run(&format!("(x (load i64 p 0)) (r ({op} x)) (return r)"), &[x]);
+            assert_eq!(got, want as i64, "{op} {x:#x}");
+            assert!(!has || !code.windows(2).any(|w| w[0] == 0x0f && w[1] == 0x45), "a conditional move: {code:x?}");
+        }
+    }
 }

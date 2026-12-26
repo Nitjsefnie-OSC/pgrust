@@ -145,8 +145,8 @@ fn at_first<'mcx>(mcx: mcx::Mcx<'mcx>, e: Node<'mcx>) -> PgResult<Option<(bool, 
 }
 
 /// The selectivity of `w.c IS DISTINCT FROM w.first` over the subquery `rel`, planned already: `first` holds one value in a
-/// partition's first row, of which there are as many as groups of the partition's key, and the other in the rest; `c` is
-/// taken as independent of it. PostgreSQL knows nothing of a computed output and says a half.
+/// partition's first row, of which there are as many as groups of the partition's key, and the other in the rest.
+/// PostgreSQL knows nothing of a computed output and says a half.
 pub(crate) fn estimate(run: &mut PlannerRun<'_>, rel: types_pathnodes::RelId) -> PgResult<()> {
     let mcx = run.mcx;
     let relid = run.root.rel(rel).relid as i32;
@@ -197,7 +197,15 @@ fn differ<'mcx>(run: &mut PlannerRun<'mcx>, mcx: mcx::Mcx<'mcx>, a: i16, b: i16)
     let holds = crate::clausesel::clause_selectivity_node(run, was, 0, types_pathnodes::JOIN_INNER, None)?.clamp(0.0, 1.0);
     let same = if first { holds } else { 1.0 - holds };
     let firsts = first_share(same, groups, most, rows);
-    Ok(Some((same * (1.0 - firsts) + firsts * (1.0 - same)).clamp(0.0, 1.0)))
+    Ok(Some(differing(same, firsts)))
+}
+
+/// The share of rows whose column, holding the first rows' value in `same` of them, differs from the truth, `firsts`. An
+/// earlier answer to the same question differs in little more than the two shares do, an unrelated column in as many as
+/// chance gives: the middle is wrong by a factor of two at most where chance rules.
+fn differing(same: f64, firsts: f64) -> f64 {
+    let chance = same * (1.0 - firsts) + firsts * (1.0 - same);
+    (((same - firsts).abs() + chance) / 2.0).clamp(0.0, 1.0)
 }
 
 /// The share of first rows among `rows`. The groups of several columns are known within bounds only: `estimate_num_groups` caps
@@ -210,6 +218,14 @@ fn first_share(same: f64, groups: f64, most: f64, rows: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_column_differs_between_an_earlier_answer_and_chance() {
+        let d = super::differing;
+        assert_eq!(d(0.5, 0.5), 0.25);
+        assert_eq!(d(1.0, 0.25), 0.75, "a column of one value: the rows that are not first");
+        assert!((d(0.97, 0.97) - 0.0291).abs() < 1e-9);
+    }
+
     #[test]
     fn the_first_rows_share_stays_within_what_the_keys_allow() {
         let f = super::first_share;

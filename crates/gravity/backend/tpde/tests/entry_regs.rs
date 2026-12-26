@@ -1,7 +1,7 @@
 //! Values that stay in registers (x86-64): what every edge into a block leaves alike is kept behind the merge
 //! (`tpde_compiler`'s `entry_regs`), an eviction takes a value the block does not read (`reads_ahead`), and an operand that
 //! lies in the frame is read there where nothing reads it again (`in_frame`). Phis handed from block to block share a
-//! frame slot (`FnView::pick_phi_slots`).
+//! frame slot (`FnView::pick_phi_slots`), and a value made for one of them is stored there (`FnView::pick_source_slots`).
 #![cfg(target_arch = "x86_64")]
 
 use gravity_ir::text::parse_program;
@@ -111,4 +111,41 @@ fn a_state_handed_from_loop_to_loop_keeps_its_slots() {
     // changed value, not the thirteen others
     let stored = events(&s, 4, |b| b.is_some_and(|b| b != 0), want);
     assert!(stored <= 4, "{stored}");
+}
+
+/// Thirty-two values, twice the registers, are made in each of two blocks for the parameters of the next one: a value
+/// evicted on the way is stored in its parameter's place, not in one of its own and moved from there.
+#[test]
+fn a_value_made_for_a_phi_is_stored_in_its_slot() {
+    const N: usize = 32;
+    let each = |f: &dyn Fn(usize) -> String| (0..N).map(f).collect::<String>();
+    let sum = |r: &str, x: &str, w: &str| each(&|k| format!("({r}{k} (iadd {} {x}{k})) ", if k == 0 { w.into() } else { format!("{r}{}", k - 1) }));
+    let text = |body: &str| format!("(program (fn f ((p ptr) (q ptr)) (i64) (block entry ((p ptr) (q ptr)) (z (const i64 0)) (one (const i64 1)) (n (const i64 5)) {body}))\n");
+    let params = |x: &str| each(&|k| format!(" ({x}{k} i64)"));
+    let list = |x: &str| each(&|k| format!(" {x}{k}"));
+    let load = |x: &str| each(&|k| format!("({x}{k} (load i64 p {})) ", 8 * k));
+    let powers = (0..N as u32).map(|k| 3i64.pow(k)).sum::<i64>();
+    let way = |x: &str| format!("(block m{x} () {}(br j{}))", load(x), list(x));
+    let s = text(&format!("(h (load i64 p 0)) (c (icmp eq h one)) (condbr c (ma) (mb))) {} {} (block j ({}) {}(return r{}))", way("a"), way("b"), params("s"), sum("r", "s", "z"), N - 1));
+    // a parameter that lies in a register takes its value from the frame; there are some forty where no slot is shared
+    let loaded = events(&s, 3, |_| true, powers);
+    assert!(loaded <= 4, "{loaded}");
+    // a round's old state lies where the new one goes and is read behind it: by an instruction (`r` adds all of `s`), or by
+    // the edge alone (each odd parameter takes the old value whose place the even one before it has)
+    let make = each(&|k| format!("(v{k} (iadd s{k} one)) "));
+    let round = |first: bool, l: &dyn Fn(usize) -> String| {
+        let r = sum("r", "s", "w");
+        let body = if first { format!("{make}{r}") } else { format!("{r}{make}") };
+        text(&format!("{}(br l z z{})) (block l ((i i64) (w i64){}) (c (icmp slt i n)) (condbr c (m) (e))) (block m () {body}(i1 (iadd i one)) (br l i1 r{}{})) (block e () (return w))", load("e"), list("e"), params("s"), N - 1, each(l)))
+    };
+    events(&round(true, &|k| format!(" v{k}")), 3, |_| true, 5 * powers + N as i64 * 10);
+    let mut state: Vec<i64> = (0..N as u32).map(|k| 3i64.pow(k)).collect();
+    let mut want = 0;
+    for _ in 0..5 {
+        want += state.iter().sum::<i64>();
+        for k in (0..N).step_by(2) {
+            (state[k], state[k + 1]) = (state[k] + 1, state[k]);
+        }
+    }
+    events(&round(false, &|k| if k % 2 == 0 { format!(" v{k}") } else { format!(" s{}", k - 1) }), 3, |_| true, want);
 }

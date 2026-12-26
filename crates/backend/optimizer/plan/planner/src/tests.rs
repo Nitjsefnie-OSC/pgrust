@@ -3231,8 +3231,8 @@ mod join {
     fn a_refused_plan_is_planned_again() {
         use std::cell::Cell;
         // what the engine refuses on this thread (the seam is the process's, other tests' plannings pass): every merge
-        // join, then every plan
-        thread_local!(static REFUSES: Cell<(bool, bool)> = const { Cell::new((false, false)) });
+        // join, then nested loops too, then every plan
+        thread_local!(static REFUSES: Cell<u8> = const { Cell::new(0) });
         let _guc = crate::tests::GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cx = cx();
         let mcx = cx.mcx();
@@ -3256,10 +3256,10 @@ mod join {
         miscinit::SetUserIdAndSecContext(10, 0); // the bootstrap superuser, this thread's: the settings are changed as it
         gravity_entry_seams::note_replanned::set(|_| {});
         gravity_entry_seams::plan_refused::set(|p, _| {
-            let (merge, all) = REFUSES.get();
-            Ok(all || merge && p.planTree.unwrap().as_merge_join().is_some())
+            let (level, top) = (REFUSES.get(), p.planTree.unwrap());
+            Ok(level > 2 || level > 0 && top.as_merge_join().is_some() || level > 1 && top.as_nest_loop().is_some())
         });
-        REFUSES.set((true, false));
+        REFUSES.set(1);
         let plan = || {
             let q = leak_q(mcx, join_query_rels(mcx, JT3, JT4));
             planner_seams::planner::call(mcx, q, "SELECT * FROM jt3, jt4 WHERE jt3.a = jt4.a", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap()
@@ -3271,7 +3271,14 @@ mod join {
         let q = leak_q(mcx, super::setops::wrap_subquery(mcx, join_query_rels(mcx, JT3, JT4), "s"));
         let p = planner_seams::planner::call(mcx, q, "SELECT x FROM (SELECT * FROM jt3, jt4 WHERE jt3.a = jt4.a) s", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).unwrap().planTree.unwrap();
         assert!(p.as_hash_join().is_some(), "a subquery's plan is planned again too, not {:?}", p.node_tag());
-        REFUSES.set((true, true));
+        // the session has switched off the one join the engine takes
+        let hash = |v| guc::set_config_option("enable_hashjoin", Some(v), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SET, true, types_error::ERROR, false).unwrap();
+        REFUSES.set(2);
+        hash("off");
+        let p = plan();
+        hash("on");
+        assert!(p.as_hash_join().is_some(), "every method back on but the merge join, not {:?}", p.node_tag());
+        REFUSES.set(3);
         assert!(plan().as_merge_join().is_some(), "none admitted: the first plan");
     }
 

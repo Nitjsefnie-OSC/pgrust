@@ -26,6 +26,7 @@ const SETTINGS: &[(bool, &[(&str, &str)])] = &[
     (true, &[("enable_hashagg", "off")]),
     (true, &[("enable_material", "off"), ("enable_memoize", "off")]),
     (true, &[("enable_nestloop", "off")]),
+    (true, &[("enable_mergejoin", "off")]),
 ];
 
 /// The plan-method switches a `defaults` entry turns back on.

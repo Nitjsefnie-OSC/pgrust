@@ -5,7 +5,7 @@ use gravity_lowerv4_it as common;
 use gravity_program::protos::ProtoKind;
 
 /// The Cte proto's `arg` bit of a streamed sort's producer (inc_stream.rs `SORT_STREAM`).
-const SORT_STREAM: u64 = 1 << 34;
+const SORT_STREAM: u64 = 1 << 36;
 
 fn streams(text: &str) -> usize {
     let l = common::lower_fixture(text).expect("the fixture decomposes").unwrap_or_else(|e| panic!("refused: {e:?}"));
@@ -22,4 +22,12 @@ fn a_window_over_a_window_streams_its_second_sort() {
     let (head, tail) = text.rsplit_once(row_number).expect("two windows");
     assert_eq!(streams(&text.replacen(row_number, rank, 1)), 0, "the reader keeps a partition");
     assert_eq!(streams(&format!("{head}{rank}{tail}")), 0, "the producer keeps a partition");
+}
+
+/// The reader ends in a third sort, whose run took the number of the first one's while the stream still read it.
+#[test]
+fn a_streamed_sort_whose_reader_sorts_keeps_its_producers_run() {
+    let p = common::manifest_dir().join("tests/window/stream-sort.plan");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    assert_eq!(streams(&text), 1);
 }

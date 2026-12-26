@@ -612,6 +612,9 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
             if mechs.get(p).is_some_and(|m| crate::ops::ctescan::lower::plan_late(px, m.k) == crate::frame::px::Late::Ordered) {
                 crate::refuse!(node, Reason::Shape { why: crate::admit::refusal::ShapeWhy(crate::ops::ctescan::lower::LICENSED_LATE) });
             }
+            if px.protos[i].arg & crate::ops::sort::inc_stream::SORT_STREAM != 0 {
+                crate::refuse!(node, Reason::Bug { payload: "a streamed sort whose producer's run is filled again under its reader" });
+            }
             px.protos[i].arg &= !ahead_bit;
             continue;
         }

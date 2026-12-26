@@ -437,6 +437,11 @@ impl IncEnd {
                     self.put(b, env, false);
                     inc_stream::stopped(b, env, w);
                 }
+                // EXPLAIN ANALYZE counts the row when it is delivered again
+                if crate::frame::instr::bounded() {
+                    let back = b.iconst(Type::I64, -1);
+                    crate::frame::instr::count_all(b, env.ctx, back, env.mcx);
+                }
                 let st = b.iconst(Type::I64, gravity_abi::status::suspend(false));
                 env.stop(b, &row.carry, row.at, st);
             };

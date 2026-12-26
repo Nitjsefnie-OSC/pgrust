@@ -50,7 +50,7 @@ use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
 use gravity_program::cost::{INC_CURSOR_BATCH_FIRST as CURSOR_BATCH, INC_WINDOW_BATCH_MAX as BATCH_MAX};
-use gravity_program::protos::{Proto, ProtoKind};
+use gravity_program::protos::{Proto, ProtoKind, CTE_PRODUCERS_AHEAD};
 use gravity_program::{Parallel, Pipeline, Reason as Why};
 use mcx::{Mcx, PgBox};
 
@@ -67,8 +67,9 @@ use crate::graph::EndKind;
 use crate::ops::sort::lower::RunEmit;
 
 /// The Cte proto's `arg` bit naming a streamed incremental sort's producer (exec v4/m8_cte.rs reads only nest/cte.rs's
-/// DRAIN, bit 32; hashjoin/drain/spool_stream.rs's STREAM is bit 33).
-const SORT_STREAM: u64 = 1 << 34;
+/// DRAIN, bit 32; hashjoin/drain/spool_stream.rs's STREAM is bit 33, gravity_program's CTE_PRODUCERS_AHEAD and
+/// CTE_FILL_PARALLEL are 34 and 35).
+pub(crate) const SORT_STREAM: u64 = 1 << 36;
 
 /// NEW-50: the producer pipelines of `program`'s streamed Incremental Sorts (their run holds a prefix group at a time, not
 /// every row): exec's grant ask sizes their run from the planner's largest prefix group (inputs/knobs/grant.rs).
@@ -148,6 +149,10 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
         return None;
     }
     if r >= ps.len() || !matches!(ps[r].source, Source::Breaker { slot } if from_k(r, slot)) {
+        return None;
+    }
+    // `k` reads its own runs while `r` pulls it: none of their numbers is filled again by then (decompose breakers.rs `free_slot`)
+    if p.desc.consumes.iter().any(|&s| (k + 1..=r).any(|q| ps[q].desc.produces() == Some(s))) {
         return None;
     }
     let pull = match lock_bound(px, r) {
@@ -230,7 +235,7 @@ fn handle(px: &mut Px<'_, '_>, k: usize, r: usize) -> u16 {
         return p.words.base;
     }
     let h = px.proto_words(1);
-    px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).peer(r as u16).words(h, 1).arg(SORT_STREAM));
+    px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).peer(r as u16).words(h, 1).arg(SORT_STREAM | CTE_PRODUCERS_AHEAD)); // what fills the runs `k` reads runs ahead, in program order
     h
 }
 

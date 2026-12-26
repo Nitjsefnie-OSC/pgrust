@@ -23,6 +23,8 @@ mod t_agg_d1391_emit_numkey;
 mod t_agg_d1417_merge_counts;
 #[path = "../../lowerv4/tests/agg_d384_dup_keys.rs"]
 mod t_agg_d384_dup_keys;
+#[path = "../../lowerv4/tests/agg_having_counts.rs"]
+mod t_agg_having_counts;
 #[path = "../../lowerv4/tests/agg_m3_dense_range.rs"]
 mod t_agg_m3_dense_range;
 #[path = "../../lowerv4/tests/agg_v4r177_walk_skip.rs"]

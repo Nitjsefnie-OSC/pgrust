@@ -164,7 +164,8 @@ pub(crate) fn owner_floor<'p>(px: &mut Px<'_, 'p>, k: usize, rec: &GroupRec<'_, 
 }
 
 fn find<'p>(px: &mut Px<'_, 'p>, k: usize, rec: &GroupRec<'_, '_>) -> Option<(Floor, Node<'p>)> {
-    if !CrossPass::Admitted.on() {
+    // under EXPLAIN ANALYZE every group reaches the HAVING's filter, which counts the ones it removes
+    if !CrossPass::Admitted.on() || crate::frame::instr::on() {
         return None;
     }
     // D453: PG takes every group's finals before its HAVING, and runs the HAVING's quals in order: a final that can

@@ -198,7 +198,7 @@ fn fold_part(fns: &OwnerFns, pair: &RecordLayout, region: *mut u8, table_off: us
 fn own_by(d: &OwnerDesc, fns: &OwnerFns, rows: &[Row], pbits: u8, w: usize, bytes: usize, fill: Fill, through_fold: Option<usize>) -> (Vec<Vec<Group>>, Vec<i64>) {
     let (pair, acc) = (d.layout, d.acc);
     let p = fns.params.as_ptr();
-    assert!(bytes as u64 >= (fns.min_bytes)(p, w as u32), "the region holds one of the w owners' floor");
+    assert!(bytes as u64 >= (fns.min_bytes)(p, w as u32, u64::MAX), "the region holds one of the w owners' floor");
     let mut flushed: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
     let mut regions: Vec<Vec<u64>> = (0..w).map(|_| vec![0u64; bytes / 8]).collect();
     let mut opened = Vec::new();
@@ -336,7 +336,7 @@ fn d584_a_flushed_pair_path_reduce_resumes_as_the_pair_path_under_a_domain() {
     let dense = owner_fns_dense(&d, 3, Some((lo, lo + (1 << 22) - 1)));
     let pairs = owner_fns(&d, 3);
     let _ = span;
-    let bytes = (1usize << 20).max((dense.min_bytes)(dense.params.as_ptr(), 1) as usize);
+    let bytes = (1usize << 20).max((dense.min_bytes)(dense.params.as_ptr(), 1, u64::MAX) as usize);
     FLUSHES.store(0, Ordering::Relaxed);
     let (a, opened_a) = own(&d, &dense, &data, 3, 1, bytes, fill_none);
     assert!(FLUSHES.load(Ordering::Relaxed) > 0, "the round-2 pool filled");
@@ -357,13 +357,13 @@ fn d586_the_floor_region_lays_the_dense_area() {
         let d = desc(false, count);
         let dense = owner_fns_dense(&d, 3, Some((lo, lo + span as i64 - 1)));
         let pairs = owner_fns(&d, 3);
-        let floor = (dense.min_bytes)(dense.params.as_ptr(), 1) as usize;
+        let floor = (dense.min_bytes)(dense.params.as_ptr(), 1, u64::MAX) as usize;
         assert_ne!(fold_shape(&dense, floor), 0, "count {count}: the floor region lays the area");
         let (a, _) = own(&d, &dense, &data, 3, 1, floor, fill_none);
-        let (b, _) = own(&d, &pairs, &data, 3, 1, floor.max((pairs.min_bytes)(pairs.params.as_ptr(), 1) as usize), fill_none);
+        let (b, _) = own(&d, &pairs, &data, 3, 1, floor.max((pairs.min_bytes)(pairs.params.as_ptr(), 1, u64::MAX) as usize), fill_none);
         assert_eq!(a, b, "count {count}: the floor region's groups");
         let wide = owner_fns_dense(&d, 3, Some((0, (1 << 22) - 1)));
-        assert_eq!((wide.min_bytes)(wide.params.as_ptr(), 1), (pairs.min_bytes)(pairs.params.as_ptr(), 1), "count {count}: an area past the cap keeps the floor");
+        assert_eq!((wide.min_bytes)(wide.params.as_ptr(), 1, u64::MAX), (pairs.min_bytes)(pairs.params.as_ptr(), 1, u64::MAX), "count {count}: an area past the cap keeps the floor");
     }
 }
 
@@ -376,9 +376,9 @@ fn keyed28_the_floor_for_w_owners_holds_their_share_of_a_right_estimate() {
     let pair = pair_layout(false);
     let d = OwnerDesc::distinct(pair, OwnerDesc::accumulator_of(&pair, 1), 1, all.len() as u32, ORDER_NONE, 0, [(REP_NONE, 0); MAX_REPS]);
     let fns = owner_fns(&d, 3);
-    let one = (fns.min_bytes)(fns.params.as_ptr(), 1);
+    let one = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX);
     for w in [2usize, 4, 8] {
-        let floor = (fns.min_bytes)(fns.params.as_ptr(), w as u32);
+        let floor = (fns.min_bytes)(fns.params.as_ptr(), w as u32, u64::MAX);
         assert!(floor < one, "width {w}: {floor} under one owner's {one}");
         let (a, _) = own(&d, &fns, &data, 3, w, floor as usize, fill_none);
         let mut u: Vec<Group> = a.into_iter().flatten().collect();
@@ -675,7 +675,7 @@ struct Flagged {
 fn own_flagged(d: &OwnerDesc, fns: &OwnerFns, pairs: &[Flagged], pbits: u8, w: usize, bytes: usize) -> Vec<Vec<Group>> {
     let (pair, acc) = (d.layout, d.acc);
     let p = fns.params.as_ptr();
-    assert!(bytes as u64 >= (fns.min_bytes)(p, 1), "the region holds the floor");
+    assert!(bytes as u64 >= (fns.min_bytes)(p, 1, u64::MAX), "the region holds the floor");
     let mut regions: Vec<Vec<u64>> = (0..w).map(|_| vec![0u64; bytes / 8]).collect();
     for region in regions.iter_mut() {
         assert!(unsafe { (fns.open)(p, region.as_mut_ptr() as *mut u8, bytes) } >= 0, "the owner region opens");

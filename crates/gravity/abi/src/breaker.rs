@@ -4958,7 +4958,9 @@ pub struct OwnerFns {
     /// The least region ONE owner opens when `owners` owners share the partitions (1: one owner folds them all, the
     /// driver's `own_all`). Only a two-round form's floor reads it: its second round re-sinks the groups by their hash, so
     /// a planned-groups part is one owner's share (KEYED-28); every other form's floor is the same for any count.
-    pub min_bytes: fn(params: *const u64, owners: u32) -> u64,
+    /// `held`: the bytes of every record the owners fold (`u64::MAX`: not counted), the ceiling of a floor a group
+    /// estimate or the partition count gives; a form whose floor is its layout's alone does not read it.
+    pub min_bytes: fn(params: *const u64, owners: u32, held: u64) -> u64,
     pub open: unsafe fn(params: *const u64, owner: *mut u8, bytes: usize) -> i64,
     pub reduce: ReduceFn,
     /// After the owner's last round-1 partition: its round-2 buffers closed for the second round.

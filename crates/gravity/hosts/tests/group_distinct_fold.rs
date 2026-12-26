@@ -25,7 +25,7 @@ fn own(f: &DistinctFold, fns: &OwnerFns, pairs: &[Pair], pbits: u8, bytes: usize
     let mut buf = vec![0u64; (OWNED_HDR + bytes) / 8];
     let region = unsafe { (buf.as_mut_ptr() as *mut u8).add(OWNED_HDR) };
     let p = fns.params.as_ptr();
-    assert!(bytes as u64 >= (fns.min_bytes)(p, 1), "the region holds the face's floor");
+    assert!(bytes as u64 >= (fns.min_bytes)(p, 1, u64::MAX), "the region holds the face's floor");
     assert!(unsafe { (fns.open)(p, region, bytes) } >= 0, "the owner region opens");
     for part in 0..1u32 << pbits {
         let recs: Vec<&Pair> = pairs.iter().filter(|r| (partition_hash(&layout, &r.keys)).part(pbits as u32) == part).collect();
@@ -260,7 +260,7 @@ fn every_region_size_holds_a_pair_table_at_its_capacity() {
         for form in [FORM_PAIRS, FORM_SENTINEL] {
             let f = DistinctFold { pair: layout, words: 1, form, topk: 1, reps: [(REP_NONE, 0); MAX_REPS] };
             let fns = distinct_fold_fns(&f, 4);
-            let floor = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize;
+            let floor = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize;
             for bytes in [floor, floor + 8, floor + 1000, 40 << 10, 100 << 10, 1 << 20] {
                 let bytes = bytes & !7;
                 let mut buf = vec![0u64; bytes / 8];

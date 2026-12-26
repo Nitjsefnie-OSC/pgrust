@@ -289,14 +289,15 @@ pub trait Merge: Sync {
         None
     }
 
-    /// Phase 2 owned per partition (partitioned-record.md §3.2): `Some(pbits)`, and no leader fold follows.
-    fn owned_partitions(&self, _partials: &[Partial<'_>], _owner_bytes: u32) -> Option<u8> {
+    /// Phase 2 owned per partition (partitioned-record.md §3.2): `Some(pbits)`, and no leader fold follows. `held`: the
+    /// bytes of every record the owners fold, the spilled ones too.
+    fn owned_partitions(&self, _partials: &[Partial<'_>], _held: u64, _owner_bytes: u32) -> Option<u8> {
         None
     }
 
     /// D2724: the least region ONE owner opens (its form's `OwnerFns::min_bytes`); `None` without an owner form. Unlike
     /// `owned_partitions`, which admits a pool whose owners hold a one-round floor only together, each one under it.
-    fn owner_floor(&self) -> Option<u64> {
+    fn owner_floor(&self, _held: u64) -> Option<u64> {
         None
     }
 

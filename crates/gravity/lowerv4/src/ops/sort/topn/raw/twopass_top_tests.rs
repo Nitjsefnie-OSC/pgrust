@@ -95,7 +95,7 @@ fn check(c: &Case, nowners: usize, n: u32, desc: bool, nulls_first: bool) {
     // after: the export owners, each over its partitions (the image's route), a partition one reduce
     let spec = TopExportSpec { layout: l, count_slot: 0, img_words: c.img as u8, n, desc, nulls_first, nullable: c.nullable, ext: false, ext_nn: false, spread: false };
     let fns = owner_fns(&spec);
-    let ebytes = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize + 2 * (recs.len() + 1) * rec + (1 << 16);
+    let ebytes = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize + 2 * (recs.len() + 1) * rec + (1 << 16);
     let mut new = owned(nowners, ebytes);
     let o = unsafe { Owned::view(new.as_mut_ptr() as *const u8) };
     for j in 0..nowners {
@@ -182,7 +182,7 @@ fn ext_regions(l: &RecordLayout, keys: &[ExtKey], nowners: usize, spec: &TopExpo
         }
     }
     let fns = owner_fns(spec);
-    let ebytes = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize + 2 * (keys.len() + 1) * rec + (1 << 16);
+    let ebytes = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize + 2 * (keys.len() + 1) * rec + (1 << 16);
     let mut new = owned(nowners, ebytes);
     let o = unsafe { Owned::view(new.as_mut_ptr() as *const u8) };
     for j in 0..nowners {

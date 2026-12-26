@@ -411,7 +411,7 @@ pub(crate) unsafe fn owner_params(params: *const u64) -> Params {
     params_of(core::slice::from_raw_parts(params, NPARAMS))
 }
 
-pub(crate) fn owner_min(params: *const u64, _owners: u32) -> u64 {
+pub(crate) fn owner_min(params: *const u64, _owners: u32, held: u64) -> u64 {
     // SAFETY: `NPARAMS` plan words.
     let p = unsafe { owner_params(params) };
     let table = HASHAGG_HDR + 64 * REC;
@@ -419,7 +419,7 @@ pub(crate) fn owner_min(params: *const u64, _owners: u32) -> u64 {
         return (topk_table_off(p.n as usize) + table) as u64;
     }
     // the run area must hold this owner's share of the groups the partition count implies (a half of the region)
-    let est = (1u64 << p.bits) * (512 << 10) / REC as u64;
+    let est = ((1u64 << p.bits) * (512 << 10)).min(held) / REC as u64;
     RUN_OFF as u64 + (est * REC as u64).max(2 * table as u64)
 }
 

@@ -234,7 +234,7 @@ fn split(p: &Params, res_end: usize, bytes: usize) -> Option<(usize, usize)> {
     (pair_bytes >= floor && rest - pair_bytes >= acc_floor).then_some((res_end, res_end + (rest - pair_bytes)))
 }
 
-fn fold_min(params: *const u64, _owners: u32) -> u64 {
+fn fold_min(params: *const u64, _owners: u32, _held: u64) -> u64 {
     // SAFETY: `OWNER_PARAMS` words.
     let p = unsafe { params_of(params) };
     let pr = p.f.pair.size() as u64;

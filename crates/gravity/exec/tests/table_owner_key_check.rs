@@ -72,7 +72,7 @@ fn owner_flagged(width: u8, chains: &[Chain], groups: &[[u64; 3]], nulls: Option
     for g in groups {
         t.find_or_insert(&g[..layout.nkeys()]).expect("room").add_count(0, 1);
     }
-    let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize + 2 * limit as usize;
+    let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize + 2 * limit as usize;
     let mut obuf = vec![0u64; bytes.div_ceil(8)];
     let o = obuf.as_mut_ptr() as *mut u8;
     unsafe {
@@ -242,7 +242,7 @@ fn a_check_over_every_inline_key_and_a_long_chain() {
             let k: Vec<u64> = g.iter().map(|&v| v as u64).collect();
             t.find_or_insert(&k).expect("room").add_count(0, 1);
         }
-        let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize + 2 * limit as usize;
+        let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize + 2 * limit as usize;
         let mut obuf = vec![0u64; bytes.div_ceil(8)];
         let o = obuf.as_mut_ptr() as *mut u8;
         unsafe {

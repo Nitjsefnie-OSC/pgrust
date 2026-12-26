@@ -37,6 +37,11 @@ impl gravity_parallel::Plan for Keyed {
     }
 }
 
+/// The owner regions taken beside the leader region so far: the one owner's pins and the pooled owners' chunks.
+fn past_grant() -> (u64, u64) {
+    (OWN_PINNED.load(Ordering::Relaxed), gravity_driver::OWN_PAST_GRANT.load(Ordering::Relaxed))
+}
+
 fn declared(rows: u64, d: OwnerDesc) -> Program {
     let st = gravity_program::Arena::new(1 << 12);
     let sites = [SiteDesc::range_source(st.handle(), T_KV, &[1, 2])];
@@ -99,7 +104,7 @@ fn the_d193_group_by_at_w4_folds_its_one_owner_in_the_leader_region_in_every_for
         params[PARAM_TOPK_N] = topk as u64;
         let expect: Vec<Vec<u64>> = if topk > 0 { all.iter().take(topk as usize).cloned().collect() } else { all.clone() };
         table.fresh();
-        let (cut, pinned) = (OWN_CUT.load(Ordering::Relaxed), OWN_PINNED.load(Ordering::Relaxed));
+        let (cut, taken) = (OWN_CUT.load(Ordering::Relaxed), past_grant());
         let mut sink = LegSink::new(true);
         let rows = admitted(&program, Grant::of(8 << 20), 4, |lease| {
             let plan = Keyed { inner: FixturePlan::new(&program, &derive, 4, 7), merge: HashAggPartial::new(0, Some(gravity_exec::table::owner::bind(&d, &mut params.clone(), 3, None))) };
@@ -111,8 +116,9 @@ fn the_d193_group_by_at_w4_folds_its_one_owner_in_the_leader_region_in_every_for
         if order_slot == ORDER_KEY || topk > 0 {
             assert_eq!(sink.rows(), expect, "{form}: the emitted order");
         }
-        assert!(OWN_CUT.load(Ordering::Relaxed) > cut, "{form}: the leader folds its few records as the one owner, in the leader region");
-        assert_eq!(OWN_PINNED.load(Ordering::Relaxed), pinned, "{form}: nothing pinned");
+        // the owners of a form that keeps every group, sized by the counted records, may share the leader region instead
+        assert!(OWN_CUT.load(Ordering::Relaxed) > cut || topk == 0, "{form}: the leader folds its few records as the one owner, in the leader region");
+        assert_eq!(past_grant(), taken, "{form}: nothing taken past the leader region");
     }
 }
 
@@ -141,7 +147,7 @@ fn a_planner_estimate_a_thousand_times_the_groups_sizes_nothing_the_real_records
     let params = DEFAULT_PARAMS;
     for w in [2u16, 4] {
         table.fresh();
-        let (cut, pinned) = (OWN_CUT.load(Ordering::Relaxed), OWN_PINNED.load(Ordering::Relaxed));
+        let taken = past_grant();
         let mut sink = LegSink::new(true);
         let rows = admitted(&program, Grant::of(8 << 20), w, |lease| {
             let plan = Keyed { inner: FixturePlan::new(&program, &derive, w, 7), merge: HashAggPartial::new(0, Some(gravity_exec::table::owner::bind(&d, &mut params.clone(), 3, None))) };
@@ -150,8 +156,7 @@ fn a_planner_estimate_a_thousand_times_the_groups_sizes_nothing_the_real_records
         .unwrap_or_else(|e| panic!("width {w}: {e:?}"));
         assert_eq!(rows, expect.len() as u64, "width {w}");
         assert_eq!(sink.sorted(), expect, "width {w}");
-        assert!(OWN_CUT.load(Ordering::Relaxed) > cut, "width {w}: one owner over the leader region");
-        assert_eq!(OWN_PINNED.load(Ordering::Relaxed), pinned, "width {w}: nothing pinned");
+        assert_eq!(past_grant(), taken, "width {w}: the owners fold in the leader region, nothing taken past it");
     }
 }
 

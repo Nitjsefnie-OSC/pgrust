@@ -18,7 +18,7 @@ unsafe fn spec_of(params: *const u64) -> PartHavingSpec {
     PartHavingSpec { layout, mins: unpack_slot(&core::array::from_fn(|i| if i == 0 { w[P_MINS] } else { w[P_MINS_MORE + i - 1] })), count_slot: w[P_HEAD] as u8, bits: (w[P_HEAD] >> 8) as u8, floor: w[P_FLOOR] as i64 }
 }
 
-pub(in crate::ops::sort::topn) fn owner_min(params: *const u64, _owners: u32) -> u64 {
+pub(in crate::ops::sort::topn) fn owner_min(params: *const u64, _owners: u32, _held: u64) -> u64 {
     // SAFETY: `OWNER_PARAMS` words.
     let sp = unsafe { spec_of(params) };
     let table = (HASHAGG_HDR + 64 * sp.layout.size() as usize) as u64;

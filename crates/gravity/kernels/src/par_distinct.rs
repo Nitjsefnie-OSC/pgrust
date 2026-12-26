@@ -211,11 +211,11 @@ pub fn owner_fns(params: &[u64]) -> OwnerFns {
 const DIR_OFF: usize = OWNERTOP_HDR;
 const RUN_OFF: usize = DIR_OFF + 8 * MAX_RUNS;
 
-fn owner_min(params: *const u64, _owners: u32) -> u64 {
+fn owner_min(params: *const u64, _owners: u32, held: u64) -> u64 {
     // SAFETY: `NPARAMS` plan words.
     let bits = bits_of(unsafe { core::slice::from_raw_parts(params, NPARAMS) });
     // the groups are bounded by the pairs; the runs and the round-2 pool each hold this owner's share
-    let est = (1u64 << bits) * (512 << 10) / REC as u64;
+    let est = ((1u64 << bits) * (512 << 10)).min(held) / REC as u64;
     RUN_OFF as u64 + 2 * (est * REC2 as u64 / 2).max(ROUND2_T1_BYTES as u64 + 2048 * 12 * 2) + (HASHAGG_HDR + 64 * REC) as u64
 }
 

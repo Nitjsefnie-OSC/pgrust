@@ -207,7 +207,9 @@ impl Open<'_> {
     pub fn owned_partitions(&self, merge: &dyn Merge) -> Option<u8> {
         let mut partials: [Partial<'_>; SLOTS] = [EMPTY; SLOTS];
         let n = self.partials(&mut partials[..self.width.min(SLOTS as u16) as usize]);
-        merge.owned_partitions(&partials[..n], self.owner_bytes())
+        let pbits = self.spill_bits().or_else(|| merge.partition_bits(&partials[..n]))?;
+        let (held, _) = self.held_records(&partials[..n], pbits);
+        merge.owned_partitions(&partials[..n], held as u64, self.owner_bytes())
     }
 
     pub fn owner_bytes(&self) -> u32 {
@@ -236,7 +238,7 @@ impl Open<'_> {
         let (held, rec) = self.held_records(&partials[..n], pbits);
         let held = held.saturating_mul(scale.max(1));
         let two_round = merge.owned_rounds() == 2;
-        let fits = |b: usize| merge.owned_partitions(&partials[..n], b as u32).is_some();
+        let fits = |b: usize| merge.owned_partitions(&partials[..n], held as u64, b as u32).is_some();
         let ctx = self.exec.node().ctx();
         let none = |what: &str, chunk: usize| {
             if crate::env::set("PGRUST_GRAVITY_PHASES") {
@@ -278,19 +280,26 @@ impl Open<'_> {
     /// A leader region that started small (`grant::starts_small`) commits in place, before the owner phase
     /// cuts its owners from it, what `width` owners sized from the partials' counted records take (`owner_share_bytes`, as
     /// `own_past_grant` sizes them), at most its reservation; the owner cut follows what it then holds. Nothing changes for
-    /// a region that is no laid reservation, already holds them, or whose draw is refused (the owner phase as before).
+    /// a region that is no laid reservation, already holds them, or whose draw is refused (the owner phase as before), nor
+    /// for one whose whole reservation is short of them: `own_past_grant` pins their regions, and these bytes would lie idle.
     pub fn owners_in_place(&mut self, merge: &dyn Merge) {
         let Some(slot) = self.produced_slot() else { return };
         let (_, len) = self.leader.get();
+        let top = self.exec.node().leader_reserve(slot);
         let want = {
             let mut partials: [Partial<'_>; SLOTS] = [EMPTY; SLOTS];
             let n = self.partials(&mut partials[..self.width.min(SLOTS as u16) as usize]);
             let Some(pbits) = self.spill_bits().or_else(|| merge.partition_bits(&partials[..n])) else { return };
             let (held, rec) = self.held_records(&partials[..n], pbits);
             let two_round = merge.owned_rounds() == 2;
-            let fits = |b: usize| merge.owned_partitions(&partials[..n], b as u32).is_some();
+            let fits = |b: usize| merge.owned_partitions(&partials[..n], held as u64, b as u32).is_some();
             let Some(bytes) = owner_share_bytes(held, rec, self.width, pbits, two_round, fits) else { return };
-            bytes.saturating_mul(self.width as usize).saturating_add(gravity_abi::breaker::OWNED_HDR + 4096)
+            let want = bytes.saturating_mul(self.width as usize).saturating_add(gravity_abi::breaker::OWNED_HDR + 4096);
+            let cut = crate::mem::grant::owner_cut(crate::mem::grant::Share { bytes: want.min(top) as u32 }, self.width).bytes;
+            if !fits(cut as usize) {
+                return;
+            }
+            want
         };
         if want <= len {
             return;
@@ -675,8 +684,8 @@ fn own_all_lent(step: &mut cancelpoll::Step, merge: &dyn Merge, ctx: *mut gravit
     // D2724: ONE owner's region holds its form's floor by itself (`owner_floor`). `owned_partitions` also admits a pool whose
     // owners hold a one-round floor only together. A hosted grouped distinct fold over no row (held 0, a 16712-byte records'
     // region, floor 31976) "fit" by that clause at 4 workers: its refused open raised kind 2 where 3 workers laid the floor.
-    let floor = merge.owner_floor().unwrap_or(0);
-    let fits = |b: usize| b as u64 >= floor && merge.owned_partitions(partials, b as u32).is_some();
+    let floor = merge.owner_floor(held as u64).unwrap_or(0);
+    let fits = |b: usize| b as u64 >= floor && merge.owned_partitions(partials, held as u64, b as u32).is_some();
     let floored =|| -> Result<usize> { Ok(least_fit(owner_region_bytes(ask, held, |b| fits(b as usize))?, ask, fits)) };
     // F7: a two-round owner folds one partition at a time into the table half of its region, so its least floor also holds
     // one partition's table (twice its records' bytes): at the shape's floor alone a spilled partition overfilled the table,

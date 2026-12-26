@@ -235,7 +235,7 @@ pub fn distinct_count_fns() -> gravity_abi::breaker::OwnerFns {
 /// `HashAgg.flags`: the partition's key 0 was counted.
 const DC_ZERO: u8 = 0x80;
 
-fn dc_min(_params: *const u64, _owners: u32) -> u64 {
+fn dc_min(_params: *const u64, _owners: u32, _held: u64) -> u64 {
     (gravity_abi::breaker::OWNERTOP_HDR + gravity_abi::breaker::HASHAGG_HDR + 64 * 16) as u64
 }
 

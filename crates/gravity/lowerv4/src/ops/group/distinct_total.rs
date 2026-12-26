@@ -67,7 +67,7 @@ mod tests {
         // by behaviour, not by fn-pointer identity (unpredictable_function_pointer_comparisons: box 42's fast-profile, 16
         // codegen units, gave the one fn two addresses)
         let want = gravity_kernels::ops::group::entries_distinct::distinct_count_fns();
-        assert!(fns.rounds == 1 && fns.fold.is_some() && (fns.min_bytes)(core::ptr::null(), 1) == (want.min_bytes)(core::ptr::null(), 1), "the insert-count's one round and floor");
+        assert!(fns.rounds == 1 && fns.fold.is_some() && (fns.min_bytes)(core::ptr::null(), 1, u64::MAX) == (want.min_bytes)(core::ptr::null(), 1, u64::MAX), "the insert-count's one round and floor");
         assert!(super::owner_desc(RecordLayout::with_sentinel(&[KeyKind::Fp128], &[], false, None)).ctor_desc.is_none());
     }
 }

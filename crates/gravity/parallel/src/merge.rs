@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use gravity_abi::Datum;
 use gravity_driver::{partition_plan, stream_runs, BatchFold, BorrowedBatch, Error, Flush, IovFn, Merge, Partial, PartitionPlan, Region, Result, SpillFile, State};
 use gravity_abi::buildrows::RowStore;
-use gravity_abi::breaker::{table_kind, Candidates, FloatOverflow, FOLD_OVERFLOW, HashAgg, HashBuild, Owned, OwnerFns, OwnerTop, Rec, RecordLayout, SubSplit, TopK, T1, BUILD_TABLE, SELECT_MAX, TOPK_PAIRS, HASHAGG_HDR, HASHBUILD_ENTRY, HASHBUILD_HDR, MAX_BUILD_PARTS, ORDER_NONE, OWNED_HDR, REDUCE_FLUSH, TABLE_AGG, TABLE_OWNED, TABLE_T1};
+use gravity_abi::breaker::{table_kind, Candidates, FloatOverflow, FOLD_OVERFLOW, HashAgg, HashBuild, Owned, OwnerFns, OwnerTop, Rec, RecordLayout, SubSplit, TopK, T1, BUILD_TABLE, SELECT_MAX, TOPK_PAIRS, HASHAGG_HDR, HASHBUILD_ENTRY, HASHBUILD_HDR, MAX_BUILD_PARTS, ORDER_NONE, OWNED_HDR, OWNER_RUN_OFF, REDUCE_FLUSH, TABLE_AGG, TABLE_OWNED, TABLE_T1};
 pub use gravity_abi::breaker::TOPK_TIES;
 
 /// An owner hook's failing status as the statement's error: a raise (a float merge's overflow, D244) keeps its sqlstate,
@@ -427,20 +427,25 @@ impl Merge for HashAggPartial {
     /// by partition, so it runs when the owners' run halves together hold the floor (`owner_open` halves a
     /// region; an owner that still overflows is redone by `own_single`) — the count-ordered and two-round forms' floors are per
     /// owner, a two-round form's for one of these owners (its second round splits the groups among them, KEYED-28).
-    fn owned_partitions(&self, partials: &[Partial<'_>], owner_bytes: u32) -> Option<u8> {
+    /// A floor an estimate gives is at most the counted records' bytes (`held`; twice them where one owner's run half
+    /// holds them all): 385 groups over 32 partitions asked for 16 MiB of runs. An owner's region holds its layout at least.
+    fn owned_partitions(&self, partials: &[Partial<'_>], held: u64, owner_bytes: u32) -> Option<u8> {
         let fns = self.fns()?;
         let owners = partials.len().max(1) as u32;
         let pbits = self.partition_bits(partials)?;
-        if (owner_bytes as u64) >= (fns.min_bytes)(fns.params.as_ptr(), owners) {
+        let least = |owners: u32, held: u64| (fns.min_bytes)(fns.params.as_ptr(), owners, held);
+        let bytes = owner_bytes as u64;
+        if bytes >= least(owners, held.saturating_mul(2)) {
             return Some(pbits);
         }
-        let floor = (fns.min_bytes)(fns.params.as_ptr(), 1);
-        (fns.rounds == 1 && fns.order_slot == ORDER_NONE && owner_bytes as u64 * owners as u64 >= 2 * floor).then_some(pbits)
+        let runs = |bytes: u64| bytes.saturating_sub(OWNER_RUN_OFF as u64);
+        let pooled = fns.rounds == 1 && fns.order_slot == ORDER_NONE && bytes >= least(owners, 0);
+        (pooled && runs(bytes) * owners as u64 >= 2 * runs(least(1, held))).then_some(pbits)
     }
 
-    fn owner_floor(&self) -> Option<u64> {
+    fn owner_floor(&self, held: u64) -> Option<u64> {
         let fns = self.fns()?;
-        Some((fns.min_bytes)(fns.params.as_ptr(), 1))
+        Some((fns.min_bytes)(fns.params.as_ptr(), 1, held))
     }
 
     /// The phase-1 tables' partition count (every partial that holds records is one). D273: when no partial holds a table
@@ -773,7 +778,7 @@ impl BatchFold for HashAggBatch {
 
     fn floor(&self) -> u64 {
         let fns = self.fns();
-        (fns.min_bytes)(fns.params.as_ptr(), 1)
+        (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX)
     }
 
     fn open(&self, owner: Region) -> Result<()> {

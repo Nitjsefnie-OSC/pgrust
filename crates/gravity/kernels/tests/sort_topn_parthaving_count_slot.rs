@@ -22,7 +22,7 @@ fn kept(floor: i64, arrivals: &[(u64, u64, i64, i64)]) -> BTreeMap<u64, (i64, i6
         r.add_count(1, xs);
     }
     let fns = owner_fns(&PartHavingSpec { layout, mins: [(REP_NONE, 0); MAX_REPS], count_slot: 1, bits: 0, floor });
-    let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize + 2 * limit as usize;
+    let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize + 2 * limit as usize;
     let mut obuf = vec![0u64; bytes.div_ceil(8)];
     let owner = obuf.as_mut_ptr() as *mut u8;
     unsafe {

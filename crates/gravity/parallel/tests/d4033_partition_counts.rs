@@ -36,7 +36,7 @@ unsafe fn t_noop(_params: *const u64, _owner: *mut u8) -> i64 {
     0
 }
 
-fn t_min(_params: *const u64, _owners: u32) -> u64 {
+fn t_min(_params: *const u64, _owners: u32, _held: u64) -> u64 {
     0
 }
 

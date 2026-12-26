@@ -31,9 +31,13 @@ fn partials(layout: &RecordLayout, pbits: u8, n: usize) -> Vec<Vec<u64>> {
 }
 
 fn pooled(d: &OwnerDesc, regions: &[Vec<u64>], owner_bytes: u64) -> Option<u8> {
+    pooled_over(d, regions, u64::MAX, owner_bytes)
+}
+
+fn pooled_over(d: &OwnerDesc, regions: &[Vec<u64>], held: u64, owner_bytes: u64) -> Option<u8> {
     let merge = HashAggPartial::new(0, Some(owner_fns(d, 10)));
     let ps: Vec<Partial<'_>> = regions.iter().enumerate().map(|(i, r)| Partial { ordinal: i as u16, bytes: unsafe { core::slice::from_raw_parts(r.as_ptr() as *const u8, r.len() * 8) }, rows_processed: 0 }).collect();
-    merge.owned_partitions(&ps, owner_bytes as u32)
+    merge.owned_partitions(&ps, held, owner_bytes as u32)
 }
 
 /// The grant pool (`gravity_driver::POOL`) and the owner counters (`OWN_OVERFLOW`, `OWN_PAST_GRANT`) are process-wide: the
@@ -53,10 +57,10 @@ fn q15s_generic_owner_runs_pooled_at_two_gib_over_sixteen_owners() {
     let unknown = OwnerDesc::generic(layout, ORDER_NONE, 0);
     let known = OwnerDesc { groups: 17_000_000, ..unknown };
     let fns = owner_fns(&unknown, 10);
-    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1);
+    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX);
     assert!(floor >= 512 * MIB && floor < 513 * MIB, "bits 10 without an estimate: 1024 partitions of 512 KiB ({floor})");
     let fns = owner_fns(&known, 10);
-    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1);
+    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX);
     assert!(floor >= 17_000_000 * layout.size() as u64 && floor < 17_000_000 * layout.size() as u64 + 64 * 1024, "the estimate's records ({floor})");
     let sixteen = partials(&layout, 10, 16);
     let eight = partials(&layout, 10, 8);
@@ -76,17 +80,31 @@ fn c3s_floor_is_kib_and_a_count_ordered_floor_stays_per_owner() {
     let layout = RecordLayout::new(&[KeyKind::I32], &[SlotKind::SumI64, SlotKind::Count]);
     let d = OwnerDesc { groups: 23, ..OwnerDesc::generic(layout, ORDER_NONE, 0) };
     let fns = owner_fns(&d, 3);
-    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1);
+    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX);
     assert!(floor < 64 * 1024, "23 groups need KiB, not the partition count's MiB ({floor})");
     let regions = partials(&layout, 3, 4);
     assert_eq!(pooled(&d, &regions, 64 * 1024), Some(3));
     // the count-ordered form keeps `n` per owner: its floor is not spread over the owners
     let topk = OwnerDesc::count_topk(RecordLayout::new_nn(&[KeyKind::I64], &[SlotKind::Count]), 0, 10);
     let fns = owner_fns(&topk, 10);
-    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1);
+    let floor = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX);
     let regions = partials(&topk.layout, 10, 16);
     assert_eq!(pooled(&topk, &regions, floor), Some(10));
     assert_eq!(pooled(&topk, &regions, floor / 2), None, "half the per-owner floor over 16 owners is refused");
+}
+
+/// The counted records bound a floor the partition count gives: few groups over 32 partitions run pooled in KiB regions
+/// (16 MiB of runs asked otherwise: every small set of a `CUBE` pinned 33 MiB), and a region the records do not fit is refused.
+#[test]
+fn counted_records_bound_the_floor_of_unknown_groups() {
+    let _serial = serial();
+    let layout = RecordLayout::new_nn(&[KeyKind::I64], &[SlotKind::Count]);
+    let d = OwnerDesc::generic(layout, ORDER_NONE, 0);
+    let regions = partials(&layout, 5, 4);
+    assert_eq!(pooled(&d, &regions, 512 << 10), None, "not counted: 32 partitions of 512 KiB");
+    assert_eq!(pooled_over(&d, &regions, 40 << 10, 64 << 10), Some(5), "40 KiB of records over four run halves of 24 KiB");
+    assert_eq!(pooled_over(&d, &regions, 400 << 10, 64 << 10), None, "400 KiB of records do not fit them");
+    assert_eq!(pooled_over(&d, &regions, 0, 16 << 10), None, "a region under the layout's own floor");
 }
 
 /// KEYED-28: the two-round distinct form's floor for W owners is one owner's share of the planned groups (round 2 re-sinks
@@ -99,8 +117,8 @@ fn keyed28_a_two_round_distinct_pool_holds_its_share_of_the_planned_groups() {
     let d = OwnerDesc::distinct(pair, OwnerDesc::accumulator_of(&pair, 1), 1, 200_000, ORDER_NONE, 0, [(REP_NONE, 0); MAX_REPS]);
     let fns = owner_fns(&d, 10);
     assert_eq!(fns.rounds, 2, "the two-round distinct form");
-    let one = (fns.min_bytes)(fns.params.as_ptr(), 1);
-    let eight = (fns.min_bytes)(fns.params.as_ptr(), 8);
+    let one = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX);
+    let eight = (fns.min_bytes)(fns.params.as_ptr(), 8, u64::MAX);
     assert!(eight < one / 6, "eight owners' floor {eight} against one owner's {one}");
     let regions = partials(&pair, 10, 8);
     assert_eq!(pooled(&d, &regions, eight), Some(10), "a region of the share runs the pool");

@@ -140,7 +140,7 @@ fn own(p: &[u64; NPARAMS], rows: &[Row], pbits: u8, w: usize, bytes: usize, shri
     let (pair, acc) = (pl.layout(), pl.layout_of(1, 1));
     let fns = owner_fns_distinct(p);
     let fp = fns.params.as_ptr();
-    assert!(bytes as u64 >= (fns.min_bytes)(fp, 1), "the region holds the floor");
+    assert!(bytes as u64 >= (fns.min_bytes)(fp, 1, u64::MAX), "the region holds the floor");
     let mut regions: Vec<Vec<u64>> = (0..w).map(|_| vec![0u64; bytes / 8]).collect();
     let mut opened = Vec::new();
     for region in regions.iter_mut() {

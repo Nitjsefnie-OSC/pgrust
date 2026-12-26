@@ -22,7 +22,7 @@ fn runs_off(sp: &TopExportSpec) -> usize {
     OWNER_RUN_OFF + sp.n as usize * sp.layout.size() as usize
 }
 
-pub(in crate::ops::sort::topn) fn owner_min(params: *const u64, _owners: u32) -> u64 {
+pub(in crate::ops::sort::topn) fn owner_min(params: *const u64, _owners: u32, _held: u64) -> u64 {
     // SAFETY: `OWNER_PARAMS` words.
     let sp = unsafe { spec_of(params) };
     (runs_off(&sp) + 2 * (HASHAGG_HDR + 64 * sp.layout.size() as usize)) as u64

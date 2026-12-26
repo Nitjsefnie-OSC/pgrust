@@ -760,17 +760,18 @@ unsafe fn distinct_fold(params: *const u64, t: *mut HashAgg, recs: *const u8, nr
     owner_fold(params, t, recs, nrecs, split, cand)
 }
 
-fn distinct_min(params: *const u64, owners: u32) -> u64 {
+fn distinct_min(params: *const u64, owners: u32, held: u64) -> u64 {
     // SAFETY: `OWNER_PARAMS` words.
     let p = unsafe { params_of(params) };
-    let one = distinct_floor(&p, p.groups as u64);
+    let groups = (p.groups as u64).min(held.div_ceil(p.rec as u64)); // a group has a pair at least
+    let one = distinct_floor(&p, groups);
     if owners <= 1 {
         return one;
     }
     // KEYED-28: round 2 re-sinks every group by its hash, so one of the owners keeps its share of the planned groups (the
     // maximum-load excess included). A partition past its owner's region is redone on one owner (parallel lib.rs
     // `overflow2`, D533): a low estimate costs time, never the statement.
-    distinct_floor(&p, owner_share(p.groups as u64, owners)).min(one)
+    distinct_floor(&p, owner_share(groups, owners)).min(one)
 }
 
 /// The least region of an owner whose runs hold `groups` groups' accumulators (`dense_floor`: and the dense area).
@@ -1193,7 +1194,7 @@ const fn topk_table_off(n: usize, rec: usize) -> usize {
     (OWNERTOP_HDR + n * rec + 4 * n + 7) & !7
 }
 
-fn owner_min(params: *const u64, _owners: u32) -> u64 {
+fn owner_min(params: *const u64, _owners: u32, held: u64) -> u64 {
     // SAFETY: `OWNER_PARAMS` words.
     let p = unsafe { shape_of(params) };
     let table = HASHAGG_HDR + 64 * p.rec;
@@ -1203,7 +1204,7 @@ fn owner_min(params: *const u64, _owners: u32) -> u64 {
     if p.n > 0 {
         return (topk_table_off(p.n, p.rec) + table) as u64;
     }
-    RUN_OFF as u64 + runs_floor(&p).max(2 * table as u64)
+    RUN_OFF as u64 + runs_floor(&p).min(held).max(2 * table as u64)
 }
 
 /// What the region's size and laying read of the params (`owner_min`, `owner_open`): the kept count, the record's bytes,

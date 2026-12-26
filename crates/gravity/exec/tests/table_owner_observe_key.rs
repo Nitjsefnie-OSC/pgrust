@@ -23,7 +23,7 @@ fn observed(d: &OwnerDesc, parts: &[&[&[u64]]]) -> (i64, i64) {
     let fns = owner_fns(d, 0);
     let cap = 1u32 << 6;
     let limit = HashAgg::bytes(&d.layout, cap);
-    let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1) as usize + 4 * limit as usize;
+    let bytes = (fns.min_bytes)(fns.params.as_ptr(), 1, u64::MAX) as usize + 4 * limit as usize;
     let mut obuf = vec![0u64; bytes.div_ceil(8)];
     let o = obuf.as_mut_ptr() as *mut u8;
     assert!(unsafe { (fns.open)(fns.params.as_ptr(), o, bytes) } > 0, "the owner opens");

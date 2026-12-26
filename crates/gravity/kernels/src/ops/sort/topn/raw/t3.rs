@@ -122,7 +122,7 @@ pub(in crate::ops::sort::topn) unsafe fn bare_reduce(_params: *const u64, owner:
     0
 }
 
-pub(in crate::ops::sort::topn) fn export_min(params: *const u64, _owners: u32) -> u64 {
+pub(in crate::ops::sort::topn) fn export_min(params: *const u64, _owners: u32, _held: u64) -> u64 {
     // SAFETY: `NPARAMS` plan words.
     let Some(pl) = Plan::from_words(unsafe { core::slice::from_raw_parts(params, NPARAMS) }) else { return u64::MAX };
     let rec = export_rec(&pl) as u64;
@@ -281,7 +281,7 @@ pub unsafe fn export_keys(owned: *const u8, p1: &[u64], f: &mut dyn FnMut(u64)) 
     export_records(owned, p1, &mut |r| f(*(r.add(key_off) as *const u64)))
 }
 
-pub(in crate::ops::sort::topn) fn distinct_min(params: *const u64, _owners: u32) -> u64 {
+pub(in crate::ops::sort::topn) fn distinct_min(params: *const u64, _owners: u32, _held: u64) -> u64 {
     // SAFETY: `NPARAMS` plan words.
     let Some(pl) = Plan::from_words(unsafe { core::slice::from_raw_parts(params, NPARAMS) }) else { return u64::MAX };
     let acc = pl.layout_of(pl.nkeys - 1, 1).size() as u64;

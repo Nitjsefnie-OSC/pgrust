@@ -20,16 +20,22 @@ impl Drop for AttachBack {
 }
 
 impl Node {
+    /// The most `grow_leader_in_place` commits for slot `slot`: its reservation (a slot's length is a u32, so
+    /// MAX_REGION's last page stays out).
+    pub(crate) fn leader_reserve(&self, slot: u8) -> usize {
+        self.slots[slot as usize].buf.reserve().min(u32::MAX as usize & !0xffff)
+    }
+
     /// The leader region of slot `slot`, started small (`RegionBuf::is_laid`), committed in place up to `want`
     /// bytes (at most its reservation) before an owner phase cuts its owners from it, in one exact draw (W, G, else the
     /// pool directly, waiting for its room: `grow::commit_exact`). Its (base, bytes) after: as before when it is no laid
     /// reservation, already holds `want`, or the pool stayed short (the owner phase then takes its road as before).
     pub(crate) fn grow_leader_in_place(&mut self, slot: u8, want: u64) -> (*mut u8, usize) {
         let k = slot as usize;
-        let (ptr, len, laid, top) = {
+        let top = self.leader_reserve(slot) as u64;
+        let (ptr, len, laid) = {
             let r = &mut self.slots[k];
-            // a slot's length is a u32: the reservation's last page (MAX_REGION is 4 GiB) stays out
-            (r.ptr, r.bytes as u64, r.buf.is_laid() && r.ptr == r.buf.as_mut_ptr(), (r.buf.reserve() as u64).min(u32::MAX as u64 & !0xffff))
+            (r.ptr, r.bytes as u64, r.buf.is_laid() && r.ptr == r.buf.as_mut_ptr())
         };
         if !laid || want <= len {
             return (ptr, len as usize);

@@ -914,24 +914,24 @@ fn a_table_that_fills_at_the_estimate_is_refolded_once_without_renoting_the_pref
     RETRY_EST.store(0, Ordering::Relaxed);
 }
 
-/// `PHI64`'s inverse mod 2^64: a two-word key image's hash is a bijection in its last word, so a crafted argument
+/// `IMAGE_MIX`'s inverse mod 2^64: a two-word key image's hash is a bijection in its last word, so a crafted argument
 /// routes the pair where the test says.
-const PHI_INV: u64 = 0xf1de_83e1_9937_733d;
+const MIX_INV: u64 = 65d9_50fc_00c6_14f5;
 
 /// The argument `x` for which `KeyHash::of(&[k, x])` is `h` (`KeyHash::of` run backwards over its last word).
 fn craft_x(k: i64, h: u64) -> i64 {
-    let phi = gravity_abi::hash::PHI64;
+    let mix = gravity_abi::hash::IMAGE_MIX;
     let s = gravity_abi::hash::IMAGE_SHIFT;
-    let mut h1 = (phi ^ 2 ^ k as u64).wrapping_mul(phi);
+    let mut h1 = (k as u64).wrapping_mul(mix);
     h1 ^= h1 >> s;
-    let a = h.wrapping_mul(PHI_INV);
+    let a = h.wrapping_mul(MIX_INV);
     let mut u = a;
     let mut sh = s;
     while sh < 64 {
         u ^= a >> sh;
         sh += s;
     }
-    (u.wrapping_mul(PHI_INV) ^ h1) as i64
+    (u.wrapping_mul(MIX_INV) ^ h1) as i64
 }
 
 /// D471: `t3_dense::Fills` kept one fill slot per split depth for depths 0..3 only; since D445 the split goes past
@@ -942,7 +942,7 @@ fn craft_x(k: i64, h: u64) -> i64 {
 /// was interleaved into the stream past the depth-3 fill.
 #[test]
 fn d471_a_depth_4_sibling_after_a_depth_4_fill_counts_every_pair() {
-    assert_eq!(gravity_abi::hash::PHI64.wrapping_mul(PHI_INV), 1);
+    assert_eq!(gravity_abi::hash::IMAGE_MIX.wrapping_mul(MIX_INV), 1);
     let (lo, span) = (-7i64, 4u64);
     let pbits = 3u8;
     let pair = |k: i64, sub4: u64, i: u64| {

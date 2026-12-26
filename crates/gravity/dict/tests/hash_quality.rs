@@ -301,7 +301,7 @@ fn avalanche_per_half() {
                     home += ((d >> 32) & 0xffff).count_ones();
                 }
                 let (r, h) = (route as f64 / (16 * trials) as f64, home as f64 / (16 * trials) as f64);
-                assert!((0.4..0.6).contains(&r) && (0.4..0.6).contains(&h), "{nw} words, word {word} bit {bit}: route half {r:.3}, home half {h:.3}");
+                assert!((0.47..0.53).contains(&r) && (0.47..0.53).contains(&h), "{nw} words, word {word} bit {bit}: route half {r:.3}, home half {h:.3}");
             }
         }
     }

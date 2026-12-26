@@ -367,6 +367,15 @@ pub trait CompilerTarget<A: CompilerAdaptor, const N: usize>: Sized {
         offset: i32,
         size: u32,
     ) -> PgResult<()>;
+    /// `BranchMachine::spill_constant`.
+    fn spill_constant<'m, M: TargetMachine<'m, A, N, Target = Self>>(
+        _machine: &M,
+        _bits: u64,
+        _offset: i32,
+        _size: u32,
+    ) -> PgResult<bool> {
+        Ok(false)
+    }
     fn load_from_stack<'m, M: TargetMachine<'m, A, N, Target = Self>>(
         machine: &M,
         reg: Reg,

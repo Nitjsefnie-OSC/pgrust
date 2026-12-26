@@ -67,12 +67,12 @@ where
 
 /// Runs `emit`, a move that leaves the flags alone and writes `dst` (none: memory): what `note_flags` said goes on holding
 /// for another register.
-pub(crate) fn keep_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M, dst: Option<Reg>, emit: impl FnOnce() -> PgResult<()>) -> PgResult<()>
+pub(crate) fn keep_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>, R>(machine: &M, dst: Option<Reg>, emit: impl FnOnce() -> PgResult<R>) -> PgResult<R>
 where
     M::Target: X64CompilerState,
 {
     let before = machine.with_output(|output| output.offset());
-    emit()?;
+    let result = emit()?;
     let after = machine.with_output(|output| output.offset());
     machine.with_target(|target| {
         if let Some((reg, _, at)) = &mut target.x64_mut().flags {
@@ -81,7 +81,7 @@ where
             }
         }
     });
-    Ok(())
+    Ok(result)
 }
 
 fn may_clobber_flags<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(machine: &M) -> bool
@@ -89,6 +89,29 @@ where
     M::Target: X64CompilerState,
 {
     machine.with_target(|target| !target.x64().preserve_flags)
+}
+
+/// `bits` stored to the frame as an immediate, where one instruction holds them.
+pub fn spill_constant<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(
+    machine: &M,
+    bits: u64,
+    frame_off: i32,
+    size: u32,
+) -> PgResult<bool>
+where
+    M::Target: X64CompilerState,
+{
+    tpde_assert!(machine.frame_used());
+    tpde_assert!(frame_off < 0);
+    let memory = mem(FE_BP, 0, FE_NOREG, frame_off);
+    match size {
+        1 => insn!(machine, fe64_MOV8mi, memory, bits as i8)?,
+        2 => insn!(machine, fe64_MOV16mi, memory, bits as i16)?,
+        4 => insn!(machine, fe64_MOV32mi, memory, bits as i32)?,
+        8 if bits as i32 as i64 as u64 == bits => insn!(machine, fe64_MOV64mi, memory, bits as i32)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 pub fn spill_reg<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(

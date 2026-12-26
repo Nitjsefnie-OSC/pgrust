@@ -404,6 +404,9 @@ fn wal_receiver_main_inner() -> PgResult<()> {
                 }
                 if len != 0 {
                     loop {
+                        // A primary that sends faster than this writes must not hold up a shutdown.
+                        postgres_seams::check_for_interrupts::call()?;
+
                         if len > 0 {
                             let now = get_ts();
                             WalRcvComputeNextWakeup(WAKEUP_TERMINATE, now);

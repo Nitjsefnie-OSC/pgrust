@@ -533,7 +533,7 @@ fn a_scan_leaves_out_rows_whose_key_stands_alone() {
         let mut want: Vec<i32> = values.iter().copied().filter(&needed).collect();
         (seen.sort_unstable(), want.sort_unstable());
         assert_eq!(seen, want, "every row something may need");
-        assert!(rows.len() < values.len() / 4, "{} of {} rows handed on", rows.len(), values.len());
+        assert_eq!(rows.len(), want.len(), "of {} rows no other is handed on", values.len());
         src.unbind();
     }
     // two workers of a run share the pass: the first claim of either notes the whole table
@@ -548,7 +548,7 @@ fn a_scan_leaves_out_rows_whose_key_stands_alone() {
     let mut want: Vec<i32> = values.iter().copied().filter(&needed).collect();
     (seen.sort_unstable(), want.sort_unstable());
     assert_eq!(seen, want, "every row something may need, by claims");
-    assert!(rows.len() < values.len() / 4, "{} of {} rows handed on by claims", rows.len(), values.len());
+    assert_eq!(rows.len(), want.len(), "no other row is handed on by claims");
     workers.iter_mut().for_each(|w| w.unbind());
     src.unbind();
     assert_eq!(pins_held(), 0);

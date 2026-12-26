@@ -890,7 +890,8 @@ impl<S: SampleFilter> HeapRangeSource<S> {
 
     /// Block `blk` pinned and staged (`buf`), the fetch and hit counts landed: by locator into shared buffers (the guess first)
     /// or, for a temporary relation, into this backend's local buffers — on the bind thread alone (the pipeline is serial there).
-    fn read_block(&mut self, blk: BlockNumber) -> PgResult<Buffer> {
+    /// The blocks up to `to` are read next.
+    fn read_block(&mut self, blk: BlockNumber, to: u64) -> PgResult<Buffer> {
         let buf = if !self.local {
             let hinted = self.hints.as_ref().map_or(0, |h| h.get(blk));
             let g = if hinted > 0 { hinted } else { self.guess };
@@ -917,7 +918,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             // D2939: a read outside a claim's run (the EPQ substitution: `hi` is 0) reads its one block; `hi - blk` wrapped
             // there (D1360's sweep: an overflow panic in a debug build; in a release one a read-ahead of up to
             // io_combine_limit blocks the recheck never visits).
-            let ahead = if S::SPARSE { 1 } else { self.hi.min(self.nblocks as u64).saturating_sub(blk as u64) as BlockNumber };
+            let ahead = if S::SPARSE { 1 } else { to.min(self.nblocks as u64).saturating_sub(blk as u64) as BlockNumber };
             let b = if ahead > 1 && read_buffer_batched_without_relcache::is_installed() {
                 let (b, hit) = read_buffer_batched_without_relcache::call(self.locator, blk, ahead, self.strategy.clone(), self.permanent)?;
                 // heap.stream: a combined read that missed shared buffers advises the blocks past it (a hit advises nothing)
@@ -1170,8 +1171,20 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         // as the relation
         let mut step = cancelpoll::step("heap_source stage_rel: a page that kept no visible row");
         while self.block < self.hi {
+            let mut to = self.hi;
+            if let Some(rest) = self.lone.as_deref().and_then(|l| l.rest()) {
+                // a page nothing is needed of is counted, not read
+                let (block, end, seen) = rest.run(self.block, self.hi);
+                (self.block, to) = (block, end);
+                if let Some(st) = self.stats.as_mut() {
+                    st.1 += seen;
+                }
+                if block == self.hi {
+                    break;
+                }
+            }
             let blk = self.block as BlockNumber;
-            let buf = self.read_block(blk)?;
+            let buf = self.read_block(blk, to)?;
             // PostgreSQL's heap scan prunes every page it visits (heap_prepare_pagescan -> heap_page_prune_opt) while holding
             // its ONE pin, so the cleanup lock succeeds; without it a hot page under a served seq-scan write bloats (C21).
             let ssi = match self.rel.as_deref() {
@@ -1180,7 +1193,10 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                     (self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)?).then_some(rel)
                 }
                 None => {
-                    self.note_prune(blk, buf);
+                    // the first pass noted it
+                    if !self.lone.as_ref().is_some_and(|l| l.on()) {
+                        self.note_prune(blk, buf);
+                    }
                     None
                 }
             };
@@ -1230,7 +1246,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         let mut step = cancelpoll::step("heap_source stage_sampled: a sampled page that kept no row");
         while let Some(blk) = self.sample.next_block(self.nblocks)? {
             self.block = blk as u64;
-            let buf = self.read_block(blk)?;
+            let buf = self.read_block(blk, self.hi)?;
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
                     pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
@@ -1432,7 +1448,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         if pos.rel != self.recipe.heap || !pos.is_valid() || pos.off == 0 || pos.block >= self.nblocks {
             return Ok(0);
         }
-        let buf = self.read_block(pos.block)?;
+        let buf = self.read_block(pos.block, self.hi)?;
         lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
         let normal = normal_line(buf, pos.off);
         lock_buffer::call(buf, BUFFER_LOCK_UNLOCK)?;

@@ -11,10 +11,14 @@
 //! until then a key noted once may still repeat. The sketch lies with the site's recipe under the run's snapshot; the leader's
 //! bind and unbind take it away, and a source that finds another run's there hands every row on.
 //!
+//! The pass keeps each row's hash, up to [`KEPT`] rows. At its end the few that seem repeated are sorted, which tells the
+//! keys that truly are, and the second walk is told each block's rows to hand on ([`Rest`]): it reads no block without one and
+//! works no key out again. A larger table's rows are looked up in the sketch as they come.
+//!
 //! The source hands every row on too where the first pass would not pay or cannot tell: a serializable read, a relation set, a
 //! small table, a key stored compressed or out of line, or fewer than half the rows left out.
 use super::*;
-use pgsync::{Condvar, Mutex};
+use pgsync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::AtomicU8;
 
 /// Below this many blocks the rows are sorted sooner than read twice.
@@ -24,15 +28,64 @@ const LOOK: u64 = 16;
 /// The blocks one source notes at a time.
 const CHUNK: u64 = 32;
 
+/// The rows of a run whose hashes are kept: 64 MiB of them.
+const KEPT: u64 = 1 << 24;
+/// A kept hash: the bits `cells` reads of a sketch of up to `KEPT_WORDS` words, and above them whether the column holds the
+/// wanted value.
+const KEY: u32 = !WANTED;
+const WANTED: u32 = 1 << 31;
+const KEPT_WORDS: usize = 1 << 21;
+
 const RUNNING: u8 = 0;
 /// Every block is noted and the pass pays.
 const PAYS: u8 = 1;
 /// The pass does not pay, cannot tell or failed.
 const NOT: u8 = 2;
 
+/// The visible rows of the blocks from `from` on: their kept hashes, and where each block's end.
+struct Noted {
+    from: u64,
+    hashes: Vec<u32>,
+    ends: Vec<u32>,
+}
+
+/// The rows handed on, by their places among their block's visible rows.
+pub(super) struct Rest {
+    /// Of each block: where its rows end in `rows`, and its visible rows.
+    blocks: Vec<(u32, u16)>,
+    rows: Vec<u16>,
+}
+
+impl Rest {
+    fn of(&self, block: u64) -> &[u16] {
+        let from = block.checked_sub(1).map_or(0, |b| self.blocks[b as usize].0);
+        &self.rows[from as usize..self.blocks[block as usize].0 as usize]
+    }
+
+    /// The first run of blocks in `block..hi` with rows to hand on, `hi` and `hi` without one, and the visible rows of the
+    /// blocks before it.
+    pub(super) fn run(&self, block: u64, hi: u64) -> (u64, u64, u64) {
+        let (mut from, mut seen) = (block, 0);
+        // bounded("one claim's blocks, two loads each")
+        while from < hi && self.of(from).is_empty() {
+            seen += self.blocks[from as usize].1 as u64;
+            from += 1;
+        }
+        let mut to = from;
+        // bounded("one combined read's blocks, two loads each")
+        while to < hi && to - from < CHUNK && !self.of(to).is_empty() {
+            to += 1;
+        }
+        (from, to, seen)
+    }
+}
+
 /// One run's keys, noted by all its sources.
 struct Sketch {
     cells: Vec<AtomicU64>,
+    /// The chunks' kept hashes until the pass ends, and what it found by them.
+    kept: Mutex<Vec<Noted>>,
+    rest: OnceLock<Rest>,
     nblocks: u64,
     /// The next block nobody took, and the blocks noted.
     next: AtomicU64,
@@ -51,7 +104,7 @@ impl Sketch {
         let words = (nblocks as usize * (first_page / 4).max(8)).next_power_of_two().min(1 << 23);
         let zero = || AtomicU64::new(0);
         let cells = core::iter::repeat_with(zero).take(words).collect(); // alloc: Exec
-        Sketch { cells, nblocks, next: zero(), noted: zero(), rows: zero(), out: zero(), state: AtomicU8::new(RUNNING), done: Mutex::new(()), woken: Condvar::new() }
+        Sketch { cells, kept: Mutex::new(Vec::new()), rest: OnceLock::new(), nblocks, next: zero(), noted: zero(), rows: zero(), out: zero(), state: AtomicU8::new(RUNNING), done: Mutex::new(()), woken: Condvar::new() }
     }
 
     fn state(&self) -> u8 {
@@ -81,14 +134,61 @@ impl Sketch {
         self.cells[w].load(Ordering::Relaxed) & m << 1 != m << 1
     }
 
-    /// `n` blocks more are noted: the pass goes on, or ends.
-    fn add(&self, n: u64, rows: u64, out: u64) {
+    fn keeps(&self) -> bool {
+        self.cells.len() <= KEPT_WORDS && self.rows.load(Ordering::Relaxed) < KEPT
+    }
+
+    /// `rest` found, unless a chunk's hashes were not kept or the statement is canceled.
+    fn settle(&self) {
+        let mut parts = core::mem::take(&mut *pgsync::lock(&self.kept));
+        if parts.iter().map(|p| p.ends.len() as u64).sum::<u64>() != self.nblocks {
+            return;
+        }
+        parts.sort_unstable_by_key(|p| p.from);
+        let mut seem = Vec::new(); // alloc: Exec
+        // bounded("the kept hashes, at most KEPT, polled by chunk")
+        for p in &parts {
+            if cancelpoll::canceled() {
+                return;
+            }
+            seem.extend(p.hashes.iter().map(|x| x & KEY).filter(|&x| !self.alone(x as u64)));
+        }
+        seem.sort_unstable();
+        let repeated: Vec<u32> = seem.chunk_by(|a, b| a == b).filter(|c| c.len() > 1).map(|c| c[0]).collect(); // alloc: Exec
+        let mut rest = Rest { blocks: Vec::with_capacity(self.nblocks as usize), rows: Vec::new() }; // alloc: Exec
+        // bounded("the kept hashes, at most KEPT, polled by chunk")
+        for p in &parts {
+            if cancelpoll::canceled() {
+                return;
+            }
+            let mut from = 0;
+            // bounded("small-fixed: one chunk's blocks")
+            for &end in &p.ends {
+                let rows = &p.hashes[from..end as usize];
+                let needed = |x: u32| x & WANTED == 0 || !self.alone((x & KEY) as u64) && repeated.binary_search(&(x & KEY)).is_ok();
+                rest.rows.extend((0u16..).zip(rows).filter(|&(_, &x)| needed(x)).map(|(i, _)| i));
+                rest.blocks.push((rest.rows.len() as u32, rows.len() as u16));
+                from = end as usize;
+            }
+        }
+        let _ = self.rest.set(rest);
+    }
+
+    /// `n` blocks more are noted, their hashes `part` if kept: the pass goes on, or ends.
+    fn add(&self, n: u64, rows: u64, out: u64, part: Option<Noted>) {
+        if let Some(part) = part {
+            pgsync::lock(&self.kept).push(part); // alloc: Exec
+        }
         let rows = self.rows.fetch_add(rows, Ordering::Relaxed) + rows;
         let out = self.out.fetch_add(out, Ordering::Relaxed) + out;
         let before = self.noted.fetch_add(n, Ordering::AcqRel);
         let (look, now) = (self.nblocks / LOOK, before + n);
         if now == self.nblocks {
-            self.end(if 2 * self.out.load(Ordering::Relaxed) >= self.rows.load(Ordering::Relaxed) { PAYS } else { NOT });
+            let pays = 2 * self.out.load(Ordering::Relaxed) >= self.rows.load(Ordering::Relaxed);
+            if pays {
+                self.settle();
+            }
+            self.end(if pays { PAYS } else { NOT });
         } else if before < look && look <= now && 2 * out < rows {
             self.end(NOT);
         }
@@ -188,6 +288,13 @@ impl Lone {
         matches!(self.state, State::On(_))
     }
 
+    pub(super) fn rest(&self) -> Option<&Rest> {
+        match &self.state {
+            State::On(sketch) => sketch.rest.get(),
+            _ => None,
+        }
+    }
+
     pub(super) fn kept_bytes(&self) -> usize {
         use gravity_driver::vec_bytes as v;
         v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls)
@@ -242,6 +349,17 @@ impl Lone {
     pub(super) fn thin(&mut self, page: PageRef<'_>, blk: BlockNumber, vis: &mut [u16]) -> PgResult<usize> {
         let State::On(sketch) = &self.state else { return Ok(vis.len()) };
         let sketch = Arc::clone(sketch);
+        if let Some(rest) = sketch.rest.get() {
+            if rest.blocks[blk as usize].1 as usize != vis.len() {
+                return Ok(vis.len());
+            }
+            let rows = rest.of(blk as u64);
+            // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
+            for (k, &i) in rows.iter().enumerate() {
+                vis[k] = vis[i as usize];
+            }
+            return Ok(rows.len());
+        }
         let Some(keys) = gravity_dict::fp::keys() else { return Ok(vis.len()) };
         self.deform(&page, blk, vis)?;
         let mut kept = 0;
@@ -307,19 +425,27 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             let noting = Noting(&sketch);
             self.hi = to;
             let (mut rows, mut out) = (0, 0);
+            let mut part = sketch.keeps().then(|| Noted { from, hashes: Vec::new(), ends: Vec::with_capacity(CHUNK as usize) }); // alloc: Exec
             for blk in from..to {
                 let (buf, nvis) = self.note_page(blk as BlockNumber, recipe.rows.want, snapshot)?;
                 l.deform(&raw::pinned_page(buf), blk as BlockNumber, &self.vis[..nvis])?;
                 // bounded("small-fixed: one page's visible rows, at most PAGE_ROWS")
                 for r in 0..nvis {
                     let Some(h) = l.hash(keys, r) else { return Ok(None) };
-                    out += (sketch.note(h) && l.wanted(r)) as u64;
+                    let wanted = l.wanted(r);
+                    out += (sketch.note(h) & wanted) as u64;
+                    if let Some(p) = part.as_mut() {
+                        p.hashes.push(h as u32 & KEY | if wanted { WANTED } else { 0 }); // alloc: Exec
+                    }
+                }
+                if let Some(p) = part.as_mut() {
+                    p.ends.push(p.hashes.len() as u32); // alloc: Exec
                 }
                 rows += nvis as u64;
                 step.tick().map_err(|_| err(WALK_CANCELED))?;
             }
             core::mem::forget(noting);
-            sketch.add(to - from, rows, out);
+            sketch.add(to - from, rows, out, part);
         }
         let mut done = pgsync::lock(&sketch.done);
         while sketch.state() == RUNNING {
@@ -336,9 +462,10 @@ impl<S: SampleFilter> HeapRangeSource<S> {
     /// Block `blk` pinned in place of the last one and its visible rows in `vis`: the buffer and their number.
     fn note_page(&mut self, blk: BlockNumber, want: usize, snapshot: &SnapshotData<'_>) -> PgResult<(Buffer, usize)> {
         self.unpin()?;
-        let buf = self.read_block(blk)?;
-        if let Some(rel) = self.rel.as_deref() {
-            pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
+        let buf = self.read_block(blk, self.hi)?;
+        match self.rel.as_deref() {
+            Some(rel) => pruneheap_seams::heap_page_prune_opt::call(rel, buf)?,
+            None => self.note_prune(blk, buf),
         }
         lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
         let walked = collect_visible(buf, blk, self.recipe.heap, want, snapshot, &mut self.vis, None);

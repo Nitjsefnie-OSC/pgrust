@@ -42,7 +42,7 @@ use crate::rep::{self, CellRef, KeepSpace, Lx, RetainHome};
 
 use crate::ops::hashjoin::build_class::{defers, outer};
 use crate::ops::hashjoin::build_side::{shape, Shape};
-use crate::ops::hashjoin::keys::{any_null, check_keys, image, key_cells, key_src, KeySrc};
+use crate::ops::hashjoin::keys::{any_null, check_keys, image, key_cells, Keys};
 use crate::ops::hashjoin::raw::build_rows as rows;
 
 pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { kinds: &[(KindId::JoinInner, &EndMaker(make))], ..crate::ops::NONE };
@@ -86,13 +86,15 @@ pub(crate) const MARKS: usize = 104; // u64 the marks array's offset (L0-d), lai
 /// D3194 (join.rowfilter): log2 of the Bloom words laid past the KeyHash directory (strategies/rowfilter.rs), 0 for none;
 /// every lay-out of the HASH form writes it (bytes 112..120 hold the spill words SPILL / PBITS / SPILLED around it).
 pub(crate) const RF_BITS: usize = 114; // u8
+/// join.key.pack (keys.rs `packs`): the first image word holds the first key in its upper half, the second in its lower.
+pub(crate) const PACKED: usize = 116; // u8
 pub(crate) const F_COMPACT: u8 = 4;
 pub(crate) const F_RANGE: u8 = 1;
 pub(crate) const F_DUP: u8 = 2;
 /// L0-d: the lay-out moved the NULL-key records to the tail; `N` counts the keyed ones, `KEPT` the rest.
 pub(crate) const F_SPLIT: u8 = 8;
 /// AGA-08: `LO` / `HI` hold the first key part's range in a key of several image words whose first part is one word (the
-/// run-time filter's range over that column, rtfilter.rs); `F_RANGE` stays a one-word key's (the dense and list forms').
+/// run-time filter's range over that column, rtfilter.rs), or that word's own where it holds two keys (`PACKED`); `F_RANGE` stays a one-word key's (the dense and list forms').
 pub(crate) const F_RANGE0: u8 = 16;
 /// PS1-22: a one-key build whose key is a text fingerprint (rtfilter.rs `text_fp_key`: two `Fp128` words, rule A, a bytes-equal
 /// collation), stamped by the build and kept by the merges only when every partial holds it: join.rtfilter exports its keys
@@ -174,7 +176,7 @@ pub(crate) fn marked(b: &mut FunctionBuilder<'_>, marks: Value, recs: Value, rec
 struct BuildEnd<'g> {
     sh: Rc<Shape>,
     facts: &'g dyn gravity_decompose::catalog::Facts,
-    keys: PgVec<'g, KeySrc>,
+    keys: Keys<'g>,
     node: i32,
     /// A' (hoist.rs): the payload column that keeps a call's verdict in place of its code, the call and its value form.
     hoist: Option<(i16, ExId, ExprOut)>,
@@ -212,7 +214,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     };
     check_keys(px.gx.facts, node, decls, keys.len());
     let mcx = px.mcx();
-    let keys = keys.iter().zip(decls.iter()).map(|(n, d)| key_src(px, n, node, d)).collect_in(mcx);
+    let keys = Keys::of(px, keys, node, decls);
     // B4d (V4R-476): an arm of a build's Arms run other than its last appends records only: the run's last arm (the life
     // the probe reads) owns the shape, the empty-build reading (D276) and the rtfilter. D4054: of a pair run, `P'`'s copy
     let role = run_of(px, k, br.slot);
@@ -357,7 +359,7 @@ pub(crate) fn make_swapped<'g>(px: &mut Px<'g, '_>, s: &Swap) -> PgBox<'g, dyn E
     let Op::Join(JoinDesc::Probe { keys, decls, .. }) = &p.ops[s.at] else { crate::refuse!(node, Reason::Bug { payload: "a swap without its probe" }) };
     check_keys(px.gx.facts, node, decls, keys.len());
     let mcx = px.mcx();
-    let keys = keys.iter().zip(decls.iter()).map(|(n, d)| key_src(px, n, node, d)).collect_in(mcx);
+    let keys = Keys::of(px, keys, node, decls);
     let sh = crate::ops::hashjoin::build_side::shape_swapped(px, s);
     px.declare_proto(Proto::new(ProtoKind::BuildSide, s.build as u16).slot(sh.slot).peer(s.probe as u16).reading(0, rows));
     // PS1-21 / PS1-26 step 1: the swapped build's keys filter the scan the swap made the probe
@@ -474,8 +476,8 @@ impl BuildEnd<'_> {
             l_null
         });
         let mut lx = env.lx(b, self.node);
-        let im = image(&mut lx, self.node, cells, &self.keys[..]);
-        self.range0.set(im.words.words.len() > 1 && im.widths.first() == Some(&1));
+        let im = image(&mut lx, self.node, cells, &self.keys);
+        self.range0.set((im.words.words.len() > 1 || self.keys.pack) && im.widths.first() == Some(&1));
         let img = im.words.words;
         env.memo = lx.memo;
         let Some(l_null) = l else { return img };
@@ -595,7 +597,7 @@ impl EndMech for BuildEnd<'_> {
         self.sh.side.set(if side.count_ones() >= 2 { side } else { 0 });
         let full = 8 * (words + 1 + self.sh.cols() + crate::ops::hashjoin::layout::null_words(self.sh.cols()) + 2 * live.count_ones() as usize);
         self.sh.fp_live.set(live);
-        (self.sh.words.set(words as u8), self.sh.rec.set(full as u32), self.sh.range.set(words == 1));
+        (self.sh.words.set(words as u8), self.sh.rec.set(full as u32), self.sh.range.set(words == 1 && !self.keys.pack));
         if self.arms {
             self.sh.arm_form(self.node, (words as u8, full as u32, self.compact.get(), self.sh.vbits.get()));
         }
@@ -871,6 +873,7 @@ impl BuildEnd<'_> {
             fires::fire("lower.join.semikeys"); // shapecheck fire signal (D4904): a SEMI / ANTI build stamped to keep one record per key
         }
         st8(b, r, WORDS, self.sh.words.get());
+        st8(b, r, PACKED, self.keys.pack as u8);
         st8(b, r, PAY, self.sh.cols() as u8);
         st8(b, r, crate::ops::hashjoin::layout::PAY_HI, (self.sh.cols() >> 8) as u8);
         if self.compact.get() && self.sh.vbits.get() != 1 {

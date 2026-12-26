@@ -28,7 +28,7 @@ use types_nodes::jointype::JoinType;
 use crate::cell::At;
 use crate::frame::env::{BatchRows, Batched, Env};
 use crate::frame::row::RowVals;
-use crate::ops::hashjoin::keys::{image, key_cells, KeySrc, KeyVals};
+use crate::ops::hashjoin::keys::{image, key_cells, KeySrc, KeyVals, Keys};
 use crate::ops::hashjoin::probe::Probe;
 use crate::ops::hashjoin::strategies::rowfilter::{self, Live};
 use crate::ops::hashjoin::walk::{head_at, Hv};
@@ -134,6 +134,7 @@ pub(crate) fn block(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (
         let KeySrc::Col(a, tf, c) = *k else { return None };
         keys.push_in(KeySrc::Col(back(a)?, tf, c));
     }
+    let keys = p.keys.with(keys);
     let cols: PgVec<'_, i16> = keys.iter().map(|k| if let KeySrc::Col(a, ..) = k { *a } else { 0 }).collect_in(mcx);
     let cells = key_cells(b, env, p.node, row, &keys, None);
     let mut widths: PgVec<'_, u8> = mcx::reserved_in(cells.len(), mcx);
@@ -149,7 +150,7 @@ pub(crate) fn block(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (
     let m = mode();
     let (hs, firsts) = (array(b, 64 * rows.nw), array(b, 64 * rows.nw));
     let (kept, hits) = (array(b, rows.nw), array(b, rows.nw));
-    let key = (&cells, &widths[..], &keys[..]);
+    let key = (&cells, &widths[..], &keys);
     hashes(p, b, env, &hv, key, rows, (hs, firsts, kept), m.head_hint);
     each(b, env, (kept, rows.nw), Some(hits), true, &mut |b, env, t, bit, acc| {
         let at = b.ptr_add(hs, t, 8, 0);
@@ -227,7 +228,7 @@ fn each(b: &mut FunctionBuilder<'_>, env: &mut Env, (masks, nw): (Value, usize),
 
 /// Row `t`'s KeyHash: the image of `cells` moved `t` elements on (each lane `widths` bytes a row), kept in its slot of
 /// `hs`. The image's branch dominates nothing after it: its reads leave no memo entry.
-fn hashed(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (cells, widths, keys): (&KeyVals, &[u8], &[KeySrc]), hs: Value, t: Value) -> Value {
+fn hashed(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (cells, widths, keys): (&KeyVals, &[u8], &Keys<'_>), hs: Value, t: Value) -> Value {
     let moved: KeyVals<'_> = cells.iter().zip(widths).map(|(c, &w)| (c.0, b.ptr_add(c.1, t, w, 0), None, c.3)).collect_in(env.mcx);
     let outer = env.memo.set_aside();
     let mut lx = env.lx(b, p.node);
@@ -244,7 +245,7 @@ fn hashed(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (cells, wid
 /// test (the words stay in L2: D3194) drops a row (its first record 0 when every row walks, `rows.all`), and the block
 /// counts in the sample once while the window samples; with `hint`, each row that goes on hints its head's line.
 #[allow(clippy::type_complexity)]
-fn hashes(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, hv: &Hv, key: (&KeyVals, &[u8], &[KeySrc]), rows: BatchRows, (hs, firsts, kept): (Value, Value, Value), hint: bool) {
+fn hashes(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, hv: &Hv, key: (&KeyVals, &[u8], &Keys<'_>), rows: BatchRows, (hs, firsts, kept): (Value, Value, Value), hint: bool) {
     let set = (rows.masks, rows.nw);
     let plain = |b: &mut FunctionBuilder<'_>, env: &mut Env| {
         each(b, env, set, Some(kept), false, &mut |b, env, t, _, acc| {

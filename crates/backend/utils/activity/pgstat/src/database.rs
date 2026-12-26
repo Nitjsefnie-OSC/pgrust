@@ -126,7 +126,8 @@ pub fn pgstat_report_connect(dboid: Oid) {
 
 pub fn pgstat_report_disconnect(dboid: Oid) {
     debug_assert_eq!(dboid, MyDatabaseId());
-    if !pgstat_should_report_connstat() {
+    // A connection that failed before pgstat_report_connect was never counted as a session.
+    if !pgstat_should_report_connstat() || LAST_SESSION_REPORT_TIME.with(|c| c.get()) == 0 {
         return;
     }
     pending::with_state(|st| {

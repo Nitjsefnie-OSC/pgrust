@@ -13,5 +13,6 @@ types_storage = { path = "../../../../_support/types/types_storage" }
 types_hash = { path = "../../../../_support/types/hash" }
 xlogutils = { path = "../../transam/xlogutils" }
 xlogreader_seams = { path = "../../transam/xlogreader_seams" }
+xlogrecovery_seams = { path = "../../transam/xlogrecovery_seams" }
 bufmgr_seams = { path = "../../../storage/buffer/bufmgr_seams" }
 standby = { path = "../../../storage/ipc/standby" }

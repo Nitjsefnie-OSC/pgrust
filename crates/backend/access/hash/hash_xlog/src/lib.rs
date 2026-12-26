@@ -730,6 +730,16 @@ fn replay_add_tuples(buffer: Buffer, ntups: u16, data: &[u8], who: &str) -> PgRe
     Ok(())
 }
 
+/// The cleanup lock on the primary bucket page (block 0) that keeps standby scans out while tuples move. Without
+/// hot standby there are none, and the page must not even be read: these records carry no image of it, and one on
+/// disk torn by a crash or a base backup is only repaired by an image later in the WAL.
+fn lock_primary_bucket(record: &XLogReaderState) -> PgResult<Buffer> {
+    if !xlogrecovery_seams::hot_standby_active::call() {
+        return Ok(InvalidBuffer);
+    }
+    Ok(XLogReadBufferForRedoExtended(record, 0, ReadBufferMode::Normal, true)?.1)
+}
+
 fn hash_xlog_move_page_contents(record: &mut XLogReaderState) -> PgResult<()> {
     let lsn = record.EndRecPtr;
     let xldata = main_data(record);
@@ -745,8 +755,7 @@ fn hash_xlog_move_page_contents(record: &mut XLogReaderState) -> PgResult<()> {
         action = a;
         writebuf = w;
     } else {
-        let (_, b) = XLogReadBufferForRedoExtended(record, 0, ReadBufferMode::Normal, true)?;
-        bucketbuf = b;
+        bucketbuf = lock_primary_bucket(record)?;
         let (a, w) = XLogReadBufferForRedo(record, 1)?;
         action = a;
         writebuf = w;
@@ -808,8 +817,7 @@ fn hash_xlog_squeeze_page(record: &mut XLogReaderState) -> PgResult<()> {
         action = a;
         writebuf = w;
     } else {
-        let (_, b) = XLogReadBufferForRedoExtended(record, 0, ReadBufferMode::Normal, true)?;
-        bucketbuf = b;
+        bucketbuf = lock_primary_bucket(record)?;
         if ntups > 0 || is_prev_bucket_same_wrt {
             let (a, w) = XLogReadBufferForRedo(record, 1)?;
             action = a;
@@ -962,8 +970,7 @@ fn hash_xlog_delete(record: &mut XLogReaderState) -> PgResult<()> {
         action = a;
         deletebuf = d;
     } else {
-        let (_, b) = XLogReadBufferForRedoExtended(record, 0, ReadBufferMode::Normal, true)?;
-        bucketbuf = b;
+        bucketbuf = lock_primary_bucket(record)?;
         let (a, d) = XLogReadBufferForRedo(record, 1)?;
         action = a;
         deletebuf = d;
@@ -1141,6 +1148,13 @@ pub fn init_seams() {}
 #[cfg(test)]
 mod redo_bounds_tests {
     use super::*;
+
+    #[test]
+    fn primary_bucket_is_not_read_without_hot_standby() {
+        // PostgreSQL ed2cc619: it may be torn until a later record's image repairs it. The empty record would fail a read.
+        xlogrecovery_seams::hot_standby_active::set(|| false);
+        assert_eq!(lock_primary_bucket(&XLogReaderState::default()).unwrap(), InvalidBuffer);
+    }
 
     // XLogRecGetBlockTag (xlogreader.c:1993-2008): a block reference the record
     // never registered is elog(ERROR, "could not locate backup block with ID %d

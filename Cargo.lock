@@ -9382,6 +9382,7 @@ dependencies = [
  "types_hash",
  "types_storage",
  "xlogreader_seams",
+ "xlogrecovery_seams",
  "xlogutils",
 ]
 

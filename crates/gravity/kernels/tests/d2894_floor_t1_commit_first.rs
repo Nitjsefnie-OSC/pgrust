@@ -4,7 +4,7 @@
 //! modeled share under the floor, a compact first re-read the whole pool every time it filled (a two-key group-by at W0 1.08x).
 //! A set operation side's reservation (no `RESERVE_FLOOR`) keeps option c''s order: compact first, commit only when the
 //! compact leaves no room. Either way every row is held and nothing spills. A floor's pool of `T1_FOLD_FIRST` bytes folds
-//! before it doubles where that halves its records, and doubles as before where its keys do not repeat.
+//! before it doubles where five eighths of its records stay at most, and doubles as before where its keys do not repeat.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -171,6 +171,9 @@ fn a_large_floor_folds_before_it_doubles_where_keys_repeat() {
     assert_eq!(flags & (T1_FLOOR | T1_NOFOLD), T1_FLOOR, "a floor that never ran out");
     assert_eq!(rows, nrows, "every row held");
     assert!(recs < nrows / 2 && pool < 2 * T1_FOLD_FIRST + T1_FOLD_FIRST / 8, "repeated keys fold in place: {recs} records, a pool of {pool}");
+    // seven twelfths of a full pool's records stay: still folded, the pool as it was
+    let (_, _, rows, _, same) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, pool / rec * 7 / 12);
+    assert_eq!((rows, same), (nrows, pool), "a fold that frees three eighths of the pool spares its doubling");
     let (flags, _, rows, recs, pool) = fold_over(&LARGE_COUNTS, large_host, LARGE_RESERVE, false, nrows, nrows);
     assert_eq!(flags & (T1_FLOOR | T1_NOFOLD), T1_FLOOR, "a floor that never ran out");
     assert_eq!((rows, recs), (nrows, nrows), "every row held, each its own record");

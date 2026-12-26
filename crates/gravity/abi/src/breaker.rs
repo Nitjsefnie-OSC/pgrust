@@ -4145,7 +4145,7 @@ impl T1 {
     /// twice and the merge folds them); its emptied tail blocks are dropped and the kept blocks packed down to the pool's
     /// start in pool order (a block's new index is its rank, never above its own), so the freed blocks are taken again.
     /// `index`: scratch, a power of two at least twice `longest_chain`; `map`: scratch, `nblocks` long; `most`: the records
-    /// of four read that the sample may keep for the fold to go on. The records held, and whether every chain was folded.
+    /// of eight read that the sample may keep for the fold to go on. The records held, and whether every chain was folded.
     /// # Safety
     /// `this` is a live table with no appender open; `fold` writes `into` only.
     pub unsafe fn compact(this: *mut T1, index: &mut [u32], map: &mut [u32], most: u64, fold: &mut dyn FnMut(*mut u8, *const u8) -> bool) -> (u64, bool) {
@@ -4226,10 +4226,10 @@ impl T1 {
             *next.add(wb as usize) = NO_BLOCK;
             *heads.add(part) = ((bb - wi * rec) as u64) << HEAD_LEFT | ((*this).block_ptr(wb) as usize + wi * rec) as u64;
             // a key's partition is its hash's top bits, so the chains sample the keys alike: once the chains folded so far
-            // read `COMPACT_SAMPLE` records, a fold keeping more than `most` quarters of them frees too little (three stop no
+            // read `COMPACT_SAMPLE` records, a fold keeping more than `most` eighths of them frees too little (six stop no
             // spill), and the walk over the other chains is not paid
             (s_read, s_held) = (s_read + read as u64, s_held + (held - start));
-            sampled = s_read >= T1::COMPACT_SAMPLE && 4 * s_held > most * s_read;
+            sampled = s_read >= T1::COMPACT_SAMPLE && 8 * s_held > most * s_read;
         }
         ((*this).next_block, (*this).buffered) = (T1::pack_blocks(this, map), held);
         (held, !sampled)

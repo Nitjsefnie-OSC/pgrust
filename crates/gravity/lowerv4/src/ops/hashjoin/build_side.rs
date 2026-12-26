@@ -442,6 +442,20 @@ mod tests {
         r.err().and_then(|e| e.downcast::<Refusal>().ok()).is_some_and(|r| r.reason.to_string().contains("(D2854)"))
     }
 
+    /// join.side: the columns outside the record take no word and no NULL bit of it; the others close up, the image's word last.
+    #[test]
+    fn columns_kept_outside_leave_the_record_closed_up() {
+        let s = super::new_shape(2, 2, None, vec![1, 2, 3, 4, 5], false);
+        s.words.set(2);
+        assert_eq!((s.cols(), s.side_col(), s.pay_off(4), s.null_at(4)), (5, None, 56, (16, 36)));
+        s.side.set(0b01101);
+        assert_eq!((s.cols(), s.side_col()), (3, Some(2)));
+        assert_eq!([0, 2, 3].map(|i| s.side_at(i)), [Some(0), Some(1), Some(2)]);
+        assert_eq!((s.side_at(1), s.pay_off(1), s.null_at(1)), (None, 24, (16, 32)));
+        assert_eq!((s.side_at(4), s.pay_off(4), s.null_at(4)), (None, 32, (16, 33)));
+        assert_eq!(s.word_off(2), 40, "the image's word");
+    }
+
     /// D2854: the arms of one build's Arms run settle one form per payload column. A column one arm writes NULL in every
     /// row (a seeded drain's probe-side column) keeps the form of the arm with values, whichever arm comes first; words of
     /// two widths are one form; two arms with values in different forms (rep or image bit) or two record forms refuse.

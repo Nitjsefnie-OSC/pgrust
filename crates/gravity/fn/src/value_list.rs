@@ -62,13 +62,86 @@ unsafe fn grow(s: &mut NumDyn, held: *mut NumNode, alloc: impl FnOnce(usize) -> 
 fn cont(v: &mut [i64], p: f64) -> f64 {
     let last = (v.len() - 1) as f64;
     let (lo, hi) = ((p * last).floor(), (p * last).ceil());
-    let (_, &mut first, above) = v.select_nth_unstable(lo as usize);
+    let part = narrow(v, lo as usize);
+    let (v, past) = v.split_at_mut(part.end);
+    let (_, &mut first, above) = v[part.start..].select_nth_unstable(lo as usize - part.start);
     let first = f64::from_bits(flip(first) as u64);
     if lo == hi {
         return first;
     }
-    let second = f64::from_bits(flip(*above.iter().min().expect("a rank above")) as u64);
+    let second = f64::from_bits(flip(*above.iter().min().or(past.iter().min()).expect("a rank above")) as u64);
     lerp(p, last, lo, first, second)
+}
+
+/// Fewer values than this are ranked as they lie.
+const FEW: usize = 48;
+
+/// A part of `v`, which it reorders, that holds rank `k`: no value before it is larger than one in it, none behind it
+/// smaller. All of `v` where the processor has no AVX-512.
+fn narrow(v: &mut [i64], k: usize) -> core::ops::Range<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if v.len() > FEW && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: the processor has both
+        return unsafe { narrow_avx512(v, k) };
+    }
+    0..v.len()
+}
+
+/// `narrow` to `FEW` values or to values all alike, by pivots near the rank out of nine samples.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,popcnt")]
+fn narrow_avx512(v: &mut [i64], k: usize) -> core::ops::Range<usize> {
+    const SAMPLES: usize = 9;
+    let (mut lo, mut hi) = (0, v.len());
+    let mut spare = Vec::with_capacity(v.len() + 8); // alloc: Exec
+    while hi - lo > FEW {
+        let part = &mut v[lo..hi];
+        let step = part.len() / SAMPLES;
+        let mut s: [i64; SAMPLES] = core::array::from_fn(|i| part[step / 2 + i * step]);
+        s.sort_unstable();
+        let pivot = s[((k - lo) * SAMPLES / part.len()).clamp(1, SAMPLES - 2)];
+        let mut below = split::<false>(part, pivot, &mut spare);
+        if below == 0 {
+            // the least value of the part: those like it go to the front
+            below = split::<true>(part, pivot, &mut spare);
+            if k < lo + below {
+                return lo..lo + below;
+            }
+        }
+        if k < lo + below { hi = lo + below } else { lo += below }
+    }
+    lo..hi
+}
+
+/// The values of `v` below `p` (with `ALIKE` those equal to it too) moved to its front, the others behind them: how many.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,popcnt")]
+fn split<const ALIKE: bool>(v: &mut [i64], p: i64, spare: &mut Vec<i64>) -> usize {
+    use core::arch::x86_64::*;
+    assert!(spare.capacity() >= v.len() + 8);
+    let pivot = _mm512_set1_epi64(p);
+    let (mut front, mut rest) = (0, 0);
+    for at in (0..v.len()).step_by(8) {
+        let live: __mmask8 = if v.len() - at >= 8 { 0xff } else { (1 << (v.len() - at)) - 1 };
+        // SAFETY: only the `live` words are read; `front <= at`, and the words written there are at most those read so far
+        // (a whole vector's store ends by `at + 8`, the masked one after `front + its values`); `rest <= at` in `spare`
+        unsafe {
+            let x = _mm512_maskz_loadu_epi64(live, v.as_ptr().add(at));
+            let low = if ALIKE { _mm512_mask_cmple_epi64_mask(live, x, pivot) } else { _mm512_mask_cmplt_epi64_mask(live, x, pivot) };
+            let (packed, n) = (_mm512_maskz_compress_epi64(low, x), low.count_ones());
+            if live == 0xff {
+                _mm512_storeu_si512(v.as_mut_ptr().add(front).cast(), packed);
+            } else {
+                _mm512_mask_storeu_epi64(v.as_mut_ptr().add(front), ((1u32 << n) - 1) as __mmask8, packed);
+            }
+            _mm512_storeu_si512(spare.as_mut_ptr().add(rest).cast(), _mm512_maskz_compress_epi64(live & !low, x));
+            front += n as usize;
+            rest += (live & !low).count_ones() as usize;
+        }
+    }
+    // SAFETY: `front + rest` is `v`'s length, and the loop wrote `rest` words of `spare`
+    unsafe { core::ptr::copy_nonoverlapping(spare.as_ptr(), v.as_mut_ptr().add(front), rest) };
+    front
 }
 
 /// percentile_cont at fraction `p` over list `s`; `None` when it is empty. A fraction out of range raises, as PostgreSQL's.
@@ -223,6 +296,45 @@ mod tests {
             }
             v.clear();
         }
+    }
+
+    /// The part `narrow` leaves holds its rank, whatever the length, the repeats and the order: the values about it are
+    /// those of the sorted list, and none is lost.
+    #[test]
+    fn a_narrowed_part_holds_its_rank() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut narrowed = 0;
+        for n in (1..300).chain([1000, 1003, 4096, 20_001]) {
+            for spread in [1, 2, 5, 1000, u64::MAX] {
+                let made: Vec<i64> = (0..n).map(|_| (next() % spread) as i64 - 2).collect();
+                let mut sorted = made.clone();
+                sorted.sort_unstable();
+                let rising = sorted.clone();
+                let falling = sorted.iter().rev().copied().collect::<Vec<_>>();
+                for given in [made, rising, falling] {
+                    for k in [0, n / 2, n * 9 / 10, n - 1, next() as usize % n] {
+                        let mut v = given.clone();
+                        let part = narrow(&mut v, k);
+                        assert!(part.contains(&k));
+                        narrowed += (part.len() < n) as usize;
+                        let (low, high) = (v[part.clone()].iter().min().unwrap(), v[part.clone()].iter().max().unwrap());
+                        assert!(v[..part.start].iter().all(|x| x <= low) && v[part.end..].iter().all(|x| x >= high), "{n} values, rank {k}");
+                        v[part.clone()].sort_unstable();
+                        assert_eq!(v[k], sorted[k], "{n} values, rank {k}");
+                        v.sort_unstable();
+                        assert_eq!(v, sorted, "{n} values, rank {k}");
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(narrowed > 0, std::arch::is_x86_feature_detected!("avx512f"));
     }
 
     const SIGN_BIT: u64 = 1 << 63;

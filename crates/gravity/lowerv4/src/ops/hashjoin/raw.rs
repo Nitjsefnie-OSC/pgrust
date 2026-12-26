@@ -8,10 +8,8 @@
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use gravity_abi::hash::KeyHash;
-use gravity_abi::limits::JOIN_KEY_IMAGE_WORDS;
 use gravity_abi::status::UNSUPPORTED_SHAPE;
 use gravity_driver::{Error, Partial, PartitionPlan, Region, State};
-use gravity_kernels::table::image::AlignedImage;
 
 use crate::ops::hashjoin::layout;
 use crate::ops::hashjoin::build::{ALLOW, A_DENSE, A_KEEP, A_MARKS, BITS, DENSE, DIR, D_CSTR, D_VARLENA, EMPTY, END, FAILED, FLAGS, FORM, F_COMPACT, F_DUP, F_FP128, F_RANGE, F_RANGE0, F_SPLIT, GUARD, GUARD_BUCKETS, HASH, HDR, HI, KEPT, KIND, LIMIT, LO, LOW, MARKS, N, NULLKEY, PHASE, REC, RF_BITS, SLOTS, TOP, WORDS};
@@ -65,11 +63,12 @@ impl Rt {
     }
 
     pub unsafe fn hash(&self, i: usize) -> KeyHash {
-        let mut w = AlignedImage([0u64; JOIN_KEY_IMAGE_WORDS]);
-        for (j, x) in w.0.iter_mut().enumerate().take(self.words) {
-            *x = rd::<u64>(self.rec(i), 8 * j);
+        let k = self.rec(i);
+        if self.words == 1 {
+            return KeyHash::word(rd::<u64>(k, 0));
         }
-        KeyHash::of(&w.0[..self.words])
+        // aligned, as the link behind them (`link`): hashed where they lie
+        KeyHash::of(core::slice::from_raw_parts(k as *const u64, self.words))
     }
 
     pub unsafe fn link(&self, i: usize) -> *mut u64 {

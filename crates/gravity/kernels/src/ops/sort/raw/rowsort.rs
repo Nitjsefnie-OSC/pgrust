@@ -529,14 +529,13 @@ unsafe fn image_into(run: *mut u8, ptr: *const u8, len: u32, slot_off: u64, rec_
         return if r.len == 0 { want_room(run, r, alloc) } else { 1 };
     };
     let dst = run.add(top as usize);
-    // the padding behind the image, zeroed before the copy: `var_alloc` gives at least these 16 bytes
-    dst.add(alloc as usize - 16).cast::<u128>().write_unaligned(0);
     if raw {
-        mcx::copy_short(ptr, dst, len as usize);
+        core::ptr::copy_nonoverlapping(ptr, dst, len as usize);
     } else {
         (dst as *mut u32).write_unaligned(size << 2);
-        mcx::copy_short(ptr, dst.add(4), len as usize);
+        core::ptr::copy_nonoverlapping(ptr, dst.add(4), len as usize);
     }
+    core::ptr::write_bytes(dst.add(size as usize), 0, (alloc - size) as usize);
     let row_off = SORTRUN_HDR + r.len as usize * r.row_bytes as usize;
     let slot = run.add(row_off + slot_off as usize);
     (slot as *mut u32).write_unaligned(size);

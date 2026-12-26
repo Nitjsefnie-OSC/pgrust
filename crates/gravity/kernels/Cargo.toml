@@ -14,7 +14,6 @@ doctest = false
 gravity_abi = { path = "../abi" }
 gravity_dict = { path = "../dict" }
 gravity_fn = { path = "../fn" }
-mcx = { path = "../../_support/mcx" }
 
 [dev-dependencies]
 # the integration-test rig, compiled once as a lib (BD-12): the test files say `use gravity_kernels_rig as common;`

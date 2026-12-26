@@ -8806,7 +8806,6 @@ dependencies = [
  "gravity_fn",
  "gravity_kernels_rig",
  "gravity_program",
- "mcx",
  "pg_locale_seams",
 ]
 

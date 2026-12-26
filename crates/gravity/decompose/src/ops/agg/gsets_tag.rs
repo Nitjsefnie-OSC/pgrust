@@ -63,8 +63,7 @@ pub(super) const CASCADE_NO_LATE: &str = "gsets.cascade_no_late";
 pub(super) const CASCADE_NO_SETS: &str = "gsets.cascade_no_sets";
 pub(super) const CASCADE_NO_LAYOUT: &str = "gsets.cascade_no_layout";
 /// `CASCADE_NO_LAYOUT`'s cause: a grouped DISTINCT's form, a key the sets do not declare, a hosted state (no record slot
-/// of a frozen kind), an order-keyed numeric extreme, a list beside the record (a merge links the finer set's own nodes,
-/// which that set still emits) or a final the owners' merge does not take.
+/// of a frozen kind), an order-keyed numeric extreme or a final the owners' merge does not take.
 const CASCADE_NO_LAYOUT_FORM: &str = "gsets.cascade_no_layout.form";
 const CASCADE_NO_LAYOUT_KEYS: &str = "gsets.cascade_no_layout.keys";
 const CASCADE_NO_LAYOUT_HOSTED: &str = "gsets.cascade_no_layout.hosted";
@@ -95,8 +94,11 @@ fn strict_sub(s: &Sets<'_, '_>, i: usize, j: usize) -> bool {
 /// Whether aggregate `r` merges as the owners merge a group's partial records: a built-in call (no DISTINCT, ORDER BY,
 /// direct argument or SubPlan) whose class has a combine function and folds alike in any order (`facts::order::order_free`,
 /// the check the parallel fold reads: a float sum's partial order is the parallel fold's already).
-fn cascade_agg(r: Node<'_>) -> bool {
+fn cascade_agg(b: &Builder<'_, '_>, r: Node<'_>) -> bool {
     let Some(ag) = r.as_aggref() else { return false };
+    if crate::facts::order::value_listed(b, ag) {
+        return !expr::has_subplan(r); // its values lie in the record's list, which a coarser set reads (abi `NumDyn::borrow_sides`)
+    }
     let Some(row) = super::trans::table::row(ag.aggfnoid) else { return false };
     let mods = Mods { distinct: ag.aggdistinct.len() as u8, order: ag.aggorder.len() as u8, filter: ag.aggfilter.is_some(), direct: ag.aggdirectargs.len() as u8, split: Split::of(ag.aggsplit), star: ag.aggstar };
     row.kind == b'n' && ag.aggkind as u8 == b'n' && !row.combinefn.is_empty() && mods.distinct == 0 && mods.order == 0 && mods.direct == 0 && !expr::has_subplan(r) && !matches!(row.class, Class::User | Class::Collect(_) | Class::OrderedSet(_) | Class::Hypothetical(_)) && crate::facts::order::order_free(row.class, &mods)
@@ -116,7 +118,7 @@ pub(super) fn cascade_plan<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>, s: &Sets<'_,
     };
     let mut aggs = true;
     for e in a.plan.targetlist.iter().chain(a.plan.qual.iter()) {
-        expr::run_aggrefs(e, &mut |r| aggs &= cascade_agg(r));
+        expr::run_aggrefs(e, &mut |r| aggs &= cascade_agg(b, r));
     }
     if !aggs {
         return decline(CASCADE_NO_AGG);
@@ -436,7 +438,7 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
         Some(CASCADE_NO_LAYOUT_KEYS)
     } else if sh.aggs.iter().any(|d| d.slot == NONE || d.trans.abi().is_none()) {
         Some(CASCADE_NO_LAYOUT_HOSTED)
-    } else if sh.aggs.iter().any(|d| matches!(d.reg, Register::MinNumDyn | Register::MaxNumDyn) || matches!(d.final_, FinalForm::Partial | FinalForm::Distinct | FinalForm::OrderedFold | FinalForm::PairCount | FinalForm::PairFold)) || sh.slots.iter().any(|k| matches!(k, SlotKind::SumNumDyn | SlotKind::AvgNumDyn)) {
+    } else if sh.aggs.iter().any(|d| matches!(d.reg, Register::MinNumDyn | Register::MaxNumDyn) || matches!(d.final_, FinalForm::Partial | FinalForm::Distinct | FinalForm::OrderedFold | FinalForm::PairCount | FinalForm::PairFold)) {
         Some(CASCADE_NO_LAYOUT_FOLD)
     } else {
         None

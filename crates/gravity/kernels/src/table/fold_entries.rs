@@ -673,6 +673,9 @@ crate::contract::host! {
         if buf.is_null() {
             return unsupported(UNSUPPORTED_SCRATCH);
         }
+        // states whose side values the parent keeps: it emits them too, and other sets are folded from it meanwhile
+        let sided = |k: &SlotKind| matches!(k, SlotKind::SumNumDyn | SlotKind::AvgNumDyn);
+        let any_sided = layout.slot_kinds().iter().any(sided);
         let mut r = Ok(());
         crate::table::emit::claim_records(ctx, o, size, &mut |base, off, m| {
             for i in 0..m {
@@ -697,6 +700,15 @@ crate::contract::host! {
                     }
                 }
                 let rec = Rec::at(buf, layout);
+                for (j, _) in layout.slot_kinds().iter().enumerate().filter(|(_, k)| any_sided && sided(k)) {
+                    let images = T1::img_words((*st).t.ptr());
+                    let node = |need| gravity_abi::breaker::img_bump(images, need, |bytes| gravity_abi::program::pin(ctx, bytes));
+                    if !rec.borrow_num_sides(j, node) {
+                        pin_refused(size_of::<gravity_abi::breaker::NumNode>());
+                        r = Err(gravity_abi::status::raised(gravity_abi::status::raise::bit(gravity_abi::status::raise::HOST)));
+                        return;
+                    }
+                }
                 r = locate(ctx, st, rec.keys()).and_then(|d| Rec::at(d, layout).fold(&rec).map_err(o_status));
             }
         });

@@ -270,6 +270,11 @@ impl NumNode {
         alloc::boxed::Box::leak(alloc::boxed::Box::new(NumNode { next: core::ptr::null_mut(), len, cap: 0, raw })) // alloc: Cold
     }
 
+    /// Whether another state reads the node's payload too, so that nobody may write to it (`NumDyn::borrow_sides`).
+    pub fn shared(&self) -> bool {
+        self.cap == 0
+    }
+
     /// Whether the node holds one value (else a chain).
     pub fn single(&self) -> bool {
         self.len != NUM_NODE_CHAIN
@@ -339,6 +344,18 @@ impl NumDyn {
         }
         (*last).next = then;
         self.set_side(first, h + n);
+    }
+
+    /// Names the held side values by the one node `at`, so that a merge links that node and writes nothing of theirs: a
+    /// state read by two merges at once. Their first node is marked (`NumNode::shared`).
+    /// # Safety
+    /// The state has side values, live as long as `at`, room for a node that nobody else holds.
+    pub unsafe fn borrow_sides(&mut self, at: *mut NumNode) {
+        let (first, n) = (self.side(), self.sides());
+        // the sets folded from one record may mark it at once
+        core::sync::atomic::AtomicU32::from_ptr(core::ptr::addr_of_mut!((*first).cap)).store(0, core::sync::atomic::Ordering::Relaxed);
+        at.write(NumNode { next: core::ptr::null_mut(), len: NUM_NODE_CHAIN, cap: 0, raw: [first as usize as u64, n] });
+        self.set_side(at, 1);
     }
 
     /// `f` over every side value, until it fails.
@@ -1433,6 +1450,22 @@ impl<'a> Rec<'a> {
         let o = self.off(j);
         let n = if self.layout.slot_kind(j) == SlotKind::AvgNumDyn { self.u64_at(o + 24) } else { 0 };
         NumDyn { lo: self.u64_at(o), hi: self.u64_at(o + 8), tail: self.u64_at(o + 16), n }
+    }
+
+    /// The side values of slot `j`, if it holds any, named by a node of `alloc`'s (`NumDyn::borrow_sides`): `false`, it refused.
+    /// # Safety
+    /// As `borrow_sides`; the record is the caller's alone.
+    pub unsafe fn borrow_num_sides(&self, j: usize, alloc: impl FnOnce(usize) -> *mut u8) -> bool {
+        let mut s = self.num_dyn(j);
+        if !self.valid(j) || s.sides() == 0 {
+            return true;
+        }
+        let at = alloc(size_of::<NumNode>());
+        if !at.is_null() {
+            s.borrow_sides(at.cast());
+            self.set_u64(self.off(j) + 16, s.tail);
+        }
+        !at.is_null()
     }
 
     /// `NumDyn::merge` of a source's state into slot `j`.
@@ -6251,6 +6284,51 @@ mod num_add_tests {
         c.merge(&e);
         c.merge(&of(1, 0, &[]));
         assert_eq!((c.special(), c.lo as i64, c.n), (true, NUM_SP_NAN, 5));
+    }
+
+    /// Two states folded from the same sources, both alive: each holds every side value once, the sources read as before.
+    #[test]
+    fn num_dyn_sides_are_borrowed() {
+        extern crate std;
+        use std::{boxed::Box, vec::Vec};
+        let read = |s: &NumDyn| {
+            let mut out = Vec::new(); // alloc: Cold
+            // SAFETY: every node made here lives on
+            let all: Result<(), ()> = unsafe { s.each_side(&mut |p| Ok(out.push((*p).raw[0]))) };
+            all.unwrap();
+            out.sort();
+            out
+        };
+        let sources: Vec<NumDyn> = (0..40u64).map(|i| {
+            let mut s = NumDyn { n: 1, ..NumDyn::default() };
+            // SAFETY: chains of one node, just made
+            (0..i % 4).for_each(|k| unsafe { s.join(NumNode::leaked(0, [10 * i + k, 0]), 1) });
+            s
+        }).collect(); // alloc: Cold
+        let want: Vec<Vec<u64>> = sources.iter().map(read).collect(); // alloc: Cold
+        let fold = |every: usize| {
+            let mut all = NumDyn::default();
+            for s in sources.iter().step_by(every) {
+                let mut s = *s;
+                if s.sides() != 0 {
+                    // SAFETY: the source's nodes and the new one live on
+                    unsafe { s.borrow_sides(Box::leak(Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [0; 2] }))) }; // alloc: Cold
+                }
+                all.merge(&s);
+            }
+            all
+        };
+        let (a, b) = (fold(1), fold(3));
+        // a state folded from a borrowed one, as a coarser set from a coarser set
+        let mut c = b;
+        // SAFETY: as above
+        unsafe { c.borrow_sides(Box::leak(Box::new(NumNode { next: core::ptr::null_mut(), len: 0, cap: 0, raw: [0; 2] }))) }; // alloc: Cold
+        for (s, every) in [(a, 1), (b, 3), (c, 3)] {
+            let mut all: Vec<u64> = want.iter().step_by(every).flatten().copied().collect(); // alloc: Cold
+            all.sort();
+            assert_eq!(read(&s), all);
+        }
+        assert!(sources.iter().map(read).eq(want.iter().cloned()) && sources.iter().filter(|s| s.sides() != 0).all(|s| unsafe { (*s.side()).shared() }));
     }
 
     /// An owner folds a partition again from sources it only read, maybe after a pass broken off midway: every pass, in any

@@ -415,9 +415,8 @@ fn write_buffer_begin_gates_on_switch_and_am() {
     // ON: arms for the heap AM only (an armed buffer starts empty).
     crate::write_buffer::write_multi_insert_set_for_tests(true);
     let buf = crate::write_buffer::write_buffer_begin(&heap).expect("armed for heap");
-    assert_eq!(buf.nused, 0);
     assert_eq!(buf.bytes, 0);
-    assert!(buf.slots.is_empty());
+    assert!(buf.tuples.is_empty());
     assert!(crate::write_buffer::write_buffer_begin(&foreign).is_none());
     // The F-1 cross-check's multi-insert census pin: the W1 write buffer is
     // the only non-COPY table_multi_insert driver in-tree, and it must

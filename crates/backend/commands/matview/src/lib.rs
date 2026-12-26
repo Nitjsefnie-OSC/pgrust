@@ -673,7 +673,6 @@ fn transientrel_shutdown<'mcx>(state: &mut TransientRelState<'mcx>) -> PgResult<
     if let Some(mut buf) = state.mibuf.take() {
         if let Some(rel) = state.rel.as_ref() {
             tableam::write_buffer::write_buffer_flush(
-                state.mcx,
                 rel,
                 &mut buf,
                 state.output_cid,

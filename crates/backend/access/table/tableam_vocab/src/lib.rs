@@ -201,19 +201,19 @@ pub struct BulkInsertStateData {
 /// buffer/flush logic lives in `tableam::write_buffer` (this crate sits below
 /// the AM crates so the receiver states in the command seams can carry it).
 ///
-/// std Vec: SlotData owns droppy state via the arena-erased views (buffer
-/// pins, SHOULDFREE images); the pool lives for the statement and is dropped
-/// (never flushed) on the statement's Err path, C's CopyMultiInsertBuffer
-/// abort discipline.
+/// The rows are formed in `images`, reset by each flush; `tuples` are views of them. Dropped (never flushed) on the
+/// statement's Err path, C's CopyMultiInsertBuffer abort discipline.
 pub struct WriteMultiInsertBuffer<'mcx> {
-    pub slots: Vec<::types_slot::SlotData<'mcx>>,
-    pub nused: usize,
+    pub tuples: Vec<::types_tuple::HeapTupleData<'static>>,
+    pub images: Box<::mcx::MemoryContext>,
     pub bytes: usize,
+    /// The slot of a row that is inserted alone (to be toasted).
+    pub own: Option<::types_slot::SlotData<'mcx>>,
 }
 
 impl<'mcx> WriteMultiInsertBuffer<'mcx> {
     pub fn new() -> Self {
-        WriteMultiInsertBuffer { slots: Vec::new(), nused: 0, bytes: 0 }
+        WriteMultiInsertBuffer { tuples: Vec::new(), images: Box::new(::mcx::MemoryContext::new_bump("WriteMultiInsertBuffer")), bytes: 0, own: None }
     }
 }
 

@@ -4,6 +4,7 @@ use types_core::{
 };
 use types_error::PgResult;
 use types_storage::buf::BufferAccessStrategyType;
+use types_storage::bufpage::SizeOfPageHeaderData;
 use types_storage::{ReadBufferMode, RelFileLocator, RelFileLocatorBackend};
 
 use crate::ops::{
@@ -18,6 +19,7 @@ fn RelationCopyStorageUsingBuffer(
     dstlocator: RelFileLocator,
     fork_num: ForkNumber,
     permanent: bool,
+    page_std: bool,
 ) -> PgResult<()> {
     let use_wal = transam_xlog_seams::xlog_standby_info_active::call()
         && (permanent || fork_num == ForkNumber::INIT_FORKNUM);
@@ -85,7 +87,11 @@ fn RelationCopyStorageUsingBuffer(
         MarkBufferDirty(dst_buf)?;
 
         if use_wal {
-            xloginsert_seams::log_newpage_buffer::call(dst_buf, true)?;
+            // SAFETY: as above, the page is pinned and exclusively locked.
+            let page = unsafe {
+                core::slice::from_raw_parts(BufferGetPagePtr(dst_buf).as_ptr().cast_const(), BLCKSZ)
+            };
+            xloginsert_seams::log_newpage_buffer::call(dst_buf, page_std || hole_is_zero(page))?;
         }
 
         init_small::globals::EndCriticalSection();
@@ -104,10 +110,20 @@ fn RelationCopyStorageUsingBuffer(
     Ok(())
 }
 
+/// Whether what XLogRecordAssemble leaves out of a "standard" page's image (between pd_lower and pd_upper) is all
+/// zero, as replay makes it.
+fn hole_is_zero(page: &[u8]) -> bool {
+    let lower = u16::from_ne_bytes([page[12], page[13]]) as usize;
+    let upper = u16::from_ne_bytes([page[14], page[15]]) as usize;
+    lower >= SizeOfPageHeaderData && upper > lower && upper <= BLCKSZ && page[lower..upper].iter().all(|&b| b == 0)
+}
+
+/// `mainfork_page_std`: the main fork's pages are known to have the standard layout; the other forks' never have.
 pub fn CreateAndCopyRelationData(
     src_rlocator: RelFileLocator,
     dst_rlocator: RelFileLocator,
     permanent: bool,
+    mainfork_page_std: bool,
 ) -> PgResult<()> {
     let relpersistence = if permanent {
         RELPERSISTENCE_PERMANENT
@@ -120,7 +136,7 @@ pub fn CreateAndCopyRelationData(
 
     catalog_storage_seams::relation_create_storage::call(dst_rlocator, relpersistence, false)?;
 
-    RelationCopyStorageUsingBuffer(src_rlocator, dst_rlocator, ForkNumber::MAIN_FORKNUM, permanent)?;
+    RelationCopyStorageUsingBuffer(src_rlocator, dst_rlocator, ForkNumber::MAIN_FORKNUM, permanent, mainfork_page_std)?;
 
     for fork_i in (ForkNumber::MAIN_FORKNUM as i32 + 1)..=(MAX_FORKNUM as i32) {
         let fork_num = ForkNumber::from_i32(fork_i).expect("fork range");
@@ -131,7 +147,7 @@ pub fn CreateAndCopyRelationData(
                 catalog_storage_seams::log_smgrcreate::call(dst_rlocator, fork_num)?;
             }
 
-            RelationCopyStorageUsingBuffer(src_rlocator, dst_rlocator, fork_num, permanent)?;
+            RelationCopyStorageUsingBuffer(src_rlocator, dst_rlocator, fork_num, permanent, false)?;
         }
     }
     Ok(())

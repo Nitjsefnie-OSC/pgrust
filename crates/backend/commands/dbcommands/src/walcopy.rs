@@ -2,11 +2,11 @@ use elog::{ereport, PCT_M};
 use mcx::Mcx;
 use types_core::primitive::RmgrIds;
 use types_core::{
-    BlockNumber, ForkNumber, InvalidOid, Oid, INVALID_PROC_NUMBER, RELPERSISTENCE_PERMANENT,
-    RELPERSISTENCE_TEMP,
+    BlockNumber, ForkNumber, InvalidOid, Oid, BTREE_AM_OID, INVALID_PROC_NUMBER,
+    RELPERSISTENCE_PERMANENT, RELPERSISTENCE_TEMP,
 };
 use types_error::{PgResult, ERROR};
-use types_rel::{LockRelId, RELKIND_HAS_STORAGE};
+use types_rel::{LockRelId, RELKIND_HAS_STORAGE, RELKIND_HAS_TABLE_AM, RELKIND_INDEX};
 use types_storage::buf::BufferAccessStrategyType;
 use types_storage::bufpage::PageRef;
 use types_storage::lock::AccessShareLock;
@@ -28,6 +28,7 @@ fn version_file_fsync_error(versionfile: &str, errno: i32) -> Box<types_error::P
 }
 
 const RelationRelationId: Oid = 1259;
+const HEAP_TABLE_AM_OID: Oid = 2;
 const PG_MAJORVERSION: &str = "18";
 // wait_event_names.txt WaitEventIO order (PG_WAIT_IO | eventId).
 const WAIT_EVENT_VERSION_FILE_SYNC: u32 = 0x0A00_0000 | 65;
@@ -38,6 +39,8 @@ pub(crate) struct CreateDBRelInfo {
     pub(crate) reloid: Oid,
     pub(crate) relam: Oid,
     pub(crate) permanent: bool,
+    // Known only of heap tables and btree indexes; an old GIN page has data in its "hole".
+    pub(crate) mainfork_page_std: bool,
 }
 
 pub(crate) fn CreateDatabaseUsingWalLog(
@@ -70,7 +73,12 @@ pub(crate) fn CreateDatabaseUsingWalLog(
         lmgr::LockRelationId(&srcrelid, AccessShareLock)?;
         lmgr::LockRelationId(&dstrelid, AccessShareLock)?;
 
-        bufmgr::CreateAndCopyRelationData(srcrlocator, dstrlocator, relinfo.permanent)?;
+        bufmgr::CreateAndCopyRelationData(
+            srcrlocator,
+            dstrlocator,
+            relinfo.permanent,
+            relinfo.mainfork_page_std,
+        )?;
         pgrc_wal::dbcopy::copy_dir_logged(srcrlocator, dstrlocator, relinfo.permanent)?;
 
         lmgr::UnlockRelationId(&srcrelid, AccessShareLock)?;
@@ -245,6 +253,8 @@ fn scan_tuple(
         reloid: oid,
         relam,
         permanent: relpersistence == RELPERSISTENCE_PERMANENT,
+        mainfork_page_std: (RELKIND_HAS_TABLE_AM(relkind) && relam == HEAP_TABLE_AM_OID)
+            || (relkind == RELKIND_INDEX && relam == BTREE_AM_OID),
     }))
 }
 

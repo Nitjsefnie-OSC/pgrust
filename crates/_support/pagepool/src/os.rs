@@ -308,7 +308,7 @@ pub(crate) unsafe fn release_with(at: usize, len: usize, split: bool) -> c_int {
             split_partial(at, len);
         }
         // SAFETY: the caller's contract is give_back's.
-        unsafe { pagegive::give_back(at, len, pagegive::Mapping::Pool { huge: true }) }
+        unsafe { pagegive::give_back(at, len, pagegive::Mapping::Pool { huge: crate::huge_again(at) }) }
     }
     #[cfg(not(target_os = "linux"))]
     {

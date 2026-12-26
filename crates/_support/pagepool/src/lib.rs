@@ -656,6 +656,31 @@ pub fn thp_partial_counts() -> (u8, u64, u64, u64, u64) {
     (thp_partial(), THP_KEPT.load(Relaxed), THP_KEPT_BYTES.load(Relaxed), THP_SPLITS.load(Relaxed), THP_SPLIT_NS.load(Relaxed))
 }
 
+/// The pool zone lies on base pages (`blocks_on_base_pages`).
+static BASE_BLOCKS: AtomicBool = AtomicBool::new(false);
+
+/// Blocks and spans under `pool_lazy_min` on base pages from here on, the regions above it huge as before: nearly every
+/// page of those is used, while a session's first block would hold 2 MiB. False: the pool is off, nothing is advised.
+#[cfg(target_os = "linux")]
+pub fn blocks_on_base_pages() -> bool {
+    if !on() {
+        return false;
+    }
+    BASE_BLOCKS.store(true, Relaxed);
+    let z = reserve::zones();
+    for c in 0..z.chunks as usize {
+        // SAFETY: advice only, over a chunk of our own zone; a refusal leaves huge pages.
+        unsafe { libc::madvise((z.pool.lo + c * z.stride) as *mut libc::c_void, z.chunk, libc::MADV_NOHUGEPAGE) };
+    }
+    true
+}
+
+/// Whether the range at `a`, given back by remap, is advised huge again.
+#[cfg(target_os = "linux")]
+pub(crate) fn huge_again(a: usize) -> bool {
+    !(BASE_BLOCKS.load(Relaxed) && reserve::zones().pool.has(a))
+}
+
 /// `pagegive::give_back` over dead whole pages of a live block from either allocator: named the pool's when the pool owns
 /// the range, else the global allocator's; `huge`: the range's THP advice.
 /// # Safety
@@ -676,7 +701,7 @@ pub unsafe fn give_back_any(lo: usize, len: usize, huge: bool) -> core::ffi::c_i
             _ => {}
         }
     }
-    let m = if pool { pagegive::Mapping::Pool { huge } } else { pagegive::Mapping::Allocator { huge } };
+    let m = if pool { pagegive::Mapping::Pool { huge: huge && huge_again(lo) } } else { pagegive::Mapping::Allocator { huge } };
     // SAFETY: the caller's contract.
     unsafe { pagegive::give_back(lo, len, m) }
 }
@@ -693,7 +718,7 @@ pub unsafe fn give_back_dead(lo: usize, len: usize) -> core::ffi::c_int {
     }
     os::split_partial(lo, len);
     // SAFETY: the caller's contract.
-    unsafe { pagegive::give_back(lo, len, pagegive::Mapping::Pool { huge: true }) }
+    unsafe { pagegive::give_back(lo, len, pagegive::Mapping::Pool { huge: huge_again(lo) }) }
 }
 
 /// D4760 `THP_KEEP` for `give_back_any`: the whole superpages inside `[lo, lo + len)` go back; the parts of superpages
@@ -712,7 +737,7 @@ unsafe fn give_back_whole(lo: usize, len: usize, huge: bool) -> core::ffi::c_int
         return -1;
     }
     // SAFETY: whole superpages inside the caller's range (its contract).
-    let rc = unsafe { pagegive::give_back(a, b - a, pagegive::Mapping::Pool { huge }) };
+    let rc = unsafe { pagegive::give_back(a, b - a, pagegive::Mapping::Pool { huge: huge && huge_again(a) }) };
     if rc != 0 {
         return rc;
     }

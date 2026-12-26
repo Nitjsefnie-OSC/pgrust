@@ -511,7 +511,9 @@ pub fn help(progname: &str) -> String {
 ///   and segments that span gigabytes run up to 1.5x slower on 4 KiB pages (an analytic scan suite, hot W0: 1.25x).
 /// - `PR_SET_THP_DISABLE` with `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18+) turns a THP=always host into THP=madvise
 ///   for this process, so the unadvised arenas stay on base pages there too. An older kernel refuses the flag: on a
-///   THP=always host the whole process then goes off huge pages (P273's lean-first policy) unless
+///   THP=always host all the process has mapped is then advised off huge pages but the page pool's regions of
+///   `pool_lazy_min` and more (`HeapThp::Regions`; a sort or hash region faulted 4 KiB at a time costs some 3,900 kernel
+///   instructions a page), and without the pool the whole process goes off them (P273's lean-first policy), unless
 ///   `PGRUST_HEAP_THP=keep`; on a THP=madvise or never host nothing needs to change.
 /// An explicit `MIMALLOC_ALLOW_THP` keeps mimalloc's own choice and skips the prctl (=0 is mimalloc's full off).
 pub fn heap_thp_policy() -> HeapThp {
@@ -519,7 +521,7 @@ pub fn heap_thp_policy() -> HeapThp {
     {
         let policy = linux_heap_thp();
         // the binary's constructor turned huge pages off for the start: back on where they stay
-        if matches!(policy, HeapThp::HostMadvise | HeapThp::Kept) {
+        if matches!(policy, HeapThp::HostMadvise | HeapThp::Kept | HeapThp::Regions) {
             // SAFETY: integer-argument prctl; changes only this process's THP policy.
             unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
         }
@@ -563,10 +565,39 @@ pub enum HeapThp {
     ExceptAdvised,
     /// No prctl (a pre-6.18 kernel): the host's THP=madvise or never already keeps the unadvised arenas on base pages.
     HostMadvise,
-    /// A pre-6.18 kernel on a THP=always host: THP off for the whole process (P273), large blocks included.
+    /// A pre-6.18 kernel on a THP=always host: only the page pool's large regions on huge pages.
+    Regions,
+    /// The same host without the page pool: THP off for the whole process (P273), large blocks included.
     Off,
     /// `MIMALLOC_ALLOW_THP` or `PGRUST_HEAP_THP=keep` set, or not Linux: the host's and mimalloc's own choice.
     Kept,
+}
+
+/// Everything mapped so far advised off huge pages, the page pool's blocks too; its regions are mapped, and advised huge,
+/// as they are taken. What maps memory later sees to itself (shared buffers, thread stacks). False: without the pool.
+#[cfg(target_os = "linux")]
+fn regions_alone_huge() -> bool {
+    #[cfg(feature = "pagepool-global")]
+    if let (true, Ok(maps)) = (pool_allocates(), std::fs::read_to_string("/proc/self/maps")) {
+        advise_base_pages(&maps);
+        return pagepool::blocks_on_base_pages();
+    }
+    false
+}
+
+/// MADV_NOHUGEPAGE over every private writable anonymous mapping of `maps` (/proc/self/maps).
+#[cfg(all(target_os = "linux", feature = "pagepool-global"))]
+fn advise_base_pages(maps: &str) {
+    // bounded("other: the process's mappings at its start")
+    for l in maps.lines() {
+        let f: Vec<&str> = l.split_ascii_whitespace().collect();
+        let [range, "rw-p", _, _, "0", ..] = f[..] else { continue };
+        let ends = range.split_once('-').map(|(a, b)| (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)));
+        if let Some((Ok(lo), Ok(hi))) = ends {
+            // SAFETY: advice only, over a mapping of this process; a refusal leaves it as it was.
+            unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_NOHUGEPAGE) };
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -585,6 +616,9 @@ fn linux_heap_thp() -> HeapThp {
     }
     if std::env::var_os("PGRUST_HEAP_THP").is_some_and(|v| v == "keep") {
         return HeapThp::Kept;
+    }
+    if regions_alone_huge() {
+        return HeapThp::Regions;
     }
     // SAFETY: as above, without the flag.
     unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
@@ -618,7 +652,7 @@ mod tests {
         let want = match policy {
             HeapThp::ExceptAdvised => 3,
             HeapThp::Off => 1,
-            HeapThp::HostMadvise | HeapThp::Kept => 0,
+            HeapThp::HostMadvise | HeapThp::Kept | HeapThp::Regions => 0,
         };
         assert_eq!(got, want, "{policy:?}");
         if policy != HeapThp::Off && std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").is_ok() {
@@ -626,6 +660,33 @@ mod tests {
             let want = if pool_allocates() { 0 } else { 4 << 20 };
             assert_eq!(init_small::oom::huge_advise_min(), want, "the default threshold");
         }
+    }
+
+    /// A mapping of the process's start goes off huge pages; one that is not anonymous is left alone.
+    #[cfg(all(target_os = "linux", feature = "pagepool-global"))]
+    #[test]
+    fn what_is_mapped_at_the_start_goes_off_huge_pages() {
+        let len = 8 << 20;
+        // SAFETY: a fresh private anonymous mapping, kept to the test's end.
+        let p = unsafe { libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED);
+        let nh = || {
+            let (mut inside, a) = (false, p as usize);
+            for l in std::fs::read_to_string("/proc/self/smaps").unwrap().lines() {
+                if let Some((Ok(lo), Ok(hi))) = l.split_once(' ').and_then(|(r, _)| r.split_once('-')).map(|(a, b)| (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))) {
+                    inside = lo <= a && a < hi;
+                } else if inside && l.starts_with("VmFlags:") {
+                    return l.split(' ').any(|f| f == "nh");
+                }
+            }
+            panic!("no mapping");
+        };
+        assert!(!nh());
+        let line = |perm, inode| format!("{:x}-{:x} {perm} 00000000 00:00 {inode} \n", p as usize, p as usize + len);
+        advise_base_pages(&(line("rw-p", 7) + &line("---p", 0) + "\n"));
+        assert!(!nh());
+        advise_base_pages(&line("rw-p", 0));
+        assert!(nh());
     }
 
     /// D3143 P1 (wio P273): mimalloc advises none of its own memory huge (built `no_thp`): a small block's mapping

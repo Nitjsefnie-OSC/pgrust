@@ -241,6 +241,12 @@ pub(crate) fn reserve(geo: &Geometry) -> PgResult<Reservation> {
     trim_slack(raw, head, blocks.wrapping_add(blocks_len), tail);
     if geo.thp {
         advise_huge(blocks, blocks_len)?;
+    } else {
+        #[cfg(target_os = "linux")]
+        // SAFETY: advice only, over the reservation just mapped: off is off on a THP=always host too.
+        unsafe {
+            libc::madvise(blocks as *mut libc::c_void, blocks_len, libc::MADV_NOHUGEPAGE)
+        };
     }
     BLOCKS_THP.store(geo.thp, Ordering::Relaxed);
     exclude_from_core(blocks, blocks_len);

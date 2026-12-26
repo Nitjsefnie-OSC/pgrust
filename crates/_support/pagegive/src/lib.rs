@@ -154,6 +154,8 @@ pub fn pin_thread_stack() -> bool {
             return false;
         }
         let at = (lo as usize + guard).next_multiple_of(page);
+        // where a THP=always host's huge pages are on for the process, a stack a few pages deep would take 2 MiB
+        libc::madvise(at as *mut libc::c_void, (lo as usize + size - at) & !(page - 1), libc::MADV_NOHUGEPAGE);
         libc::mlock(at as *const libc::c_void, page) == 0
     }
 }

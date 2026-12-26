@@ -40,7 +40,7 @@ pub(crate) fn sort_by_cmp(
 }
 
 /// The same result for a comparator whose order is total and reached more cheaply than a comparison at a time: a type of
-/// one word sorts by a word of the same order, a numeric by its abbreviated key first, and a text column sorts by its bytes first, which brings equal values
+/// one word sorts by a word of the same order (`sort_words`), a numeric by its abbreviated key first, and a text column sorts by its bytes first, which brings equal values
 /// together, so the locale compares each distinct value only. `false`: not such a comparator, nothing done. `values[i]` is
 /// at sample position `i`, a text or a numeric uncompressed under its four-byte header.
 pub(crate) fn sort_total(
@@ -62,7 +62,7 @@ pub(crate) fn sort_total(
     if let Some(word) = order_word(cmp) {
         let mut words: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, n)?;
         words.extend(values.iter().map(|v| (word(v.0), v.1)));
-        words.sort_unstable();
+        sort_words(mcx, &mut words)?;
         for (i, w) in words.iter().enumerate() {
             push(values[w.1 as usize], i > 0 && words[i - 1].0 == w.0);
         }
@@ -73,7 +73,8 @@ pub(crate) fn sort_total(
         let mut words: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, n)?;
         // an abbreviated key's signed order is the values' reversed
         words.extend(values.iter().map(|v| (!::adt_numeric::sortsupport::abbrev_word(text_bytes(v.0)) ^ 1 << 63, v.1)));
-        words.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| full(a.1, b.1)).then(a.1.cmp(&b.1)));
+        sort_words(mcx, &mut words)?;
+        sort_ties(&mut words, full);
         for (i, w) in words.iter().enumerate() {
             push(values[w.1 as usize], i > 0 && words[i - 1].0 == w.0 && full(words[i - 1].1, w.1).is_eq());
         }
@@ -81,7 +82,8 @@ pub(crate) fn sort_total(
         let bytes = |pos: i32| text_bytes(values[pos as usize].0);
         let mut order: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, n)?;
         order.extend(values.iter().map(|v| (prefix(text_bytes(v.0)), v.1)));
-        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| bytes(a.1).cmp(bytes(b.1))).then(a.1.cmp(&b.1)));
+        sort_words(mcx, &mut order)?;
+        sort_ties(&mut order, |a, b| bytes(a).cmp(bytes(b)));
         interrupts()?;
         // each distinct value with its places in `order`
         let mut runs: PgVec<'_, (Datum, u32, u32)> = PgVec::new_in(mcx);
@@ -109,6 +111,55 @@ pub(crate) fn sort_total(
     }
     values.copy_from_slice(&sorted);
     Ok(true)
+}
+
+/// Fewer words than this are sorted by comparisons: a radix's counts cost more than they save.
+const RADIX_ROWS: usize = 1 << 11;
+
+/// Words beside their sample positions, which ascend, sorted by word, equal words by position: a radix from the lowest
+/// digit on over the bits the words differ in, which keeps equal words as they came. A column of few values, or of small
+/// ones, takes a pass or two.
+fn sort_words(mcx: Mcx<'_>, words: &mut [(u64, i32)]) -> PgResult<()> {
+    const DIGIT: u32 = 11;
+    const PASSES: usize = u64::BITS.div_ceil(DIGIT) as usize;
+    if words.is_sorted_by_key(|w| w.0) {
+        return Ok(());
+    }
+    if words.len() < RADIX_ROWS {
+        words.sort_unstable();
+        return Ok(());
+    }
+    let (lo, hi) = words.iter().fold((u64::MAX, 0), |(lo, hi), w| (lo.min(w.0), hi.max(w.0)));
+    let passes = (u64::BITS - (hi - lo).leading_zeros()).div_ceil(DIGIT) as usize;
+    let digit = |w: u64, p: usize| ((w - lo) >> (p as u32 * DIGIT)) as usize & ((1 << DIGIT) - 1);
+    let mut at = [[0u32; 1 << DIGIT]; PASSES];
+    for w in words.iter() {
+        at[..passes].iter_mut().enumerate().for_each(|(p, n)| n[digit(w.0, p)] += 1);
+    }
+    let mut spare: PgVec<'_, (u64, i32)> = mcx::vec_with_capacity_in(mcx, words.len())?;
+    spare.extend_from_slice(words);
+    let (mut from, mut to) = (&mut *words, &mut spare[..]);
+    for (p, at) in at[..passes].iter_mut().enumerate() {
+        let mut next = 0;
+        at.iter_mut().for_each(|n| next += core::mem::replace(n, next));
+        for &w in from.iter() {
+            let n = &mut at[digit(w.0, p)];
+            to[*n as usize] = w;
+            *n += 1;
+        }
+        core::mem::swap(&mut from, &mut to);
+    }
+    if passes % 2 == 1 {
+        to.copy_from_slice(from);
+    }
+    Ok(())
+}
+
+/// `sort_words`' order with equal words by `cmp` of their positions' values, then by position.
+fn sort_ties(words: &mut [(u64, i32)], cmp: impl Fn(i32, i32) -> Ordering) {
+    for t in words.chunk_by_mut(|a, b| a.0 == b.0).filter(|t| t.len() > 1) {
+        t.sort_unstable_by(|a, b| cmp(a.1, b.1).then(a.1.cmp(&b.1)));
+    }
 }
 
 /// Bytes of first-level weights `sort_by_weights` keeps at most.

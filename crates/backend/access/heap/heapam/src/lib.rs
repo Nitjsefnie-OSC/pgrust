@@ -1671,10 +1671,17 @@ pub fn heap_beginscan<'mcx>(
     {
         return Err(other_session_temp_scan());
     }
-    // After initscan, which set up the strategy the stream reads with. The
-    // callback takes no lock a backend waits on for IO (SyncScanLock, or
+    // After initscan, which set up the strategy the stream reads with.
+    begin_seq_stream(mcx, &mut scan)?;
+    // A bitmap scan's stream is begun by bitmap.rs at the first page that
+    // reads through it (D3608: a page batch over cached pages never does).
+    Ok(scan)
+}
+
+fn begin_seq_stream<'mcx>(mcx: Mcx<'mcx>, scan: &mut HeapScanDescData<'mcx>) -> PgResult<()> {
+    // The callback takes no lock a backend waits on for IO (SyncScanLock, or
     // spinlocks/atomics when parallel), so batch mode is safe.
-    if flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDRANGESCAN) != 0
+    if scan.rs_base.rs_flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDRANGESCAN) != 0
         && bufmgr_seams::start_read_buffers::is_installed()
     {
         scan.rs_read_stream = Some(Box::new(HeapReadStream::Seq(
@@ -1682,14 +1689,12 @@ pub fn heap_beginscan<'mcx>(
                 mcx,
                 ::read_stream::READ_STREAM_SEQUENTIAL | ::read_stream::READ_STREAM_USE_BATCHING,
                 scan.rs_strategy.clone(),
-                relation,
+                &scan.rs_base.rs_rd,
                 ForkNumber::MAIN_FORKNUM,
             )?,
         )));
     }
-    // A bitmap scan's stream is begun by bitmap.rs at the first page that
-    // reads through it (D3608: a page batch over cached pages never does).
-    Ok(scan)
+    Ok(())
 }
 
 #[cold]
@@ -1748,7 +1753,17 @@ pub fn heap_rescan(
     }
     scan.rs_bitmap_streaming = false;
 
-    initscan(scan, key, true)
+    let had_strategy = scan.rs_strategy.is_some();
+    initscan(scan, key, true)?;
+    // The stream keeps the strategy it was begun with and sizes its queue by it. A bitmap scan begins its own again.
+    if had_strategy != scan.rs_strategy.is_some() {
+        if let Some(stream) = scan.rs_read_stream.take() {
+            (*stream).end()?;
+            let mcx = *scan.rs_base.rs_key.allocator();
+            begin_seq_stream(mcx, scan)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn heap_endscan(mut scan: HeapScanDescData<'_>) -> PgResult<()> {

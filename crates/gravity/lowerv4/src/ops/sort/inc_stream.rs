@@ -128,7 +128,11 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
     if !(run || matches!(p.source, Source::Index { .. } | Source::Range { .. })) || p.desc.finish || p.desc.is_eligible() {
         return None;
     }
-    if !crate::effects::ops_raise_free(gx, before) || crate::effects::visible::calls_visible(gx, k).is_some() {
+    let quiet = |o: &Op<'_>| match o {
+        Op::Running(d) => crate::effects::window_quiet(&d.win, &|n| gx.fx(n).quiet_calm()),
+        _ => crate::effects::ops_raise_free(gx, core::slice::from_ref(o)),
+    };
+    if !before.iter().all(quiet) || crate::effects::visible::calls_visible(gx, k).is_some() {
         return None;
     }
     // a stop a Unique or a sorted group above hands the sort (decompose facts/stream.rs) is incremental.rs's `Batches`, a

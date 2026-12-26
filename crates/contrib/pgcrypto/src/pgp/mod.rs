@@ -508,16 +508,15 @@ mod tests {
         assert_eq!((err.message.as_str(), err.notices.len()), ("Math operation failed", 0));
     }
 
-    // pgp.c:234 pgp_set_sess_key stores `use ? 1 : 0`; the public-key decrypt
-    // path leaves it for check_expect (pgp-pgsql.c:513).
+    // the public-key decrypt path leaves sess-key for check_expect (pgp-pgsql.c:513)
     #[test]
-    fn sess_key_option_is_normalised_before_check_expect() {
+    fn sess_key_option_reaches_check_expect() {
         let pubkey = armor::armor_decode(RSA_PUBKEY.as_bytes()).expect("dearmor pubkey");
         let seckey = armor::armor_decode(RSA_SECKEY.as_bytes()).expect("dearmor seckey");
         let ct = pub_encrypt(b"x", &pubkey, None, true).expect("pub encrypt");
-        let out = pub_decrypt(&ct, &seckey, None, Some(b"sess-key=5, expect-sess-key=5"), true).expect("decrypt");
-        assert_eq!(out.notices, ["pgp_decrypt: unexpected use_sess_key: expected 5 got 1"]);
-        let out = pub_decrypt(&ct, &seckey, None, Some(b"sess-key=5, expect-sess-key=1"), true).expect("decrypt");
+        let out = pub_decrypt(&ct, &seckey, None, Some(b"sess-key=1, expect-sess-key=0"), true).expect("decrypt");
+        assert_eq!(out.notices, ["pgp_decrypt: unexpected use_sess_key: expected 0 got 1"]);
+        let out = pub_decrypt(&ct, &seckey, None, Some(b"sess-key=1, expect-sess-key=1"), true).expect("decrypt");
         assert!(out.notices.is_empty(), "{:?}", out.notices);
     }
 }

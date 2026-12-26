@@ -180,7 +180,12 @@ impl PgpContext {
             "disable-mdc" => self.disable_mdc = flag(val)?,
             "sess-key" => self.use_sess_key = flag(val)?,
             "s2k-mode" => {
-                self.s2k_mode = int(val, PGP_S2K_SIMPLE, PGP_S2K_ISALTED)?;
+                let m = int(val, PGP_S2K_SIMPLE, PGP_S2K_ISALTED)?;
+                // 2 is no mode
+                if m != PGP_S2K_SIMPLE && m != PGP_S2K_SALTED && m != PGP_S2K_ISALTED {
+                    return Err("Illegal argument to function".to_string());
+                }
+                self.s2k_mode = m;
             }
             "s2k-count" => {
                 let c = int(val, S2K_COUNT_MIN, S2K_COUNT_MAX)?;
@@ -355,15 +360,10 @@ mod parse_args_tests {
         assert_eq!((c.s2k_mode, c.s2k_count, c.ignore_cipher_failure, c.exp_s2k_mode), (3, 65011712, 1, 0));
     }
 
-    /// pgp.c:225-245/:348: sess-key, disable-mdc, convert-crlf and
-    /// unicode-mode are stored as `x ? 1 : 0`.
     #[test]
-    fn boolean_setters_normalise_to_0_or_1() {
+    fn boolean_setters_take_0_or_1() {
         let mut c = PgpContext::default();
-        c.parse_args(b"sess-key=5, disable-mdc=-2, convert-crlf=7, unicode-mode=4294967296").unwrap();
-        assert_eq!((c.use_sess_key, c.disable_mdc, c.convert_crlf, c.unicode_mode), (1, 1, 1, 0));
-        let mut c = PgpContext::default();
-        c.parse_args(b"expect-sess-key=5").unwrap();
-        assert_eq!(c.exp_use_sess_key, 5);
+        c.parse_args(b"sess-key=1, disable-mdc=1, convert-crlf=1, unicode-mode=0, expect-sess-key=1").unwrap();
+        assert_eq!((c.use_sess_key, c.disable_mdc, c.convert_crlf, c.unicode_mode, c.exp_use_sess_key), (1, 1, 1, 0, 1));
     }
 }

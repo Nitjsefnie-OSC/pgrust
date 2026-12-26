@@ -627,6 +627,22 @@ pub fn logicalrep_worker_stop(subid: Oid, relid: Oid) -> PgResult<()> {
     logicalrep_worker_stop_internal(slot, generation, procsignal::signums::SIGTERM)
 }
 
+/// logicalrep_workers_stop: stop all of a subscription's workers but the parallel apply ones, which their leader
+/// stops. Each slot is looked at when its turn comes: while one worker stops, another subscription's can take the
+/// slot of the next.
+pub fn logicalrep_workers_stop(subid: Oid) -> PgResult<()> {
+    for slot in 0..with_ctx_opt(0, |ctx| ctx.workers.len()) {
+        let generation = with_ctx_opt(None, |ctx| {
+            let w = &ctx.workers[slot];
+            (w.in_use && w.subid == subid && !w.is_parallel_apply()).then_some(w.generation)
+        });
+        if let Some(generation) = generation {
+            logicalrep_worker_stop_internal(slot, generation, procsignal::signums::SIGTERM)?;
+        }
+    }
+    Ok(())
+}
+
 // The (slot, generation) pair is captured under the same lock as the lookup
 // (launcher.c:544): a slot reused by another worker in between is left alone.
 fn logicalrep_worker_stop_internal(slot: usize, generation: u16, signo: i32) -> PgResult<()> {

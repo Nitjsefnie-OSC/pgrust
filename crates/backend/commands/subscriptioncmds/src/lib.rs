@@ -1442,11 +1442,7 @@ pub fn DropSubscription<'mcx>(
     // Stop all the subscription workers immediately (new ones can't start:
     // we hold AccessExclusiveLock on the subscription till end of txn), then
     // drop the launcher's last-start entry (subscriptioncmds.c:1739-1767).
-    for slot in launcher::logicalrep_workers_find(subid, false) {
-        if let Some(w) = launcher::worker_snapshot(slot) {
-            launcher::logicalrep_worker_stop(w.subid, w.relid)?;
-        }
-    }
+    launcher::logicalrep_workers_stop(subid)?;
     launcher::ApplyLauncherForgetWorkerStartTime(subid);
 
     let rstates = GetSubscriptionRelations(mcx, subid, true)?;

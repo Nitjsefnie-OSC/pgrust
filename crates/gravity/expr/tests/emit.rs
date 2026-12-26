@@ -2983,6 +2983,35 @@ fn integers_against_numerics_match_the_incumbent() {
     assert!(fired.contains("expr.numeric.kept") && fired.contains("expr.numeric.intcmp"), "the kept value and the integer compare were not emitted: {fired}");
 }
 
+/// The quotient of two integers cast to numeric without their numerics (fuse.rs `int_div`), by each pair of widths, with
+/// zeros on either side and NULLs, through the four evaluators.
+#[test]
+fn quotients_of_integers_match_the_incumbent() {
+    let casts = [(INT2OID, 1782), (INT4OID, 1740), (INT8OID, 1781)];
+    let mut cases = Vec::new();
+    for (a, cast_a) in casts {
+        for (b, cast_b) in casts {
+            let of = |t: Oid| -> Vec<Word> {
+                let wide: &[i64] = match t {
+                    INT2OID => &[i16::MAX as i64, i16::MIN as i64],
+                    INT4OID => &[99_999_999, i32::MAX as i64, i32::MIN as i64],
+                    _ => &[10_000_000_000_000_001, i64::MAX, i64::MIN],
+                };
+                [0, 1, -1, 3, -7, 9999, 10_000].iter().chain(wide).map(|&v| Some(v as u64)).chain([None]).collect()
+            };
+            let rows: Vec<Vec<Word>> = of(a).iter().flat_map(|&x| of(b).into_iter().map(move |y| vec![x, y])).collect();
+            cases.push(tc(leak(format!("{a} / {b}")), &[a, b], &rows, NUMERICOID, move |m| {
+                let cast = |f, n, t| funcexpr(m, f, NUMERICOID, 0, &[scan_var(m, n, t)]);
+                opexpr(m, 1727, NUMERICOID, 0, &[cast(cast_a, 1, a), cast(cast_b, 2, b)])
+            }));
+        }
+    }
+    fires::set(true);
+    check_cases("a quotient of integers", &cases);
+    let fired = fires::drain();
+    assert!(fired.contains("expr.numeric.intdiv"), "the quotient was not emitted: {fired}");
+}
+
 /// The sqlstate in the status word (lane one-refuser): a raising row's mask names the incumbent's
 /// sqlstate and message, byte for byte, through every evaluator.
 #[test]

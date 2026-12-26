@@ -501,6 +501,14 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
+    /// The quotient of integers `x` and `y` cast to numeric, a miss as `leaf`'s (fuse.rs `int_div`).
+    /// # Safety — `region` is a live `Region`, `out` a live word.
+    pub unsafe fn int_quot(x: u64, y: u64, region: u64, out: u64) -> u64 {
+        put_num(adt_numeric::int_quotient(x as i64, y as i64), region, out)
+    }
+}
+
+gravity_abi::host! {
     /// How integer `v` compares with numeric `a` (-1, 0 or 1 in `out`), a miss as `leaf`'s (fuse.rs `int_cmp`).
     /// # Safety — as `numeric_f8`.
     pub unsafe fn int_numeric_cmp(v: u64, a: u64, out: u64) -> u64 {

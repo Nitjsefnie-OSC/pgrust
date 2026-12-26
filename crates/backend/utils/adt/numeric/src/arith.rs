@@ -1172,14 +1172,19 @@ pub fn select_div_scale(var1: VarView<'_>, var2: VarView<'_>) -> i32 {
         }
     }
 
+    div_scale((weight1, firstdigit1), (weight2, firstdigit2), var1.dscale.max(var2.dscale))
+}
+
+/// `select_div_scale` from each operand's first digit that is not 0 with its weight (both 0 for a zero), and the larger display scale.
+#[inline]
+pub(crate) fn div_scale((weight1, firstdigit1): (i32, NumericDigit), (weight2, firstdigit2): (i32, NumericDigit), dscale: i32) -> i32 {
     let mut qweight = weight1 - weight2;
     if firstdigit1 <= firstdigit2 {
         qweight -= 1;
     }
 
     let mut rscale = NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS;
-    rscale = rscale.max(var1.dscale);
-    rscale = rscale.max(var2.dscale);
+    rscale = rscale.max(dscale);
     rscale = rscale.max(NUMERIC_MIN_DISPLAY_SCALE);
     rscale = rscale.min(NUMERIC_MAX_DISPLAY_SCALE);
     rscale

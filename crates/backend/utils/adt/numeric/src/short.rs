@@ -3,6 +3,7 @@
 //! says whether it served; the caller's general way takes the rest, the errors among it.
 
 use crate::var::{make_result_into, short_header, NumericImage, VarView};
+use crate::arith::div_scale;
 use crate::{
     numeric_can_be_short, select_div_scale, Num, NumericDigit, DEC_DIGITS, NBASE, NUMERIC_DSCALE_MAX,
     NUMERIC_NEG, NUMERIC_POS, NUMERIC_SHORT, NUMERIC_SHORT_SIGN_MASK,
@@ -215,13 +216,34 @@ fn product(a: &VarView<'_>, b: &VarView<'_>) -> Option<Parts> {
 #[inline]
 fn quotient(a: &VarView<'_>, b: &VarView<'_>) -> Option<Parts> {
     let ((x, ex), (y @ 1.., ey)) = (load(a)?, load(b)?) else { return None };
-    let rscale = select_div_scale(*a, *b);
+    divide(a.sign != b.sign, x, y, DEC_DIGITS * (ex - ey), select_div_scale(*a, *b))
+}
+
+/// `x / y` times 10 to the `shift` at scale `rscale`; `y` is not 0.
+#[inline]
+fn divide(neg: bool, x: u64, y: u64, shift: i32, rscale: i32) -> Option<Parts> {
     let pad = -rscale & (DEC_DIGITS - 1);
-    let n = POW10.get(usize::try_from(rscale + DEC_DIGITS * (ex - ey)).ok()?)?.checked_mul(x as u128)?;
+    let n = POW10.get(usize::try_from(rscale + shift).ok()?)?.checked_mul(x as u128)?;
     let q = n / y as u128;
     let up = (n - q * y as u128) * 2 >= y as u128;
     let mag = (q + up as u128).checked_mul(POW10[pad as usize])?;
-    Some((a.sign != b.sign, mag, -(rscale + pad) / DEC_DIGITS, rscale))
+    Some((neg, mag, -(rscale + pad) / DEC_DIGITS, rscale))
+}
+
+/// The quotient of `x` and `y` cast to numeric; `None`: `y` is 0, or the result is past the short form or the 128 bits.
+#[inline]
+pub fn int_quotient(x: i64, y: i64) -> Option<ShortImage> {
+    let first = |mut v: u64| {
+        let mut weight = 0;
+        while v >= NBASE as u64 {
+            v /= NBASE as u64;
+            weight += 1;
+        }
+        (weight, v as NumericDigit)
+    };
+    let (a, b @ 1..) = (x.unsigned_abs(), y.unsigned_abs()) else { return None };
+    let (neg, mag, exp, dscale) = divide((x < 0) != (y < 0), a, b, 0, div_scale(first(a), first(b), 0))?;
+    image(neg, mag, exp, dscale)
 }
 
 pub(crate) fn mul(a: &VarView<'_>, b: &VarView<'_>, out: &mut NumericImage) -> bool {
@@ -299,6 +321,15 @@ mod tests {
             }
         }
         assert!(served > 100_000 && quotients > 50_000 && whole > 100_000 && sums > 200_000, "{sums} sums, {served} products, {quotients} quotients, {whole} casts served");
+        let ints = [0, 1, -1, 3, 7, 9999, 10_000, 10_001, 99_999_999, 100_000_000, i64::MAX, i64::MIN];
+        let mut of_ints = 0;
+        for (x, y) in ints.iter().flat_map(|&x| ints.map(|y| (x, y))).chain((0..200_000).map(|i| ((next() >> (i % 64)) as i64, (next() >> (i / 64 % 64)) as i64))) {
+            let general = crate::numeric_div_common(crate::int64_to_numeric(x).num(), crate::int64_to_numeric(y).num());
+            let Some(img) = int_quotient(x, y) else { continue };
+            assert_eq!(img.as_bytes(), general.unwrap().as_bytes(), "{x} / {y}");
+            of_ints += 1;
+        }
+        assert!(of_ints > 150_000, "{of_ints} quotients of integers served");
         for (v, scale, dscale) in [(0, 3, 3), (1, 0, 0), (-1, 20, 20), (120_000, 4, 9), (-5_000_050, 5, 5), (i128::MAX / 1000, 3, 7), (i64::MIN as i128, 1, 1), (10i128.pow(30), 20, 20)] {
             let mut r = NumericVar::new();
             crate::var::int128_to_var(v * 10i128.pow((-scale & 3) as u32), &mut r);

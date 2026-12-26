@@ -5,7 +5,7 @@
 //! infinity, the difference overflowing) takes the subtraction site's cell road, which names PostgreSQL's error. The
 //! fused cast: `extract(unit FROM ts | date)::int2 | int4 | int8` as the integer field itself, a row the cast raises on
 //! taking the two sites' cell road. A bigint, integer or smallint cast to numeric for a compare with a numeric is
-//! compared as the integer (`int_cmp`).
+//! compared as the integer (`int_cmp`); the quotient of two such casts is one call over the integers (`int_div`).
 
 use gravity_ir::{ConvOp, HostFlags, IntBinOp, IntCond, IntOvfOp, StateMask, Type, Value};
 
@@ -16,6 +16,7 @@ use crate::nodes::{ExprNode, NodeId, SiteId};
 
 const NUMERIC_CMP: [(u32, IntCond); 6] = [(1718, IntCond::Eq), (1719, IntCond::Ne), (1720, IntCond::Sgt), (1721, IntCond::Sge), (1722, IntCond::Slt), (1723, IntCond::Sle)];
 const INTERVAL_CMP: [(u32, IntCond); 6] = [(1162, IntCond::Eq), (1163, IntCond::Ne), (1164, IntCond::Slt), (1165, IntCond::Sle), (1166, IntCond::Sge), (1167, IntCond::Sgt)];
+const NUMERIC_DIV: u32 = 1727;
 const NUMERICOID: u32 = 1700;
 const INTERVALOID: u32 = 1186;
 const USECS_PER_DAY: i128 = 86_400_000_000;
@@ -68,6 +69,11 @@ pub(super) fn fused(em: &mut Em<'_, '_, '_>, site: SiteId) -> Result<Option<Lowe
             if let Some((cast, int)) = int_form(em, x) {
                 return int_cmp(em, site, cast, int, if first { k1 } else { k0 }, c, first).map(Some);
             }
+        }
+    }
+    if call.funcid == NUMERIC_DIV {
+        if let (Some(a), Some(b), Some(region)) = (int_form(em, k0), int_form(em, k1), em.row.region) {
+            return int_div(em, site, a, b, region).map(Some);
         }
     }
     if let Some(&(_, c)) = INTERVAL_CMP.iter().find(|(o, _)| *o == call.funcid) {
@@ -132,6 +138,34 @@ fn int_cmp(em: &mut Em<'_, '_, '_>, site: SiteId, cast: SiteId, int: NodeId, num
     em.b.switch_to(l_miss);
     let n = em.call(cast, &[x], false)?;
     let r = em.call(site, &if first { [n, y] } else { [y, n] }, false)?;
+    em.b.br(l_join, &[r.value, r.valid, r.err]);
+    em.b.switch_to(l_join);
+    let ps = em.b.block_params(l_join);
+    Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
+}
+
+/// `cast(a) / cast(b)` of two integers by `host::int_quot`; a row it leaves (a division by zero, a long quotient) takes
+/// the three sites' cell road.
+fn int_div(em: &mut Em<'_, '_, '_>, site: SiteId, (cast_a, a): (SiteId, NodeId), (cast_b, b): (SiteId, NodeId), region: Value) -> Result<Lowered, EmitError> {
+    fires::fire("expr.numeric.intdiv"); // the quotient without its operands' numerics (a cached program does not re-emit)
+    let x = em.node(a)?;
+    let y = em.after(x.err, b)?;
+    let err = em.first(x.err, y.err);
+    let valid = em.and(x.valid, y.valid);
+    let l_do = em.b.create_block(&[]);
+    let l_miss = em.b.create_block(&[]);
+    let l_join = em.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+    let (z, f, t) = (em.zero, em.f, em.t);
+    let go = em.go_fresh(valid, err);
+    em.b.cond_br(go, (l_do, &[]), (l_join, &[z, f, err]));
+    em.b.switch_to(l_do);
+    let leaf = host::Leaf { name: "gravity_expr::int_quot", addr: host::int_quot as *const () as usize, region: true };
+    let (hit, value) = em.leaf(&leaf, &[x.value, y.value], region);
+    em.b.cond_br(hit, (l_join, &[value, t, z]), (l_miss, &[]));
+    em.b.switch_to(l_miss);
+    let m = em.call(cast_a, &[x], false)?;
+    let n = em.call(cast_b, &[y], false)?;
+    let r = em.call(site, &[m, n], false)?;
     em.b.br(l_join, &[r.value, r.valid, r.err]);
     em.b.switch_to(l_join);
     let ps = em.b.block_params(l_join);

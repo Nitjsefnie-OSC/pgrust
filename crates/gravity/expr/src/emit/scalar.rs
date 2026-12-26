@@ -908,7 +908,7 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
     }
 
     /// A leaf host over argument words: whether it answered, and its value.
-    fn leaf(&mut self, leaf: &host::Leaf, args: &[Value], region: Value) -> (Value, Value) {
+    pub(super) fn leaf(&mut self, leaf: &host::Leaf, args: &[Value], region: Value) -> (Value, Value) {
         let tmp = self.b.declare_stack_slot(8, 8);
         let out = self.b.stack_addr(tmp);
         let m = self.row.scratch;

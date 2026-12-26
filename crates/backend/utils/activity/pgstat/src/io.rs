@@ -497,8 +497,6 @@ pub fn pgstat_tracks_io_object(
         B::AutovacLauncher
             | B::BgWriter
             | B::Checkpointer
-            | B::AutovacWorker
-            | B::StandaloneBackend
             | B::Startup
             | B::WalSummarizer
             | B::InstanceAux
@@ -518,11 +516,9 @@ pub fn pgstat_tracks_io_object(
     {
         return false;
     }
-    if bktype == B::AutovacLauncher && io_context == C::IOCONTEXT_VACUUM {
-        return false;
-    }
-    if matches!(bktype, B::AutovacWorker | B::AutovacLauncher)
-        && io_context == C::IOCONTEXT_BULKWRITE
+    // The launcher only scans catalogs; a worker can run any user code, from an expression index for one.
+    if bktype == B::AutovacLauncher
+        && matches!(io_context, C::IOCONTEXT_VACUUM | C::IOCONTEXT_BULKWRITE)
     {
         return false;
     }
@@ -558,7 +554,7 @@ pub fn pgstat_tracks_io_op(
         && io_op == P::Read
         && matches!(
             bktype,
-            B::WalReceiver | B::BgWriter | B::AutovacLauncher | B::AutovacWorker | B::WalWriter
+            B::WalReceiver | B::BgWriter | B::AutovacLauncher | B::WalWriter
         )
     {
         return false;

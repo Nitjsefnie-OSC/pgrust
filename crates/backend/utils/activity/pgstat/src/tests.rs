@@ -839,6 +839,12 @@ fn io_tracks_predicates_match_c_rules() {
     use types_core::BackendType as B;
     assert!(io::pgstat_tracks_io_op(B::Backend, IOObject::Relation, IOContext::IOCONTEXT_NORMAL, IOOp::Hit));
     assert!(!io::pgstat_tracks_io_bktype(B::Archiver));
+    // PostgreSQL 6ab2a393, 5af286af, 4d6ff8a0: an autovacuum worker runs user code, single-user mode has temp tables.
+    assert!(io::pgstat_tracks_io_object(B::AutovacWorker, IOObject::Relation, IOContext::IOCONTEXT_BULKWRITE));
+    assert!(io::pgstat_tracks_io_object(B::AutovacWorker, IOObject::TempRelation, IOContext::IOCONTEXT_NORMAL));
+    assert!(io::pgstat_tracks_io_op(B::AutovacWorker, IOObject::Wal, IOContext::IOCONTEXT_NORMAL, IOOp::Read));
+    assert!(io::pgstat_tracks_io_object(B::StandaloneBackend, IOObject::TempRelation, IOContext::IOCONTEXT_NORMAL));
+    assert!(!io::pgstat_tracks_io_object(B::AutovacLauncher, IOObject::Relation, IOContext::IOCONTEXT_BULKWRITE));
     assert!(!io::pgstat_tracks_io_object(B::Checkpointer, IOObject::Relation, IOContext::IOCONTEXT_VACUUM));
     assert!(!io::pgstat_tracks_io_op(B::BgWriter, IOObject::Relation, IOContext::IOCONTEXT_NORMAL, IOOp::Read));
     assert!(!io::pgstat_tracks_io_op(B::Backend, IOObject::TempRelation, IOContext::IOCONTEXT_NORMAL, IOOp::Fsync));

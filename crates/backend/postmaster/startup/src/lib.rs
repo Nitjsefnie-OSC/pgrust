@@ -198,9 +198,7 @@ fn register_startup_progress_timeout() {
 }
 
 pub fn disable_startup_progress_timeout() {
-    if log_startup_progress_interval() == 0 {
-        return;
-    }
+    // Also when the interval is 0 now: a reload may have set it after the timeout was enabled.
     timeout::disable_timeout(STARTUP_PROGRESS_TIMEOUT, false);
     STARTUP_PROGRESS_TIMER_EXPIRED.store(false, Relaxed);
 }
@@ -217,9 +215,6 @@ pub fn enable_startup_progress_timeout() {
 }
 
 pub fn begin_startup_progress_phase() {
-    if log_startup_progress_interval() == 0 {
-        return;
-    }
     disable_startup_progress_timeout();
     enable_startup_progress_timeout();
 }

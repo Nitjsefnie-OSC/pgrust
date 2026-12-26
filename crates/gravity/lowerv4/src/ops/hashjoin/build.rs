@@ -120,9 +120,9 @@ pub(crate) const A_FIFO: u8 = 64;
 pub(crate) const A_RF: u8 = 128;
 /// A kept NULL-key record's link low half until the lay-out (every other record's is 0 there).
 pub(crate) const NULLKEY: u64 = LOW;
-/// A directory head's record bits (idx + 1); the bloom tags sit above them.
-pub(crate) const IDX: u64 = (1 << 48) - 1;
 pub(crate) const LOW: u64 = u32::MAX as u64;
+/// A directory head's record bits (idx + 1), as a link's; the bloom tags sit above them.
+pub(crate) const IDX: u64 = LOW;
 pub(crate) const D_VARLENA: u16 = u16::MAX;
 pub(crate) const D_CSTR: u16 = u16::MAX - 1;
 

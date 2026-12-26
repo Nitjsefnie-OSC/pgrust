@@ -594,8 +594,10 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
             }
             // only a lone production the CTE alone reads: arms, or a table another pipeline before the CTE also touches
             // (a hashed INTERSECT's probe arm reads and writes its build's table), or a production another object names
-            // (a SetOp pairing two tables, any peer), keep the number and the pull
-            let plain = px.protos.iter().filter(|x| x.pipeline as usize == a || x.pipeline as usize == p || x.peer as usize == a).all(|x| matches!(x.kind, ProtoKind::Verdicts | ProtoKind::Facts | ProtoKind::Observe | ProtoKind::Width | ProtoKind::Spool | ProtoKind::Cte));
+            // (a SetOp pairing two tables, any peer), keep the number and the pull; a build `a` probes and its filter name
+            // that table's slot, and a run's merge its own (`peer` a key count), which `rename_slot` renames
+            let other = |x: &gravity_program::protos::Proto| x.slot != slot && matches!(x.kind, ProtoKind::BuildSide | ProtoKind::RtFilter);
+            let plain = px.protos.iter().filter(|x| x.pipeline as usize == a || x.pipeline as usize == p || x.peer as usize == a).all(|x| other(x) || matches!(x.kind, ProtoKind::Verdicts | ProtoKind::Facts | ProtoKind::Observe | ProtoKind::Width | ProtoKind::Spool | ProtoKind::Cte | ProtoKind::SortMerge));
             let alone = plain && held.iter().filter(|h| h.1 == slot).count() == 1 && (a + 1..p).all(|j| pipelines[j].produces() != Some(slot) && !pipelines[j].consumes.contains(&slot));
             let used = |t: u8| pipelines.iter().any(|q| q.produces() == Some(t) || q.consumes.contains(&t));
             let Some(to) = (0..=u8::MAX).find(|&t| !used(t)).filter(|_| alone) else {

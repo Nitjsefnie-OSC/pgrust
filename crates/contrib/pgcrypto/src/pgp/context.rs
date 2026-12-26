@@ -75,6 +75,9 @@ impl Default for PgpContext {
     }
 }
 
+const S2K_COUNT_MIN: i32 = 1024;
+const S2K_COUNT_MAX: i32 = 65011712;
+
 impl PgpContext {
     pub fn dbg(&mut self, msg: &str) {
         if self.debug != 0 {
@@ -92,8 +95,6 @@ impl PgpContext {
     ///   pgp_sym_encrypt('x','k', 'debug=1=2')             -> ERROR
     ///   pgp_sym_encrypt('x','k', 'convert-crlf=1,,debug=1') -> ERROR
     ///     (both "Illegal argument to function")
-    ///   pgp_sym_decrypt(..., E'convert-crlf=1\x0c')       -> OK
-    ///     (FF is word data; atoi("1\x0c") == 1)
     pub fn parse_args(&mut self, args: &[u8]) -> Result<(), String> {
         const ARGUMENT_ERROR: &str = "Illegal argument to function"; // PXE_ARGUMENT_ERROR
 
@@ -163,57 +164,27 @@ impl PgpContext {
     }
 
     fn set_arg(&mut self, key: &str, val: &str) -> Result<(), String> {
-        // C atoi: skip C-locale isspace, optional sign, leading digits;
-        // trailing junk ignored ("1\x0c" -> 1, where parse() would fail).
-        let atoi = |v: &str| {
-            let b = v.as_bytes();
-            let mut i = 0;
-            while i < b.len() && pg_string::isspace_c_locale(b[i]) {
-                i += 1;
-            }
-            let neg = match b.get(i) {
-                Some(b'-') => {
-                    i += 1;
-                    true
-                }
-                Some(b'+') => {
-                    i += 1;
-                    false
-                }
-                _ => false,
-            };
-            // atoi is (int) strtol: the long saturates at LONG_MIN/LONG_MAX,
-            // then truncates to int ("4294967299" -> 3, LONG_MAX -> -1).
-            let mut acc: u64 = 0;
-            while i < b.len() && b[i].is_ascii_digit() {
-                acc = acc.saturating_mul(10).saturating_add(u64::from(b[i] - b'0'));
-                i += 1;
-            }
-            let v = if neg {
-                i64::try_from(acc).map_or(i64::MIN, |a| a.checked_neg().unwrap_or(i64::MIN))
-            } else {
-                i64::try_from(acc).unwrap_or(i64::MAX)
-            };
-            v as i32
+        // Not atoi: it would turn a value like "foo" into 0, which for s2k-mode means no salt.
+        let int = |v: &str, min: i32, max: i32| {
+            v.trim_start_matches(|c: char| u8::try_from(c).is_ok_and(pg_string::isspace_c_locale))
+                .parse::<i32>()
+                .ok()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or("Illegal argument to function".to_string())
         };
-        // pgp.c:225-245 / :348: the boolean setters store `x ? 1 : 0`.
-        let flag = |v: &str| i32::from(atoi(v) != 0);
+        let flag = |v: &str| int(v, 0, 1);
         match key {
             "cipher-algo" => {
                 self.cipher_algo = cipher_code(val).ok_or(UNSUPPORTED_CIPHER.to_string())?;
             }
-            "disable-mdc" => self.disable_mdc = flag(val),
-            "sess-key" => self.use_sess_key = flag(val),
+            "disable-mdc" => self.disable_mdc = flag(val)?,
+            "sess-key" => self.use_sess_key = flag(val)?,
             "s2k-mode" => {
-                let m = atoi(val);
-                if m != PGP_S2K_SIMPLE && m != PGP_S2K_SALTED && m != PGP_S2K_ISALTED {
-                    return Err("Illegal argument to function".to_string());
-                }
-                self.s2k_mode = m;
+                self.s2k_mode = int(val, PGP_S2K_SIMPLE, PGP_S2K_ISALTED)?;
             }
             "s2k-count" => {
-                let c = atoi(val);
-                if self.s2k_mode != PGP_S2K_ISALTED || !(1024..=65011712).contains(&c) {
+                let c = int(val, S2K_COUNT_MIN, S2K_COUNT_MAX)?;
+                if self.s2k_mode != PGP_S2K_ISALTED {
                     return Err("Illegal argument to function".to_string());
                 }
                 self.s2k_count = c;
@@ -225,47 +196,35 @@ impl PgpContext {
                 self.s2k_cipher_algo = cipher_code(val).ok_or(UNSUPPORTED_CIPHER.to_string())?;
             }
             "compress-algo" => {
-                let a = atoi(val);
-                if a != PGP_COMPR_NONE
-                    && a != PGP_COMPR_ZIP
-                    && a != PGP_COMPR_ZLIB
-                    && a != PGP_COMPR_BZIP2
-                {
-                    return Err("Illegal argument to function".to_string());
-                }
-                self.compress_algo = a;
+                self.compress_algo = int(val, PGP_COMPR_NONE, PGP_COMPR_BZIP2)?;
             }
             "compress-level" => {
-                let l = atoi(val);
-                if !(0..=9).contains(&l) {
-                    return Err("Illegal argument to function".to_string());
-                }
-                self.compress_level = l;
+                self.compress_level = int(val, 0, 9)?;
             }
-            "convert-crlf" => self.convert_crlf = flag(val),
-            "unicode-mode" => self.unicode_mode = flag(val),
+            "convert-crlf" => self.convert_crlf = flag(val)?,
+            "unicode-mode" => self.unicode_mode = flag(val)?,
             // upstream 4c5128ca0b30 (18.6): pgcrypto: Add option to revert to prior decryption behavior
-            "ignore-cipher-failure" => self.ignore_cipher_failure = flag(val),
-            "debug" => self.debug = atoi(val),
+            "ignore-cipher-failure" => self.ignore_cipher_failure = flag(val)?,
+            "debug" => self.debug = flag(val)?,
             "expect-cipher-algo" => {
                 self.expect = true;
                 self.exp_cipher_algo = cipher_code(val).unwrap_or(-1);
             }
             "expect-disable-mdc" => {
                 self.expect = true;
-                self.exp_disable_mdc = atoi(val);
+                self.exp_disable_mdc = flag(val)?;
             }
             "expect-sess-key" => {
                 self.expect = true;
-                self.exp_use_sess_key = atoi(val);
+                self.exp_use_sess_key = flag(val)?;
             }
             "expect-s2k-mode" => {
                 self.expect = true;
-                self.exp_s2k_mode = atoi(val);
+                self.exp_s2k_mode = int(val, PGP_S2K_SIMPLE, PGP_S2K_ISALTED)?;
             }
             "expect-s2k-count" => {
                 self.expect = true;
-                self.exp_s2k_count = atoi(val);
+                self.exp_s2k_count = int(val, S2K_COUNT_MIN, S2K_COUNT_MAX)?;
             }
             "expect-s2k-digest-algo" => {
                 self.expect = true;
@@ -277,11 +236,11 @@ impl PgpContext {
             }
             "expect-compress-algo" => {
                 self.expect = true;
-                self.exp_compress_algo = atoi(val);
+                self.exp_compress_algo = int(val, PGP_COMPR_NONE, PGP_COMPR_BZIP2)?;
             }
             "expect-unicode-mode" => {
                 self.expect = true;
-                self.exp_unicode_mode = atoi(val);
+                self.exp_unicode_mode = flag(val)?;
             }
             _ => return Err("Illegal argument to function".to_string()),
         }
@@ -300,7 +259,6 @@ mod parse_args_tests {
     ///     "Illegal argument to function"
     ///   pgp_sym_encrypt('x','k', 'debug=1=2')                -> ERROR
     ///   pgp_sym_encrypt('x','k', 'convert-crlf=1,,debug=1')  -> ERROR
-    ///   pgp_sym_decrypt(..., E'convert-crlf=1\x0c')          -> OK
     #[test]
     fn getword_whitespace_is_sp_tab_nl_only() {
         let mut c = PgpContext::default();
@@ -314,10 +272,8 @@ mod parse_args_tests {
             c.parse_args(b"\rcipher-algo=aes256").unwrap_err(),
             "Illegal argument to function"
         );
-        // FF is word data but atoi("1\x0c") == 1, so this succeeds.
-        let mut c = PgpContext::default();
-        c.parse_args(b"convert-crlf=1\x0c").unwrap();
-        assert_eq!(c.convert_crlf, 1);
+        // FF is word data, and no digit.
+        assert_eq!(c.parse_args(b"convert-crlf=1\x0c").unwrap_err(), "Illegal argument to function");
         // sp/tab/nl ARE skipped.
         let mut c = PgpContext::default();
         c.parse_args(b" \t\nconvert-crlf \t= \n1 , debug=1").unwrap();
@@ -373,60 +329,30 @@ mod parse_args_tests {
         assert_eq!(c.compress_level, 9);
     }
 
-    /// upstream 4c5128ca0b30 (18.6): ignore-cipher-failure is a set_arg key
-    /// whose value pgp_set_ignore_cipher_failure normalises to 0/1.
+    // PostgreSQL 0b980dea: an integer option takes an integer in its range and nothing else.
     #[test]
-    fn ignore_cipher_failure_is_parsed_and_normalised() {
-        assert_eq!(PgpContext::default().ignore_cipher_failure, 0);
-        for (arg, want) in [
-            (&b"ignore-cipher-failure=1"[..], 1),
-            (&b"ignore-cipher-failure=0"[..], 0),
-            (&b"ignore-cipher-failure=7"[..], 1),
-            (&b"ignore-cipher-failure=-3"[..], 1),
-            (&b"ignore-cipher-failure=abc"[..], 0),
-            (&b"IGNORE-CIPHER-FAILURE=1, debug=1"[..], 1),
-        ] {
-            let mut c = PgpContext::default();
-            c.parse_args(arg).unwrap();
-            assert_eq!(c.ignore_cipher_failure, want, "{}", String::from_utf8_lossy(arg));
-        }
-        assert_eq!(
-            PgpContext::default().parse_args(b"ignore-cipher-failure=").unwrap_err(),
-            "Illegal argument to function"
-        );
-    }
-
-    /// pgp-pgsql.c:176 set_arg feeds atoi(val) = (int) strtol(val): a 64-bit
-    /// long truncates to int, and beyond LONG_MAX/LONG_MIN it saturates first.
-    #[test]
-    fn atoi_truncates_like_int_strtol() {
-        let mut c = PgpContext::default();
-        c.parse_args(b"s2k-mode=4294967299, compress-algo=4294967297, s2k-count=4294968320, compress-level=4294967301")
-            .unwrap();
-        assert_eq!((c.s2k_mode, c.compress_algo, c.s2k_count, c.compress_level), (3, 1, 1024, 5));
-        let mut c = PgpContext::default();
-        c.parse_args(b"s2k-mode=-4294967293, compress-algo=4294967296").unwrap();
-        assert_eq!((c.s2k_mode, c.compress_algo), (3, 0));
-        let mut c = PgpContext::default();
-        c.parse_args(b"s2k-mode=-99999999999999999999").unwrap();
-        assert_eq!(c.s2k_mode, 0);
-        for (arg, want) in [
-            (&b"expect-s2k-count=2147483647"[..], 2147483647),
-            (&b"expect-s2k-count=2147483648"[..], -2147483648),
-            (&b"expect-s2k-count=-2147483649"[..], 2147483647),
-            (&b"expect-s2k-count=9223372036854775807"[..], -1),
-            (&b"expect-s2k-count=99999999999999999999"[..], -1),
-            (&b"expect-s2k-count=-9223372036854775808"[..], 0),
-            (&b"expect-s2k-count=-99999999999999999999"[..], 0),
-        ] {
-            let mut c = PgpContext::default();
-            c.parse_args(arg).unwrap();
-            assert_eq!(c.exp_s2k_count, want, "{}", String::from_utf8_lossy(arg));
-        }
+    fn integer_options_must_be_integers_in_range() {
         const ARG: &str = "Illegal argument to function";
+        for arg in [
+            "s2k-mode=not_a_number",
+            "s2k-mode=3x",
+            "s2k-mode=4294967299",
+            "s2k-count=4294968320",
+            "s2k-count=1023",
+            "compress-algo=4",
+            "compress-level=-1",
+            "sess-key=2",
+            "debug=yes",
+            "ignore-cipher-failure=7",
+            "ignore-cipher-failure=",
+            "expect-s2k-count=65011713",
+            "expect-unicode-mode=-1",
+        ] {
+            assert_eq!(PgpContext::default().parse_args(arg.as_bytes()).unwrap_err(), ARG, "{arg}");
+        }
         let mut c = PgpContext::default();
-        assert_eq!(c.parse_args(b"s2k-mode=9223372036854775807").unwrap_err(), ARG);
-        assert_eq!(c.parse_args(b"s2k-mode=99999999999999999999").unwrap_err(), ARG);
+        c.parse_args(b"s2k-mode=+3, s2k-count=65011712, IGNORE-CIPHER-FAILURE=1, expect-s2k-mode=0").unwrap();
+        assert_eq!((c.s2k_mode, c.s2k_count, c.ignore_cipher_failure, c.exp_s2k_mode), (3, 65011712, 1, 0));
     }
 
     /// pgp.c:225-245/:348: sess-key, disable-mdc, convert-crlf and

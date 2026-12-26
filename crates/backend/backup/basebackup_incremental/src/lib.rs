@@ -353,7 +353,7 @@ impl IncrementalBackupInfo {
 
         // Read all required block reference table files and merge them into
         // a single in-memory table.
-        merge_required_summaries(mcx, &required_wslist, WAL_SUMMARIES_DIR)
+        merge_required_summaries(mcx, &expected_tles, &required_wslist, WAL_SUMMARIES_DIR)
     }
 
     /// The two WAL-range loops of C's PrepareForIncrementalBackup: match
@@ -610,12 +610,18 @@ fn collect_required_summaries<'m>(
 /// scratch directory.
 fn merge_required_summaries<'mcx>(
     mcx: Mcx<'mcx>,
+    expected_tles: &[TimeLineHistoryEntry],
     required_wslist: &[WalSummaryFile],
     summaries_dir: &str,
 ) -> PgResult<BlockRefTable<'mcx>> {
     let mut brtab = BlockRefTable::new(mcx);
 
     for ws in required_wslist {
+        // Such a summary can hold truncations of WAL that was received but never replayed before a promotion:
+        // older servers summarized up to the flush position.
+        let reaches_switchpoint = expected_tles
+            .iter()
+            .any(|tle| tle.tli == ws.tli && tle.end != InvalidXLogRecPtr && ws.end_lsn >= tle.end);
         // C: OpenWalSummaryFile(ws, false) — XLOGDIR/summaries/%08X%08X%08X%08X%08X.summary.
         let path = format!(
             "{summaries_dir}/{:08X}{:08X}{:08X}{:08X}{:08X}.summary",
@@ -658,7 +664,11 @@ fn merge_required_summaries<'mcx>(
 
         let mut reader = BlockRefTableReader::new(mcx, read_cb, &path)?;
         let mut blocks: [BlockNumber; BLOCKS_PER_READ] = [0; BLOCKS_PER_READ];
-        while let Some((rlocator, forknum, limit_block)) = reader.next_relation()? {
+        while let Some((rlocator, forknum, mut limit_block)) = reader.next_relation()? {
+            // Block references may be lost to such a truncation as well: back the whole fork up.
+            if reaches_switchpoint && limit_block != InvalidBlockNumber {
+                limit_block = 0;
+            }
             brtab.set_limit_block(rlocator, forknum, limit_block);
 
             loop {
@@ -878,8 +888,20 @@ impl IncrementalBackupInfo {
 
         // This will write *absolute* block numbers into the output array,
         // but we'll transpose them below.
-        let nblocks =
-            brtentry.get_blocks(start_blkno, stop_blkno, &mut relative_block_numbers[..RELSEG_SIZE as usize]);
+        //
+        // Past a truncation the segment can end in blocks of zeros that no WAL
+        // summary names (COPY extends by more than it fills): the last block goes
+        // into the backup, so that the restored segment gets its length.
+        let add_last_block = limit_block < stop_blkno;
+        let mut nblocks = brtentry.get_blocks(
+            start_blkno,
+            stop_blkno - add_last_block as u32,
+            &mut relative_block_numbers[..RELSEG_SIZE as usize],
+        );
+        if add_last_block {
+            relative_block_numbers[nblocks] = stop_blkno - 1;
+            nblocks += 1;
+        }
         debug_assert!(nblocks <= RELSEG_SIZE as usize);
 
         // If we're going to have to send nearly all of the blocks, then just
@@ -931,15 +953,8 @@ impl IncrementalBackupInfo {
             // block number (relativized to the current segment). To do so
             // would be to treat blocks from older backups as valid current
             // contents even if they were subsequently truncated away.
-            if *truncation_block_length < relative_limit {
+            if *truncation_block_length > relative_limit {
                 *truncation_block_length = relative_limit;
-            }
-
-            // We also can't set a truncation_block_length in excess of the
-            // segment size, since the reconstructed file can't be larger
-            // than that.
-            if *truncation_block_length > RELSEG_SIZE {
-                *truncation_block_length = RELSEG_SIZE;
             }
         }
 

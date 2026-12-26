@@ -612,7 +612,7 @@ fn merge_reads_and_combines_summary_files() {
         write_summary_file(&dir, &ws2, &tab);
     }
 
-    let brtab = merge_required_summaries(mcx, &[ws1, ws2], &dir).unwrap();
+    let brtab = merge_required_summaries(mcx, &[], &[ws1, ws2], &dir).unwrap();
 
     let entry = brtab.get_entry(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM).unwrap();
     let mut blocks = [0u32; 8];
@@ -623,9 +623,24 @@ fn merge_reads_and_combines_summary_files() {
     let entry = brtab.get_entry(rl(1663, 5, 16385), ForkNumber::MAIN_FORKNUM).unwrap();
     assert_eq!(entry.limit_block(), 0);
 
+    // PostgreSQL b46c7f4e: a summary that ends at its timeline's switch point can hold a truncation that was never
+    // replayed, so its limit block becomes 0.
+    let ws3 = ws(1, 0x4000, 0x5000);
+    let mut tab = BlockRefTable::new(mcx);
+    tab.set_limit_block(rl(1663, 5, 16386), ForkNumber::MAIN_FORKNUM, 7);
+    tab.mark_block_modified(rl(1663, 5, 16387), ForkNumber::MAIN_FORKNUM, 2).unwrap();
+    write_summary_file(&dir, &ws3, &tab);
+    for (end, limit) in [(0x5000, 0), (0x5001, 7), (0, 7)] {
+        let tles = [TimeLineHistoryEntry { tli: 1, begin: 0, end }];
+        let brtab = merge_required_summaries(mcx, &tles, &[ws3], &dir).unwrap();
+        let limit_of = |rel| brtab.get_entry(rl(1663, 5, rel), ForkNumber::MAIN_FORKNUM).unwrap().limit_block();
+        assert_eq!(limit_of(16386), limit);
+        assert_eq!(limit_of(16387), InvalidBlockNumber);
+    }
+
     // A missing file errors with C's open error.
     let missing = ws(9, 0x9000, 0xA000);
-    let msg = errmsg_of(merge_required_summaries(mcx, &[missing], &dir));
+    let msg = errmsg_of(merge_required_summaries(mcx, &[], &[missing], &dir));
     assert!(msg.starts_with("could not open file"), "{msg}");
 }
 
@@ -666,7 +681,7 @@ fn reading_wal_summary_file_debug1_is_c_exact() {
     elog::config::set_log_min_messages(types_error::DEBUG1);
     let prev = elog::set_emit_log_hook(Some(capture_log_line));
     take_log_lines();
-    let result = merge_required_summaries(mcx, &[ws1, ws2], &dir);
+    let result = merge_required_summaries(mcx, &[], &[ws1, ws2], &dir);
     let lines = take_log_lines();
     elog::set_emit_log_hook(prev);
     elog::config::set_log_min_messages(saved_min);
@@ -894,9 +909,8 @@ fn gfbm_segno_relativizes_blocks_and_truncation_uses_limit_block() {
 
     // Segment 1: absolute blocks RELSEG_SIZE+{1,3} modified (within the
     // 4-block segment file — get_blocks' stop bound is exclusive, so blocks
-    // at/after EOF are not returned); the relation grew to limit_block =
-    // RELSEG_SIZE + 6 (beyond the current 4-block segment file size), so
-    // truncation_block_length is raised to 6.
+    // at/after EOF are not returned); limit_block = RELSEG_SIZE + 6 lies beyond
+    // the current 4-block segment file, so truncation_block_length stays 4.
     let mut brtab = BlockRefTable::new(mcx);
     brtab.set_limit_block(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM, RELSEG_SIZE + 6);
     for b in [RELSEG_SIZE + 3, RELSEG_SIZE + 1] {
@@ -907,16 +921,39 @@ fn gfbm_segno_relativizes_blocks_and_truncation_uses_limit_block() {
     assert_eq!(m, FileBackupMethod::Incrementally);
     assert_eq!(n, 2);
     assert_eq!(blocks, vec![1, 3]); // relative to the segment, sorted
-    assert_eq!(t, 6); // raised from 4 to the relative limit block
+    assert_eq!(t, 4);
 
-    // The truncation length is clamped to RELSEG_SIZE.
+    // Nor does a limit block in a later segment raise it.
     let mut brtab = BlockRefTable::new(mcx);
     brtab.set_limit_block(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM, 3 * RELSEG_SIZE);
     brtab.mark_block_modified(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM, RELSEG_SIZE + 2).unwrap();
     let (m, _, _, t) = method_of(&ib, &brtab, "base/5/16384.1", 5, 1663, 16384,
         ForkNumber::MAIN_FORKNUM, 1, 4 * B);
     assert_eq!(m, FileBackupMethod::Incrementally);
-    assert_eq!(t, RELSEG_SIZE);
+    assert_eq!(t, 4);
+}
+
+// PostgreSQL 1fc804cc: truncated to 3 blocks, then extended to 10 of which only block 3 was written. Blocks past the
+// truncation must not come from the earlier backup, and the last one gives the restored file its length.
+#[test]
+fn gfbm_truncated_and_extended_again() {
+    let cx = MemoryContext::new("gfbm");
+    let mcx = cx.mcx();
+    let ib = ib_with_files(&["base/5/16384"]);
+    let mut brtab = BlockRefTable::new(mcx);
+    brtab.set_limit_block(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM, 3);
+    brtab.mark_block_modified(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM, 3).unwrap();
+    let (m, _, blocks, t) = method_of(&ib, &brtab, "base/5/16384", 5, 1663, 16384,
+        ForkNumber::MAIN_FORKNUM, 0, 10 * B);
+    assert_eq!(m, FileBackupMethod::Incrementally);
+    assert_eq!(blocks, vec![3, 9]);
+    assert_eq!(t, 3);
+
+    // The last block is not taken twice when the summary names it.
+    brtab.mark_block_modified(rl(1663, 5, 16384), ForkNumber::MAIN_FORKNUM, 9).unwrap();
+    let (_, _, blocks, _) = method_of(&ib, &brtab, "base/5/16384", 5, 1663, 16384,
+        ForkNumber::MAIN_FORKNUM, 0, 10 * B);
+    assert_eq!(blocks, vec![3, 9]);
 }
 
 #[test]

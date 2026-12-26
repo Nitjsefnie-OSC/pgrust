@@ -465,6 +465,25 @@ pub fn in_order<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
     raising && plain && !read_whole(b.stmt.planTree, a.plan.plan_node_id) && order_spine(b, a.plan.lefttree)
 }
 
+/// Whether plan node `n`, read to its own end, reads its whole input (`whole_written`'s list).
+pub(crate) fn reads_whole(n: Node<'_>) -> bool {
+    n.as_result().is_some_and(|r| r.resconstantqual.is_none())
+        || n.as_project_set().is_some()
+        || n.as_subquery_scan().is_some()
+        || n.as_sort().is_some()
+        || n.as_incremental_sort().is_some()
+        || n.as_agg().is_some()
+        || n.as_group().is_some()
+        || n.as_unique().is_some()
+        || n.as_material().is_some()
+        || n.as_lock_rows().is_some()
+        || n.as_append().is_some()
+        || n.as_merge_append().is_some()
+        || n.as_gather().is_some()
+        || n.as_gather_merge().is_some()
+        || n.as_modify_table().is_some()
+}
+
 /// D3374: whether PostgreSQL reads plan node `id`'s every row when the statement is read to its end: `id` sits in the
 /// statement's plan tree (not a SubPlan's or a CTE's), under nodes that each read their whole input before their own end
 /// (a Result without a one-time qual, a projection set, a subquery scan, a sort, an aggregate, a group, a unique, a
@@ -472,23 +491,6 @@ pub fn in_order<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>) -> bool {
 /// returns. A Limit, a join or anything else on the way answers no (fail closed). The sorted groups it holds for are
 /// `PipelineGraph::whole`.
 pub(crate) fn whole_written(b: &Builder<'_, '_>, id: i32) -> bool {
-    fn whole(n: Node<'_>) -> bool {
-        n.as_result().is_some_and(|r| r.resconstantqual.is_none())
-            || n.as_project_set().is_some()
-            || n.as_subquery_scan().is_some()
-            || n.as_sort().is_some()
-            || n.as_incremental_sort().is_some()
-            || n.as_agg().is_some()
-            || n.as_group().is_some()
-            || n.as_unique().is_some()
-            || n.as_material().is_some()
-            || n.as_lock_rows().is_some()
-            || n.as_append().is_some()
-            || n.as_merge_append().is_some()
-            || n.as_gather().is_some()
-            || n.as_gather_merge().is_some()
-            || n.as_modify_table().is_some()
-    }
     fn go(n: Node<'_>, id: i32) -> Option<bool> {
         crate::walk::stack_check(); // D3748
         let p = n.as_plan()?;
@@ -499,7 +501,7 @@ pub(crate) fn whole_written(b: &Builder<'_, '_>, id: i32) -> bool {
         let members = n.as_append().map(|a| &a.appendplans).or_else(|| n.as_merge_append().map(|m| &m.mergeplans));
         let kids = [p.lefttree, p.righttree, sub].into_iter().flatten().chain(members.into_iter().flat_map(|l| l.iter()));
         let found = kids.into_iter().find_map(|c| go(c, id))?;
-        Some(found && whole(n))
+        Some(found && reads_whole(n))
     }
     b.stmt.planTree.and_then(|r| go(r, id)).unwrap_or(false)
 }

@@ -32,6 +32,7 @@ mod fixed_register_backup_tests;
 
 pub mod compiler_base;
 mod compiler_guard;
+mod entry_regs;
 pub mod fixed_register_guard;
 pub mod frame_guard;
 pub mod target;

@@ -5,6 +5,7 @@ use crate::{
     assignment_store_guard::{AssignmentSlotStorage, AssignmentSlots},
     branches::{self, BranchMachine, PhiScratch, SwitchScratch},
     calls::CallMachine,
+    entry_regs::EntryRegs,
     frame_guard::FrameState,
     generic_value_part::GenericValuePart,
     guard_machine::{GuardMachine, RegallocEvent, INVALID_VALUE},
@@ -22,6 +23,7 @@ use tpde_core::{
     calling_convention::{CCAssigner, CallingConventionAssigner},
     compiler::ValueParts,
     ir_adaptor::IrAdaptor,
+    register_file,
     value_assignment::{
         with_assignment_allocator, Assignment, AssignmentAllocator, AssignmentInit,
     },
@@ -77,6 +79,7 @@ pub struct CompilerBase<'m, 'id, A: CompilerAdaptor, T: CompilerTarget<A, N>, co
     /// register is not released when the local is freed.
     shadows: RefCell<SmallVectorGuard<'m, bool, 64>>,
     delayed: RefCell<SmallVectorGuard<'m, ValLocalIdx, 64>>,
+    entry: RefCell<EntryRegs<'m>>,
     labels: RefCell<SmallVectorGuard<'m, Label, 64>>,
     symbols: SmallVectorGuard<'m, SymRef, 16>,
     personalities: RefCell<SmallVectorGuard<'m, (SymRef, SymRef), 4>>,
@@ -128,6 +131,7 @@ pub fn with_compiler_base<'m, A: CompilerAdaptor, T: CompilerTarget<A, N>, R, co
             weights: RefCell::new(SmallVectorGuard::new(mcx)),
             shadows: RefCell::new(SmallVectorGuard::new(mcx)),
             delayed: RefCell::new(SmallVectorGuard::new(mcx)),
+            entry: RefCell::new(EntryRegs::new(mcx)),
             labels: RefCell::new(SmallVectorGuard::new(mcx)),
             symbols: SmallVectorGuard::new(mcx),
             personalities: RefCell::new(SmallVectorGuard::new(mcx)),
@@ -166,6 +170,7 @@ pub struct FunctionSession<
     weights: &'s RefCell<SmallVectorGuard<'m, u32, 64>>,
     shadows: &'s RefCell<SmallVectorGuard<'m, bool, 64>>,
     delayed: &'s RefCell<SmallVectorGuard<'m, ValLocalIdx, 64>>,
+    entry: &'s RefCell<EntryRegs<'m>>,
     labels: &'s RefCell<SmallVectorGuard<'m, Label, 64>>,
     symbols: &'s [SymRef],
     personalities: &'s RefCell<SmallVectorGuard<'m, (SymRef, SymRef), 4>>,
@@ -355,6 +360,7 @@ impl<'m, 'id, A: CompilerAdaptor, T: CompilerTarget<A, N>, const N: usize>
                             weights: &self.weights,
                             shadows: &self.shadows,
                             delayed: &self.delayed,
+                            entry: &self.entry,
                             labels: &self.labels,
                             symbols: &self.symbols,
                             personalities: &self.personalities,
@@ -1270,6 +1276,16 @@ impl<
                 labels.push(self.output.borrow_mut().label_create()?)?
             }
         }
+        if T::INHERIT_REGS {
+            let mut entry = self.entry.borrow_mut();
+            entry.begin(self.analyzer.block_layout.len())?;
+            for (index, &block) in self.analyzer.block_layout.iter().enumerate() {
+                for succ in self.adaptor.block_succs(block) {
+                    entry.count(index as u32, self.block_idx(succ).0);
+                }
+            }
+            entry.counted();
+        }
         Ok(())
     }
     fn compile_function(
@@ -1373,6 +1389,23 @@ impl<
                     GuardMachine::regalloc_event(self, RegallocEvent::StaleEntry);
                 }
             }
+        }
+        if T::INHERIT_REGS {
+            self.entry.borrow_mut().start(index, |reg, held| {
+                if linear || self.with_registers(|r| r.is_used(reg)) || !self.assignment_exists(held.local_idx) {
+                    return;
+                }
+                if self.with_part(held.local_idx, held.part, |ap| {
+                    let left = !ap.register_valid() && !ap.assignment().pending_free();
+                    if left {
+                        ap.set_reg(reg);
+                        ap.set_register_valid(true);
+                    }
+                    left
+                }) {
+                    self.with_registers(|r| r.mark_used(reg, held.local_idx, held.part));
+                }
+            })?;
         }
         let mut instructions = self.adaptor.compiler_insts(block);
         while let Some(instruction) = instructions.next() {
@@ -1747,6 +1780,26 @@ impl<
     }
     fn block_has_phis(&self, index: BlockIndex) -> bool {
         self.analyzer.block_has_phis(self.adaptor, index)
+    }
+    fn record_edge(&self, target: BlockIndex) -> PgResult<()> {
+        let current = self.current.get();
+        if !T::INHERIT_REGS || target <= current || (target.0 == current.0 + 1 && !self.block_has_multiple_incoming(self.block_ref(target))) {
+            return Ok(());
+        }
+        let phis = self.block_has_phis(target);
+        self.entry.borrow_mut().edge(current.0, target.0, self.registers.used.get(), |reg| {
+            let (local, part) = (self.registers.reg_local_idx(reg), self.registers.reg_part(reg));
+            if local == INVALID_VALUE {
+                return None;
+            }
+            // a stack slot's address lives as long as the function and has no range
+            let kept = self.with_part(local, part, |ap| {
+                ap.register_valid() && ap.get_reg() == reg && !ap.fixed_assignment() && (ap.variable_ref() || (ap.stack_valid() && self.liveness(local).last >= target))
+            });
+            // the edge writes a phi's slot, not a register that held it
+            let phi = phis && self.adaptor.block_phis(self.block_ref(target)).into_iter().any(|phi| self.adaptor.val_local_idx(phi) == local);
+            (kept && !phi).then_some(register_file::Assignment { local_idx: local, part })
+        })
     }
     fn coalesces_phis(&self) -> bool {
         T::PHI_COALESCING

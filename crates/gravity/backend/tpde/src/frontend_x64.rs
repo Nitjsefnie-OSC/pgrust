@@ -168,6 +168,7 @@ impl<'p> X64Frontend<A<'p>> for GravityFrontendX64 {
     const PHI_COALESCING: bool = true;
     const WEIGHTED_REGALLOC: bool = false;
     const PINNED_ASSIGNMENTS: [u32; 2] = [3, 3];
+    const INHERIT_REGS: bool = true;
     fn value_weight(&self, adaptor: &A<'p>, value: GValue) -> Option<u32> {
         adaptor.view.weight.get(value.0 as usize).copied()
     }

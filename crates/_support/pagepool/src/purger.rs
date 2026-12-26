@@ -838,6 +838,9 @@ static MARK_AT: AtomicU32 = AtomicU32::new(0);
 /// pagepool P3 (F2): `tick` of the last cap pass, and its period (ms).
 static CAP_AT: AtomicU32 = AtomicU32::new(0);
 const CAP_MS: u32 = 100;
+/// A give put the freed memory past `pool_lazy_cap` (`past_cap`): the purger gives the rest back at once, not a period
+/// later, so a statement's next region does not grow beside one it has just dropped.
+static CAP_ASK: AtomicBool = AtomicBool::new(false);
 /// pagepool P3 (F1 / F2): where the running lazy pass's time ends (mono ns; `u64::MAX` outside one, and for a forced
 /// one): its gives-back stop there, the rest waits a pass, as at the budget. Bytes alone do not bound a pass: one of many
 /// small or contended remaps (a TLB flush each, an mmap_lock wait each) took 0.6 s within its 256 MiB (lane box, a 10
@@ -934,15 +937,7 @@ fn lazy_pass(now: u32, force: bool, spent: usize) -> usize {
     }
     if cfg.lazy_cap > 0 && budget > 0 && (force || now.wrapping_sub(CAP_AT.load(Relaxed)) >= CAP_MS) {
         CAP_AT.store(now, Relaxed);
-        let pos = |v: isize| v.max(0) as usize;
-        let over = (pos(stats::LAZY_WARM.load(Relaxed)) + pos(stats::DEAD.load(Relaxed))).saturating_sub(cfg.lazy_cap);
-        if over > 0 {
-            let (g, r) = span::age_warm(0, over, budget, batch);
-            take((g, r), &mut budget);
-            if g < over && budget > 0 {
-                take(api::dead_pass(api::DeadPass::Any, over - g, budget, batch), &mut budget);
-            }
-        }
+        take(release_over(cfg.lazy_cap, budget, batch), &mut budget);
     }
     if climb && pass_late() {
         PEAK_LATE.fetch_add(1, Relaxed);
@@ -950,6 +945,61 @@ fn lazy_pass(now: u32, force: bool, spent: usize) -> usize {
     PASS_END.store(u64::MAX, Relaxed);
     stats::PURGE_NS.fetch_add(pg_clock::mono_ns().saturating_sub(t0), Relaxed);
     got
+}
+
+/// The warm lazy span and dead run bytes past `cap`.
+fn over(cap: usize) -> usize {
+    let pos = |v: isize| v.max(0) as usize;
+    (pos(stats::LAZY_WARM.load(Relaxed)) + pos(stats::DEAD.load(Relaxed))).saturating_sub(cap)
+}
+
+/// `over(cap)` given back: the oldest warm span first, then dead runs. (Bytes released as counted, resident ones.)
+fn release_over(cap: usize, budget: usize, batch: usize) -> (usize, usize) {
+    let over = over(cap);
+    if over == 0 {
+        return (0, 0);
+    }
+    let (got, resident) = span::age_warm(0, over, budget, batch);
+    if got >= over || resident >= budget {
+        return (got, resident);
+    }
+    let (g, r) = api::dead_pass(api::DeadPass::Any, over - got, budget - resident, batch);
+    (got + g, resident + r)
+}
+
+/// After a lazy span's give: the purger is woken if freed memory is past the cap now (one wake until it has answered).
+pub(crate) fn past_cap() {
+    let cap = zones().cfg.lazy_cap;
+    if cap == 0 || over(cap) == 0 || CAP_ASK.swap(true, AcqRel) {
+        return;
+    }
+    let t = THREAD.load(Acquire);
+    if !t.is_null() {
+        // SAFETY: published once by `start`, never freed.
+        unsafe { (*t).unpark() };
+    }
+}
+
+/// `past_cap`'s ask answered, in a lazy pass's time and budget (the rest waits for the cap's own period). The bytes
+/// released, as counted.
+fn serve_cap() -> usize {
+    if !CAP_ASK.swap(false, AcqRel) {
+        return 0;
+    }
+    let cfg = zones().cfg;
+    let t0 = pg_clock::mono_ns();
+    PASS_END.store(t0 + PASS_NS, Relaxed);
+    let budget = if cfg.age_pass_max == 0 { usize::MAX } else { cfg.age_pass_max };
+    let (got, _) = release_over(cfg.lazy_cap, budget, cfg.purge_batch);
+    PASS_END.store(u64::MAX, Relaxed);
+    stats::PURGE_NS.fetch_add(pg_clock::mono_ns().saturating_sub(t0), Relaxed);
+    got
+}
+
+/// Test seam: the cap's ask answered on the calling thread. The bytes released, as counted.
+#[doc(hidden)]
+pub fn serve_cap_now() -> usize {
+    serve_cap()
 }
 
 /// ppround card 14: `PGRUST_POOL_PEAK_RELEASE=1`, read once (0: unread, 1: off, 2: on).
@@ -1223,6 +1273,7 @@ fn run() {
             swept_at = tick();
         }
         serve_ask();
+        serve_cap();
         // C.23: given base spans back first (a dirty one blocks the next carve), out of the pass's remap budget
         let spent = crate::span::clean_base(if cfg.age_pass_max == 0 { usize::MAX } else { cfg.age_pass_max });
         cut_in();

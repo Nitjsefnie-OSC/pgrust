@@ -699,7 +699,7 @@ fn walks_wide(left: Node<'_>) -> bool {
 /// statement's tree and each sub-plan) reads its whole input before it returns a row: a Sort, or a plain or hashed Agg.
 /// D3540: in a statement that acts (`acts`), a ModifyTable reads its input to its end too (ExecModifyTable; a writing CTE
 /// runs to completion), and a Limit stops reading its child whatever reads the Limit: no plan-order run re-checks a
-/// group folded past the Limit's stop there.
+/// group folded past the Limit's stop there. There a CTE's readers count too (`cte_drained`).
 fn drained_above<'p>(b: &Builder<'p, '_>, target: &'p Plan<'p>, acts: bool) -> bool {
     fn go<'p>(n: Node<'p>, target: &'p Plan<'p>, drained: bool, acts: bool) -> Option<bool> {
         crate::walk::stack_check(); // D3748
@@ -713,7 +713,27 @@ fn drained_above<'p>(b: &Builder<'p, '_>, target: &'p Plan<'p>, acts: bool) -> b
         let sub = n.as_subquery_scan().and_then(|s| s.subplan);
         [p.lefttree, p.righttree, sub].into_iter().flatten().chain(members.into_iter().flat_map(|l| l.iter())).find_map(|k| go(k, target, drains, acts))
     }
-    b.stmt.planTree.into_iter().chain(b.stmt.subplans.iter().flatten()).find_map(|r| go(r, target, false, acts)).unwrap_or(false)
+    b.stmt.planTree.into_iter().chain(b.stmt.subplans.iter().flatten()).find_map(|r| go(r, target, false, acts)).unwrap_or(false) || acts && cte_drained(b, &|n| n.as_plan().is_some_and(|p| std::ptr::eq(p, target)))
+}
+
+/// `drained_above` through a CTE: whether some node `hit` names is read to its end wherever PostgreSQL runs the statement
+/// to its own. The way up from it passes nodes that read their whole input (`stream::reads_whole`, or the outer side of a
+/// hash join that keeps every outer row) to a ModifyTable, a Sort or a plain or hashed Agg of the statement's tree, or to
+/// the root of a CTE of which a CteScan is so read: the store is filled as far as its furthest reader goes.
+fn cte_drained<'p>(b: &Builder<'p, '_>, hit: &dyn Fn(Node<'p>) -> bool) -> bool {
+    use types_nodes::JoinType::{JOIN_ANTI, JOIN_FULL, JOIN_LEFT};
+    fn go<'p>(n: Node<'p>, hit: &dyn Fn(Node<'p>) -> bool, drained: bool) -> bool {
+        crate::walk::stack_check(); // D3748
+        if hit(n) {
+            return drained;
+        }
+        let Some(p) = n.as_plan() else { return false };
+        let whole = n.as_hash_join().map_or_else(|| crate::facts::stream::reads_whole(n), |h| matches!(h.join.jointype, JOIN_LEFT | JOIN_ANTI | JOIN_FULL));
+        let drained = drained || n.as_modify_table().is_some() || n.as_sort().is_some() || n.as_agg().is_some_and(|g| matches!(g.aggstrategy, AGG_PLAIN | AGG_HASHED));
+        whole && [p.lefttree, n.as_subquery_scan().and_then(|s| s.subplan)].into_iter().flatten().any(|k| go(k, hit, drained))
+    }
+    b.stmt.planTree.is_some_and(|r| go(r, hit, false))
+        || (1..=b.stmt.subplans.len() as i32).any(|id| crate::rerun::subplan_root(b.stmt, id).is_some_and(|r| go(r, hit, true)) && cte_drained(b, &|n| n.as_cte_scan().is_some_and(|c| c.ctePlanId == id)))
 }
 
 /// D1644: whether a walk reads a TABLESAMPLE that PostgreSQL samples once and each walk here samples again: one without

@@ -4,7 +4,8 @@
 //! The call is `percentile_disc`: a `percentile_cont` keeps its values as a list and needs no order (`value_listed`).
 //! Fixtures tests/stream_insert_cte (their `-- sql:` lines are the statements), from PostgreSQL 18's debug_print_plan
 //! with enable_hashagg off: insert.plan (Insert over GroupAggregate over Sort), cte.plan (a CTE Scan of a MATERIALIZED
-//! CTE whose plan is that group).
+//! CTE whose plan is that group), insert_cte.plan and insert_cte_limit.plan (an INSERT that reads a CTE of a
+//! `percentile_cont` over a cast that may raise, to its end and up to a LIMIT).
 use std::fs;
 use std::path::PathBuf;
 
@@ -35,4 +36,12 @@ fn a_percentile_group_feeding_an_insert_streams() {
 #[test]
 fn a_percentile_group_filling_a_cte_store_streams() {
     assert!(streams("cte"));
+}
+
+/// The cast of a later group may raise, and a write runs no second time in PostgreSQL's order: its groups fold ahead only
+/// where PostgreSQL reads every one of them.
+#[test]
+fn a_listed_percentile_of_a_cte_that_an_insert_reads_whole_absorbs_its_sort() {
+    assert!(!streams("insert_cte"));
+    assert!(streams("insert_cte_limit"));
 }

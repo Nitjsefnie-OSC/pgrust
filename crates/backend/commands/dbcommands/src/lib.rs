@@ -498,6 +498,9 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
             standby::ResolveRecoveryConflictWithDatabase(db_id)?;
         }
 
+        // Nothing below can be undone: minRecoveryPoint must cover this record first.
+        transam_xlog::write::XLogFlush(record.EndRecPtr)?;
+
         // Drop any database-specific replication slots (dbcommands.c:3432).
         if slot_seams::replication_slots_drop_db_slots::is_installed() {
             slot_seams::replication_slots_drop_db_slots::call(db_id)?;

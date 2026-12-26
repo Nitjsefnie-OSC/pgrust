@@ -664,6 +664,12 @@ pub trait Facts {
     fn att_width(&self, _relid: u32, _attno: i16) -> Option<u32> {
         None
     }
+    /// The share of column `attno`'s values that are NULL, in thousandths (ANALYZE's `stanullfrac`), none without
+    /// statistics: which columns a hash build keeps out of its records (lowerv4 hashjoin side.rs), where a stale share only
+    /// picks the longer of two records with the same answers.
+    fn att_nulls(&self, _relid: u32, _attno: i16) -> Option<u32> {
+        None
+    }
     /// Column `attno`'s average bytes a non-NULL value, its header not counted (pgrc: the footer's width less its 4-byte
     /// header, else ANALYZE's `stawidth` less a short value's 1-byte one; another table: the latter), none on any other
     /// source or without either: whether a text key's values fit num.pair's word (ops/agg `KeyDecl.bytes`), where a stale

@@ -94,6 +94,8 @@ pub(crate) struct Shape {
     /// the two words, one bit each (bit `i`: payload column `i`, the first 64 only), in record order (`fp_off`).
     pub fp: crate::ops::hashjoin::strategies::payload_fp::FpCols,
     pub fp_live: core::cell::Cell<u64>,
+    /// join.side (side.rs): the payload columns kept outside the records, one bit each, set by the build's lowering.
+    pub side: core::cell::Cell<u64>,
 }
 
 /// The life a kept payload column's record cell renders through (`Cell::of_record`): a code the build kept from a record
@@ -115,12 +117,43 @@ impl Shape {
     }
 
     pub fn pay_off(&self, i: usize) -> i32 {
-        8 * (self.words.get() as i32 + 1 + i as i32)
+        self.word_off(self.col(i))
+    }
+
+    /// The byte offset of the record's `c`-th payload word.
+    pub fn word_off(&self, c: usize) -> i32 {
+        8 * (self.words.get() as i32 + 1 + c as i32)
+    }
+
+    /// The payload words a record holds: a column each, those of `side` one together, the last.
+    pub fn cols(&self) -> usize {
+        let m = self.side.get();
+        self.payload.len() - m.count_ones() as usize + (m != 0) as usize
+    }
+
+    /// The payload word that names the image of `side`'s columns, if the build has any.
+    pub fn side_col(&self) -> Option<usize> {
+        (self.side.get() != 0).then(|| self.cols() - 1)
+    }
+
+    /// Payload column `i`'s place in the image of `side`'s columns.
+    pub fn side_at(&self, i: usize) -> Option<usize> {
+        let m = self.side.get();
+        (i < 64 && m >> i & 1 == 1).then(|| (m & ((1u64 << i) - 1)).count_ones() as usize)
+    }
+
+    /// The record's payload word of column `i`, which lies in the record.
+    fn col(&self, i: usize) -> usize {
+        debug_assert!(self.side_at(i).is_none(), "a column of the record's image read as a payload word");
+        i - match self.side.get() {
+            0 => 0,
+            m => (m & ((1u64 << i) - 1)).count_ones() as usize,
+        }
     }
 
     /// join.payload_fp: the byte offset of the `j`th live column's two Fp128 words, after the payload and its wide NULL words.
     pub fn fp_off(&self, j: usize) -> i32 {
-        let pay = self.payload.len();
+        let pay = self.cols();
         8 * (self.words.get() as usize + 1 + pay + crate::ops::hashjoin::layout::null_words(pay) + 2 * j) as i32
     }
 
@@ -137,13 +170,13 @@ impl Shape {
 
     /// Payload column `i`'s NULL bit: (byte offset in the record, bit) (layout.rs `null_at`).
     pub fn null_at(&self, i: usize) -> (i32, u32) {
-        let (off, bit) = crate::ops::hashjoin::layout::null_at(self.words.get() as usize, self.payload.len(), i);
+        let (off, bit) = crate::ops::hashjoin::layout::null_at(self.words.get() as usize, self.cols(), self.col(i));
         (off as i32, bit)
     }
 
     /// The first record's byte offset in the region (layout.rs `base`).
     pub fn base(&self) -> usize {
-        crate::ops::hashjoin::layout::base(self.payload.len())
+        crate::ops::hashjoin::layout::base(self.cols())
     }
 
     /// Payload column `i` is an image in the region, kept as its offset from the region's end.
@@ -225,7 +258,7 @@ fn new_shape(slot: u8, build: usize, probe: Option<usize>, payload: Vec<i16>, sw
     let on = |f: bool, a: u8| if f && narrow { a } else { 0 };
     let allow = on(TablePolicy::DenseObserved.on(), A_DENSE) | on(TablePolicy::BloomTag.on(), A_TAGS);
     let (words, rec, range, kept, rel, mult) = (VCell::new(1), VCell::new(0), VCell::new(false), RefCell::new(Vec::new()), VCell::new([0; crate::ops::hashjoin::layout::REL_WORDS]), VCell::new(false));
-    Shape { slot, build, probe, payload, allow, words, rec, range, vbits: VCell::new(1), kept, rel, mult, dedup: VCell::new(0), swapped, hoist: Default::default(), form: VCell::new(None), valued: VCell::new([0; crate::ops::hashjoin::layout::REL_WORDS]), bits: VCell::new(None), fp: crate::ops::hashjoin::strategies::payload_fp::FpCols::NONE, fp_live: VCell::new(0) }
+    Shape { slot, build, probe, payload, allow, words, rec, range, vbits: VCell::new(1), kept, rel, mult, dedup: VCell::new(0), swapped, hoist: Default::default(), form: VCell::new(None), valued: VCell::new([0; crate::ops::hashjoin::layout::REL_WORDS]), bits: VCell::new(None), fp: crate::ops::hashjoin::strategies::payload_fp::FpCols::NONE, fp_live: VCell::new(0), side: VCell::new(0) }
 }
 
 fn compute(px: &Px<'_, '_>, slot: u8, build: usize) -> Shape {

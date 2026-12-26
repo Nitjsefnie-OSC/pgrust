@@ -24,6 +24,7 @@ pub(crate) mod probe_share;
 pub(crate) mod probe_wait;
 pub(crate) mod raw;
 pub(crate) mod rt;
+pub(crate) mod side;
 pub mod spill;
 pub mod strategies;
 pub(crate) mod walk;

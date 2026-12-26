@@ -130,18 +130,15 @@ fn a_value_made_for_a_phi_is_stored_in_its_slot() {
     // a parameter that lies in a register takes its value from the frame; there are some forty where no slot is shared
     let loaded = events(&s, 3, |_| true, powers);
     assert!(loaded <= 4, "{loaded}");
-    // a round's old state is read behind the new one: by an instruction (`r` adds all of `s`), or by the edge alone (each odd
-    // parameter takes the old value whose place the even one before it has)
-    let make = |x: &str| each(&|k| format!("({x}{k} (iadd s{k} one)) "));
-    let way = |x: &str, first: bool, l: &dyn Fn(usize) -> String| {
-        let r = sum(&format!("r{x}"), "s", "w");
-        let body = if first { make(x) + &r } else { r + &make(x) };
-        format!("(block m{x} () {body}(br g r{x}{}{}))", N - 1, each(l))
+    // a round's old state lies where the new one goes and is read behind it: by an instruction (`r` adds all of `s`), or by
+    // the edge alone (each odd parameter takes the old value whose place the even one before it has)
+    let make = each(&|k| format!("(v{k} (iadd s{k} one)) "));
+    let round = |first: bool, l: &dyn Fn(usize) -> String| {
+        let r = sum("r", "s", "w");
+        let body = if first { format!("{make}{r}") } else { format!("{r}{make}") };
+        text(&format!("{}(br l z z{})) (block l ((i i64) (w i64){}) (c (icmp slt i n)) (condbr c (m) (e))) (block m () {body}(i1 (iadd i one)) (br l i1 r{}{})) (block e () (return w))", load("e"), list("e"), params("s"), N - 1, each(l)))
     };
-    let round = |first: bool, l: &dyn Fn(&str, usize) -> String| {
-        text(&format!("{}(br l z z{})) (block l ((i i64) (w i64){}) (i1 (iadd i one)) (o (iand i one)) (c (icmp eq o z)) (condbr c (ma) (mb))) {} {} (block g ((x i64){}) (d (icmp slt i1 n)) (condbr d (l i1 x{}) (e))) (block e () (return x))", load("e"), list("e"), params("s"), way("a", first, &|k| l("a", k)), way("b", first, &|k| l("b", k)), params("u"), list("u")))
-    };
-    events(&round(true, &|x, k| format!(" {x}{k}")), 3, |_| true, 5 * powers + N as i64 * 10);
+    events(&round(true, &|k| format!(" v{k}")), 3, |_| true, 5 * powers + N as i64 * 10);
     let mut state: Vec<i64> = (0..N as u32).map(|k| 3i64.pow(k)).collect();
     let mut want = 0;
     for _ in 0..5 {
@@ -150,5 +147,5 @@ fn a_value_made_for_a_phi_is_stored_in_its_slot() {
             (state[k], state[k + 1]) = (state[k] + 1, state[k]);
         }
     }
-    events(&round(false, &|x, k| if k % 2 == 0 { format!(" {x}{k}") } else { format!(" s{}", k - 1) }), 3, |_| true, want);
+    events(&round(false, &|k| if k % 2 == 0 { format!(" v{k}") } else { format!(" s{}", k - 1) }), 3, |_| true, want);
 }

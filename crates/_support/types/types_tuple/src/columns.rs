@@ -21,9 +21,14 @@ struct Step {
 const UNREAD: u16 = u16::MAX;
 
 /// How the columns `cols` of a tuple are reached. The deform walks store every column up to the highest one read; this one
-/// steps over an unread column, and over a run of unread columns of one fixed length by counting its null bits.
+/// steps over an unread column, and over a run of unread columns of one fixed length by counting its null bits. A column
+/// with only fixed lengths behind it, none of them padded, is found from the tuple's end.
 pub struct ColumnWalk {
     steps: alloc::vec::Vec<Step>,
+    /// The columns read from the tuple's end and those behind them, a step each, the tuple's last one first.
+    tail: alloc::vec::Vec<Step>,
+    /// The table's number of columns.
+    natts: usize,
     /// The highest column read.
     last: usize,
     /// The layouts of the tuples read last (`read_all`), by a hash of their present columns.
@@ -46,6 +51,10 @@ struct Layout {
     legs: alloc::vec::Vec<Leg>,
     reads: alloc::vec::Vec<Read>,
     nulls: alloc::vec::Vec<u16>,
+    /// The columns read from the tuple's end: `at` bytes before it.
+    ends: alloc::vec::Vec<Read>,
+    /// The bytes of the tail's present columns.
+    back: u32,
 }
 
 struct Leg {
@@ -67,18 +76,30 @@ struct Read {
 }
 
 impl ColumnWalk {
+    /// The walk over the columns `cols` of a table with the columns `atts` (all of them: a tuple's end is its last one's).
     /// `None`: these columns are read the usual way. The null bits are read as one word, so a column past the 64th is.
     pub fn new(atts: &[CompactAttribute], cols: &[i16]) -> Option<ColumnWalk> {
         let last = cols.iter().copied().max().filter(|_| cols.iter().all(|&c| c > 0))? as usize;
         if last > atts.len().min(64) {
             return None;
         }
-        let mut steps: alloc::vec::Vec<Step> = alloc::vec::Vec::new();
-        for (i, a) in atts[..last].iter().enumerate() {
+        let from = unpadded(atts);
+        let front = cols.iter().map(|&c| c as usize).filter(|&c| c <= from).max().unwrap_or(0);
+        let first = cols.iter().map(|&c| c as usize - 1).filter(|&c| c >= from).min().unwrap_or(last);
+        let ends = first < last && atts.len() <= 64 && atts[front..first].iter().any(|a| a.attlen < 0);
+        let (mut steps, mut tail): (alloc::vec::Vec<Step>, alloc::vec::Vec<Step>) = Default::default();
+        for (i, a) in atts.iter().enumerate().take(if ends { atts.len() } else { last }) {
+            if ends && (front..first).contains(&i) {
+                continue;
+            }
             let mut cells = (0..cols.len()).filter(|&k| cols[k] as usize == i + 1);
             let cell = cells.next().map_or(UNREAD, |k| k as u16);
             if cells.next().is_some() {
                 return None; // a column read twice
+            }
+            if ends && i >= first {
+                tail.push(Step { bits: 1 << i, len: a.attlen, align: a.attalignby, byval: a.attbyval, cell });
+                continue;
             }
             match steps.last_mut() {
                 // after one column of such a run the next is aligned
@@ -86,7 +107,8 @@ impl ColumnWalk {
                 _ => steps.push(Step { bits: 1 << i, len: a.attlen, align: a.attalignby, byval: a.attbyval, cell }),
             }
         }
-        Some(ColumnWalk { steps, last, kept: Default::default() })
+        tail.reverse();
+        Some(ColumnWalk { steps, tail, natts: atts.len(), last, kept: Default::default() })
     }
 
     /// Whether the walk steps over enough columns to beat a slot's deform: with few of them the plain walk, its offsets
@@ -95,18 +117,44 @@ impl ColumnWalk {
         self.last >= cols.len() + 4
     }
 
-    /// Gives `put` cell `k` = column `cols[k]` of `tuple`, for the columns up to `upto`, in column order. `tuple` is of the
-    /// descriptor the walk was made from. `false`: nothing was read (a tuple from before ADD COLUMN, whose missing values
-    /// the caller knows).
+    /// Whether a tuple of `natts` columns lacks one of the first `upto` read ones (it is from before ADD COLUMN, and the
+    /// caller knows its missing values), or has more than the table, so that its end is no column's this walk knows.
+    #[inline(always)]
+    fn foreign(&self, natts: usize, upto: usize) -> bool {
+        natts < self.last.min(upto) || !self.tail.is_empty() && natts > self.natts
+    }
+
+    /// Gives `put` cell `k` = column `cols[k]` of `tuple`, for the columns up to `upto`, in no fixed order. `tuple` is of the
+    /// descriptor the walk was made from. `false`: nothing was read (`foreign`).
     #[inline]
-    pub fn read(&self, tuple: &HeapTupleData<'_>, upto: usize, mut put: impl FnMut(usize, Datum, bool)) -> bool {
+    pub fn read(&mut self, tuple: &HeapTupleData<'_>, upto: usize, put: impl FnMut(usize, Datum, bool)) -> bool {
+        if upto < self.last {
+            return self.step(tuple, upto, put);
+        }
+        self.read_all(tuple, put)
+    }
+
+    /// `read` a column after the other.
+    #[inline]
+    fn step(&self, tuple: &HeapTupleData<'_>, upto: usize, mut put: impl FnMut(usize, Datum, bool)) -> bool {
         let natts = tuple.t_data().natts() as usize;
-        if natts < self.last.min(upto) {
+        if self.foreign(natts, upto) {
             return false;
         }
         let (tp, data_len) = (tuple.getstruct(), tuple_data_len(tuple));
-        let reach = if upto < 64 { (1 << upto) - 1 } else { u64::MAX };
-        let present = reach & present(tuple, natts);
+        let (reach, whole) = (low(upto), low(natts) & present(tuple, natts));
+        let mut end = data_len;
+        for s in &self.tail {
+            let live = whole & s.bits != 0;
+            if live {
+                end = end.checked_sub(s.len as usize).unwrap_or_else(|| deform_corrupt());
+            }
+            if s.cell != UNREAD && s.bits & reach != 0 {
+                // SAFETY: the column's bytes begin at `end`, inside the image, and end inside it.
+                put(s.cell as usize, if live { unsafe { fetch_att(tp.add(end), s.byval, s.len as i32) } } else { Datum::null() }, !live);
+            }
+        }
+        let present = reach & whole;
         let mut off = 0usize;
         for s in &self.steps {
             let live = present & s.bits;
@@ -142,20 +190,28 @@ impl ColumnWalk {
     #[inline]
     pub fn read_all(&mut self, tuple: &HeapTupleData<'_>, mut put: impl FnMut(usize, Datum, bool)) -> bool {
         let natts = tuple.t_data().natts() as usize;
-        if natts < self.last {
+        if self.foreign(natts, self.last) {
             return false;
         }
-        let present = present(tuple, natts) & u64::MAX >> (64 - self.last);
+        // what lies behind the last column read matters to a column found from the end alone
+        let present = present(tuple, natts) & low(if self.tail.is_empty() { self.last } else { natts });
         let at = (present.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
         let k = &mut self.kept[at];
         let Some(l) = k.layout.as_ref().filter(|_| k.present == present) else {
-            k.layout = if k.present == present { Layout::new(&self.steps, present) } else { None };
+            k.layout = if k.present == present { Layout::new(&self.steps, &self.tail, present) } else { None };
             self.kept[at].present = present;
-            return self.read(tuple, usize::MAX, put);
+            return self.step(tuple, usize::MAX, put);
         };
         let (tp, data_len) = (tuple.getstruct(), tuple_data_len(tuple));
         for &c in &l.nulls {
             put(c as usize, Datum::null(), true);
+        }
+        if l.back as usize > data_len {
+            deform_corrupt();
+        }
+        for r in &l.ends {
+            // SAFETY: `at` is at most `back`, so the column lies inside the image.
+            put(r.cell as usize, unsafe { fetch_att(tp.add(data_len - r.at as usize), r.byval, r.len as i32) }, false);
         }
         let (mut off, mut reads) = (0usize, l.reads.iter());
         let mut from = 0;
@@ -179,10 +235,19 @@ impl ColumnWalk {
 }
 
 impl Layout {
-    /// `None`: a tuple with a cstring, which `read` steps over.
+    /// `None`: a tuple with a cstring, which `step` steps over.
     #[cold]
-    fn new(steps: &[Step], present: u64) -> Option<Layout> {
-        let mut l = Layout { legs: alloc::vec::Vec::new(), reads: alloc::vec::Vec::new(), nulls: alloc::vec::Vec::new() };
+    fn new(steps: &[Step], tail: &[Step], present: u64) -> Option<Layout> {
+        let mut l = Layout { legs: alloc::vec::Vec::new(), reads: alloc::vec::Vec::new(), nulls: alloc::vec::Vec::new(), ends: alloc::vec::Vec::new(), back: 0 };
+        for s in tail {
+            let live = present & s.bits != 0;
+            l.back += if live { s.len as u32 } else { 0 };
+            match s.cell {
+                UNREAD => {}
+                cell if live => l.ends.push(Read { at: l.back, len: s.len, byval: s.byval, cell }),
+                cell => l.nulls.push(cell),
+            }
+        }
         let mut leg = Leg { align: 8, text: None, fixed: 0, reads: 0 };
         for s in steps {
             let live = (present & s.bits).count_ones();
@@ -217,6 +282,23 @@ impl Layout {
         l.legs.push(leg);
         Some(l)
     }
+}
+
+/// The first column (from 0) from which on `atts` have fixed lengths and lie without padding: each starts at a multiple of
+/// its alignment, which is no less than those behind it, and its length keeps the next one's.
+fn unpadded(atts: &[CompactAttribute]) -> usize {
+    let mut most = 1u8;
+    atts.iter().rposition(|a| {
+        let padded = a.attlen <= 0 || a.attalignby < most || a.attlen as usize % most as usize != 0;
+        most = a.attalignby;
+        padded
+    }).map_or(0, |i| i + 1)
+}
+
+/// The low `n` bits.
+#[inline(always)]
+fn low(n: usize) -> u64 {
+    if n < 64 { (1 << n) - 1 } else { u64::MAX }
 }
 
 /// The tuple's present columns, a bit each; every bit where it has no null bitmap.
@@ -298,13 +380,20 @@ mod tests {
             (seed >> 33) % n
         };
         let kinds = [(4i16, true, 4u8), (4, true, 4), (4, true, 4), (2, true, 2), (8, true, 8), (1, true, 1), (16, false, 1), (12, false, 4), (-1, false, 4), (-1, false, 8), (-2, false, 1)];
-        let (mut walks, mut laid) = (0, 0);
+        let (mut walks, mut laid, mut ends) = (0, 0, 0);
         // every other case without a cstring, whose tuples have no layout
         for case in 0..4000 {
             let natts = 6 + rnd(58) as usize;
-            let atts: Vec<_> = (0..natts).map(|_| kinds[rnd(kinds.len() as u64 - case % 2) as usize]).map(|k| att(k.0, k.1, k.2)).collect();
+            let mut atts: Vec<_> = (0..natts).map(|_| kinds[rnd(kinds.len() as u64 - case % 2) as usize]).map(|k| att(k.0, k.1, k.2)).collect();
+            // every third with up to eight fixed lengths at the end, padded or not
+            for a in atts.iter_mut().rev().take(if case % 3 == 0 { rnd(9) as usize } else { 0 }) {
+                let k = kinds[rnd(8) as usize];
+                *a = att(k.0, k.1, k.2);
+            }
             let (mut bitmap, nulls, mut data) = ([0u8; 8], rnd(3), Vec::new()); // nulls 0: no null bitmap
-            for (i, a) in atts.iter().enumerate() {
+            // every fifth tuple may be from before the table's last columns
+            let stored = natts - if case % 5 == 0 { rnd(4) as usize } else { 0 };
+            for (i, a) in atts.iter().enumerate().take(stored) {
                 if rnd(4) < nulls {
                     continue;
                 }
@@ -327,7 +416,7 @@ mod tests {
                     data.push(0);
                 }
             }
-            let (img, len) = image(natts, (nulls > 0).then_some(bitmap), &data);
+            let (img, len) = image(stored, (nulls > 0).then_some(bitmap), &data);
             // SAFETY: the crafted image, alive for the case.
             let tuple = unsafe { HeapTupleData::from_raw_parts(img.as_ptr().cast(), len, ItemPointerData::invalid(), 0) };
             let (mut values, mut isnull) = (alloc::vec![Datum::null(); natts], alloc::vec![false; natts]);
@@ -338,17 +427,22 @@ mod tests {
                 cols.swap(i, j);
             }
             let Some(mut walk) = ColumnWalk::new(&atts, &cols) else { continue };
+            if walk.last > stored {
+                assert!(!walk.read(&tuple, usize::MAX, |_, _, _| panic!("read")), "case {case}");
+                continue;
+            }
             walks += 1;
+            ends += !walk.tail.is_empty() as usize;
             for upto in [usize::MAX, natts, 1 + rnd(natts as u64) as usize] {
                 let mut seen = 0;
-                assert!(walk.read(&tuple, upto, |k, v, null| {
+                assert!(walk.step(&tuple, upto, |k, v, null| {
                     let c = cols[k] as usize - 1;
                     assert!(null == isnull[c] && (null || v.as_u64() == values[c].as_u64()), "case {case} column {c}");
                     seen += 1;
                 }));
                 assert_eq!(seen, cols.iter().filter(|&&c| c as usize <= upto).count(), "case {case} upto {upto}");
             }
-            // the first two by `read`, the rest by the layout
+            // the first two by `step`, the rest by the layout
             for turn in 0..4 {
                 let mut seen = 0u64;
                 assert!(walk.read_all(&tuple, |k, v, null| {
@@ -361,7 +455,7 @@ mod tests {
             }
             laid += walk.kept.iter().filter(|k| k.layout.is_some()).count();
         }
-        assert!(walks > 2000 && laid > 1500, "{walks} {laid}");
+        assert!(walks > 2000 && laid > 1500 && ends > 200, "{walks} {laid} {ends}");
     }
 
     #[test]
@@ -377,7 +471,7 @@ mod tests {
         let (img, len) = image(8, None, &[0; 32]);
         // SAFETY: the crafted image, alive for the test.
         let narrow = unsafe { HeapTupleData::from_raw_parts(img.as_ptr().cast(), len, ItemPointerData::invalid(), 0) };
-        assert!(!walk.read(&narrow, usize::MAX, |_, _, _| panic!("read")), "a tuple from before ADD COLUMN");
+        assert!(!walk.step(&narrow, usize::MAX, |_, _, _| panic!("read")), "a tuple from before ADD COLUMN");
         assert!(!walk.read_all(&narrow, |_, _, _| panic!("read")), "a tuple from before ADD COLUMN");
     }
 
@@ -388,7 +482,7 @@ mod tests {
         let (img, len) = image(9, None, &[0; 36]);
         // SAFETY: the crafted image is longer than the length given.
         let short = unsafe { HeapTupleData::from_raw_parts(img.as_ptr().cast(), len - 2, ItemPointerData::invalid(), 0) };
-        ColumnWalk::new(&atts, &[9]).unwrap().read(&short, usize::MAX, |_, _, _| {});
+        ColumnWalk::new(&atts, &[9]).unwrap().step(&short, usize::MAX, |_, _, _| {});
     }
 
     #[test]

@@ -147,7 +147,7 @@ impl RangeRecipe {
             }
             want = want.max(a as usize);
         }
-        let mut atts: Vec<CompactAttribute> = Vec::with_capacity(want); // alloc: Program
+        let mut atts: Vec<CompactAttribute> = Vec::with_capacity(heap.rd_att.compact_attrs.len()); // alloc: Program
         let mut missing: Vec<(bool, u64)> = Vec::with_capacity(want); // alloc: Program
         let mut imgs: Vec<Box<[u64]>> = Vec::new(); // alloc: Program
         // bounded("key-columns: one attribute copy per column up to the last one read, at plan time, at most MaxTupleAttributeNumber (1664) columns")
@@ -173,6 +173,8 @@ impl RangeRecipe {
             missing.push(word);
             atts.push(slot);
         }
+        // bounded("key-columns: one attribute copy per column behind the last one read, at plan time, at most MaxTupleAttributeNumber (1664) columns")
+        atts.extend(heap.rd_att.compact_attrs.iter().skip(want).cloned());
         Ok(RangeRecipe { heap: heap.rd_id, natts: attnos.len(), attnos: Arc::from(attnos), want, atts: Arc::from(atts), heap_natts: heap.rd_att.natts, relam: heap.rd_rel.relam, byref, missing: Arc::from(missing), missing_imgs: Arc::from(imgs), stream: Arc::new(AtomicBool::new(false)), set: None, set_pruned: false, run_counted: false, seek_counted: false, lone: None }) // alloc: Program
     }
 }
@@ -488,7 +490,7 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     /// One deformed tuple's cells (`want` of them), reused per row.
     vals: Vec<datum::Datum>,
     nulls: Vec<bool>,
-    /// The recipe's columns reached without storing the ones between them (`heap_window::Shape::walk`).
+    /// The recipe's columns reached without storing the ones between them (`heap_window::Lanes::walk`).
     columns: Option<types_tuple::ColumnWalk>,
     /// The EPQ position the driver substituted for this site: the next window is that row alone.
     substituted: Option<ScanPos>,
@@ -1400,8 +1402,8 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             DEFORMED_PAGES.fetch_add(1, Ordering::Relaxed);
         }
         let r = &self.recipe;
-        let shape = Shape { heap: r.heap, atts: &r.atts[..], missing: &r.missing[..], attnos: &r.attnos[..r.natts], walk: self.columns.as_ref() };
-        let mut out = Lanes { lanes: &mut self.lanes, valid: &mut self.valid, vals: &mut self.vals, nulls: &mut self.nulls };
+        let shape = Shape { heap: r.heap, atts: &r.atts[..], missing: &r.missing[..], attnos: &r.attnos[..r.natts] };
+        let mut out = Lanes { lanes: &mut self.lanes, valid: &mut self.valid, vals: &mut self.vals, nulls: &mut self.nulls, walk: self.columns.as_mut() };
         // the page stays pinned while it is staged; `vis` holds its normal line pointers
         raw::deform_page(&page, blk, &shape, &mut out, &self.vis[..self.nvis], rows, upto)?;
         self.sys_filled |= rows.is_none();

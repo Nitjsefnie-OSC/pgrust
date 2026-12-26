@@ -311,8 +311,8 @@ impl Lone {
     fn deform(&mut self, page: &PageRef<'_>, blk: BlockNumber, vis: &[u16]) -> PgResult<()> {
         let r = &self.recipe.rows;
         self.valid.fill(0);
-        let shape = Shape { heap: r.heap, atts: &r.atts[..], missing: &r.missing[..], attnos: &r.attnos[..], walk: self.walk.as_ref() };
-        let mut out = Lanes { lanes: &mut self.lanes, valid: &mut self.valid, vals: &mut self.vals, nulls: &mut self.nulls };
+        let shape = Shape { heap: r.heap, atts: &r.atts[..], missing: &r.missing[..], attnos: &r.attnos[..] };
+        let mut out = Lanes { lanes: &mut self.lanes, valid: &mut self.valid, vals: &mut self.vals, nulls: &mut self.nulls, walk: self.walk.as_mut() };
         raw::deform_page(page, blk, &shape, &mut out, vis, None, r.want)
     }
 

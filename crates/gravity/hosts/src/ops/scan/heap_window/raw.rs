@@ -65,7 +65,7 @@ pub unsafe fn deform_rows(page: &PageRef<'_>, blk: BlockNumber, s: &Shape<'_>, o
             let w = &mut out.valid[k * PAGE_VALIDITY_WORDS + r / 64];
             *w = (*w & !(1 << (r % 64))) | (valid as u64) << (r % 64);
         };
-        if s.walk.is_some_and(|w| w.read(&tup, upto, |k, v, null| put(k, v.as_u64(), !null))) {
+        if out.walk.as_deref_mut().is_some_and(|w| w.read(&tup, upto, |k, v, null| put(k, v.as_u64(), !null))) {
             continue;
         }
         heap_deform_tuple_prefix_atts(&tup, &s.atts[..upto], &mut out.vals[..upto], &mut out.nulls[..upto], upto);

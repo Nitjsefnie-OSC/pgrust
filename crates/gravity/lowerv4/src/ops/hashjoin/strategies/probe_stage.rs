@@ -15,7 +15,8 @@
 //! 2. each kept row's directory head and tags: its first record or none, independent loads, each record's lines hinted
 //!    as it is found (or loaded or hinted by a stage 3 of their own, `Mode`);
 //! 3. the rows walk in order (the frame), each reading its first record from stage 2 (walk.rs `hash_first`). A row with
-//!    none walks no step: the staged joins drop a probe row without a match (or only mark the build's, `Mode::marks`).
+//!    none walks no step where the join drops it (or only marks the build's, `Mode::marks`); LEFT and ANTI hand it on, so
+//!    each of their rows walks, one without a record straight to its fill (probe_fill.rs).
 //! The row order, the matches and every row handed on are the per-row body's. Keys are by-value lane cells of the window
 //! only (row `j`'s element in the row, row `j + t`'s `t` elements on), as D3194's block test reads them.
 use gravity_expr::emit::hash::emit_key_hash;
@@ -109,14 +110,13 @@ pub(crate) fn memo() -> bool {
     mode().memo
 }
 
-/// Whether a probe of join type `jt` stages its rows: the road is on and the join drops a probe row without a match
-/// (INNER, SEMI; the marking probes under `Mode::marks`).
+/// Whether a probe of join type `jt` stages its rows (the marking probes under `Mode::marks`).
 pub(crate) fn takes(jt: JoinType) -> bool {
     if !crate::face::source::on(crate::admit::refusal::Variant::Strategy(JOIN_PROBE_STAGED)) {
         return false;
     }
     match jt {
-        JoinType::JOIN_INNER | JoinType::JOIN_SEMI => true,
+        JoinType::JOIN_INNER | JoinType::JOIN_SEMI | JoinType::JOIN_LEFT | JoinType::JOIN_ANTI => true,
         JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI => mode().marks,
         _ => false,
     }
@@ -128,6 +128,7 @@ pub(crate) fn takes(jt: JoinType) -> bool {
 #[allow(clippy::type_complexity)]
 pub(crate) fn block(p: &Probe<'_>, b: &mut FunctionBuilder<'_>, env: &mut Env, (row, back): (&RowVals, &dyn Fn(i16) -> Option<i16>), rows: BatchRows, fill: &mut dyn FnMut(&mut FunctionBuilder<'_>, &mut Env, &[i16]) -> bool) -> Option<Batched> {
     let hv = p.hv.get()?;
+    let rows = BatchRows { all: rows.all || p.fill.is_some(), ..rows };
     let mcx = env.mcx;
     let mut keys: PgVec<'_, KeySrc> = mcx::reserved_in(p.keys.len(), mcx);
     for k in p.keys.iter() {

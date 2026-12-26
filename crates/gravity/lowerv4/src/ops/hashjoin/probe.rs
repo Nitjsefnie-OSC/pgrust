@@ -127,10 +127,10 @@ pub(crate) struct Probe<'g> {
     /// D3553 (B, probe_share.rs): a LEFT / FULL probe lowers the steps after it once, for its hits and its miss, in a
     /// pipeline stacking `cost::compile::FILL_SHARE_MIN_PROBES` NULL-filling joins or more (`Gx::fills_share`).
     pub(crate) share: bool,
-    /// D3168 (join.probe.staged, strategies/probe_stage.rs): a probe whose join drops its unmatched rows, keyed by its
-    /// source's columns, with none of the per-call or per-row state a block's stages would run ahead of (a lazy or
-    /// deferred build, a rerun call's mode or order, EvalPlanQual's word, a kept table's reset, a fill); `sg` its window's
-    /// guard (`stage_window`).
+    /// D3168 (join.probe.staged, strategies/probe_stage.rs): a probe keyed by its source's columns, with none of the per-call or per-row
+    /// state a block's stages would run ahead of (a lazy or deferred build, a rerun call's mode or order, EvalPlanQual's
+    /// word, a kept table's reset, a fill with a volatile join qual or keys that raise); `sg` its window's guard
+    /// (`stage_window`).
     stages: bool,
     sg: VCell<Option<Value>>,
     /// Construct C2: the licences the probe's departures run under (`make`, `make_swapped`): the build's run in program
@@ -445,7 +445,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     });
     let semi_hands = jt == JoinType::JOIN_RIGHT_SEMI && gx.spooled_drain(k).is_some_and(|(d, _)| gx.semi_hands(d));
     let share = fill.is_some_and(|f| f.left) && gx.fills_share(k);
-    let quiet = !lazy && !defer && calls.is_none() && order.is_none() && epq.is_none() && reset.is_none() && fill.is_none() && !semi_hands && !*catalog;
+    let quiet = !lazy && !defer && calls.is_none() && order.is_none() && epq.is_none() && reset.is_none() && fill.is_none_or(|f| !f.tag && !f.keys) && !semi_hands && !*catalog;
     let stages = quiet && k < gx.pipelines().len() && keys.iter().all(|x| matches!(x, KeySrc::Col(..))) && crate::ops::hashjoin::strategies::probe_stage::takes(jt);
     mcx::pg_box_dyn!(px.mcx(), Probe { sh, keys, qual, node, consumed, unique: *unique, offset, life, hv: VCell::new(None), mult: mult && !lazy, prefix_safe, defer, held, fill, lazy, jt, semi_hands, kept, kv: VCell::new(None), calls, cm: VCell::new(None), order, arm_close, epq, reset, confirmed, ordered, rf, rfl: VCell::new(None), share, stages, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
 }

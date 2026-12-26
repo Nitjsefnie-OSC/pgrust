@@ -85,7 +85,7 @@ pub unsafe fn percentile_cont(s: &NumDyn, p: f64) -> PgResult<Option<f64>> {
         return Ok(None);
     }
     let node = s.side();
-    if s.sides() == 1 && (*node).single() {
+    if s.sides() == 1 && (*node).single() && !(*node).shared() {
         return Ok(Some(cont(core::slice::from_raw_parts_mut(node.add(1).cast::<i64>(), (*node).len as usize / WORD), p)));
     }
     if s.n > NODE_MAX as u64 {

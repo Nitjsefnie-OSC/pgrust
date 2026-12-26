@@ -1212,17 +1212,18 @@ pub fn DestroyParallelContext(id: ParallelContextId) -> PgResult<()> {
             w.error_receiver = None;
         }
     }
+    let handles: Vec<_> = pcxt.workers.iter_mut().filter_map(|w| w.bgwhandle.take()).collect();
+    g::HoldInterrupts();
+    let result = wait_for_workers_to_exit(handles);
+    g::ResumeInterrupts();
+    // Only now: a worker still starting up looks its state up here, and would report an error instead of leaving on
+    // the termination request.
     if let Some(key) = pcxt.shared_key.take() {
         SHARED_REGISTRY
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(k, _)| *k != key);
     }
-
-    let handles: Vec<_> = pcxt.workers.iter_mut().filter_map(|w| w.bgwhandle.take()).collect();
-    g::HoldInterrupts();
-    let result = wait_for_workers_to_exit(handles);
-    g::ResumeInterrupts();
     // GL-SIMPLEWEDGE-1: the arm payload stored by set_private holds this
     // shared by Arc while `private` holds the payload back — sever the
     // cycle now that every worker has exited (C-exact lifetime: the DSM

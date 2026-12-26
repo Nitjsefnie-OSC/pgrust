@@ -1326,6 +1326,7 @@ fn ATRewriteCatalogs<'mcx>(
                             col_name,
                             cmd.recurse,
                             false,
+                            false,
                             lockmode,
                         )?;
                     }
@@ -4582,6 +4583,8 @@ pub(crate) fn ATExecSetNotNull<'mcx>(
     col_name: &str,
     recurse: bool,
     recursing: bool,
+    // Whether the parent's constraint is validated; not used at the top level.
+    parent_validated: bool,
     lockmode: LOCKMODE,
 ) -> PgResult<()> {
     // C tablecmds.c:7925 (ATExecSetNotNull).
@@ -4616,6 +4619,23 @@ pub(crate) fn ATExecSetNotNull<'mcx>(
             ));
         }
         if recursing {
+            // A validated parent promises that no descendant holds a null.
+            if parent_validated && !con.convalidated {
+                return Err(Box::new(
+                    PgError::new(
+                        ERROR,
+                        format!(
+                            "incompatible NOT VALID constraint \"{}\" on relation \"{relname}\"",
+                            con.name_str()
+                        ),
+                    )
+                    .with_sqlstate(types_error::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
+                    .with_hint(
+                        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."
+                            .to_string(),
+                    ),
+                ));
+            }
             if con.coninhcount == i16::MAX {
                 return Err(Box::new(
                     PgError::new(ERROR, "too many inheritance parents".to_string())
@@ -4639,7 +4659,10 @@ pub(crate) fn ATExecSetNotNull<'mcx>(
                     Datum::from_bool(true),
                 )],
             )?;
-        } else if !con.convalidated {
+        }
+        if !recursing && !con.convalidated {
+            // Validation reads the row changed above again and rewrites it.
+            xact::CommandCounterIncrement()?;
             return ATExecValidateConstraint(
                 mcx,
                 wqueue,
@@ -4696,6 +4719,8 @@ pub(crate) fn ATExecSetNotNull<'mcx>(
             &name_storage
         }
     };
+    // Below a NOT VALID constraint nothing is scanned, so the new one is NOT VALID too.
+    let valid = !recursing || parent_validated;
     create_notnull_constraint(
         mcx,
         wqueue,
@@ -4704,7 +4729,7 @@ pub(crate) fn ATExecSetNotNull<'mcx>(
         con_name,
         !recursing,
         is_no_inherit,
-        true,
+        valid,
     )?;
     if recurse {
         let children = pg_inherits::find_inheritance_children(mcx, rel.rd_id, lockmode)?;
@@ -4721,6 +4746,7 @@ pub(crate) fn ATExecSetNotNull<'mcx>(
                 col_name,
                 recurse,
                 true,
+                valid,
                 lockmode,
             )?;
             childrel.close(NoLock)?;

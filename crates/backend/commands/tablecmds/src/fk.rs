@@ -3181,6 +3181,7 @@ fn alter_constr_inheritability<'mcx>(
                 &col_name,
                 true,
                 true,
+                con.convalidated,
                 lockmode,
             )?;
             xact::CommandCounterIncrement()?;

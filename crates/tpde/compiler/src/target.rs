@@ -173,6 +173,8 @@ pub trait TargetMachine<'m, A: CompilerAdaptor, const N: usize>:
         value: A::ValueRef,
         operation: impl FnOnce(&ValueRef<'_, Self, N>, ValuePartRef<'_, Self, N>) -> R,
     ) -> PgResult<R>;
+    /// The block reads `local` again behind the instruction being compiled (`CompilerAdaptor::reads_ahead`: as far as that looks).
+    fn read_again(&self, local: ValLocalIdx) -> bool;
     fn evict_part(&self, local: ValLocalIdx, part: u32) -> PgResult<()>;
     fn reloc_text(&self, symbol: SymRef, kind: u32, offset: u64, addend: i64) -> PgResult<()>;
 }

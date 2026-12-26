@@ -2078,6 +2078,16 @@ impl<
     type Target = T;
     type Output = O;
     type Assigner = C;
+    fn read_again(&self, local: ValLocalIdx) -> bool {
+        let mut reads = 0;
+        if let Some(inst) = self.inst.get() {
+            self.adaptor.reads_ahead(self.block_ref(self.current.get()), inst, |read| {
+                reads += u32::from(read == local);
+                reads < 2
+            });
+        }
+        reads > 1
+    }
     fn with_target<R>(&self, operation: impl FnOnce(&mut T) -> R) -> R {
         operation(&mut self.target.borrow_mut())
     }

@@ -1,5 +1,6 @@
 //! Values that stay in registers (x86-64): what every edge into a block leaves alike is kept behind the merge
-//! (`tpde_compiler`'s `entry_regs`), and an eviction takes a value the block does not read (`reads_ahead`).
+//! (`tpde_compiler`'s `entry_regs`), an eviction takes a value the block does not read (`reads_ahead`), and an operand that
+//! lies in the frame is read there where nothing reads it again (`in_frame`).
 #![cfg(target_arch = "x86_64")]
 
 use gravity_ir::text::parse_program;
@@ -33,8 +34,8 @@ fn a_merge_keeps_what_both_arms_leave() {
     assert_eq!(reloads(&s, 3, 1 + (0..N as u32).map(|k| 3i64.pow(k)).sum::<i64>()), 0);
 }
 
-#[test]
-fn an_eviction_spares_what_the_block_reads_next() {
+/// Seven values read in the next block (1) alone, seven read in this one (0), more than there are registers; the answer.
+fn far_and_near() -> (String, i64) {
     const N: usize = 7;
     let mut s = String::from("(program (fn f ((p ptr) (q ptr)) (i64) (block entry ((p ptr) (q ptr))\n");
     for k in 0..N {
@@ -53,5 +54,17 @@ fn an_eviction_spares_what_the_block_reads_next() {
     }
     s.push_str(&format!("(return f{}))))\n", N - 1));
     let want = (0..2 * N as u32).map(|k| 3i64.pow(k)).sum::<i64>() + 3i64.pow(N as u32);
-    assert_eq!(reloads(&s, 0, want), 0);
+    (s, want)
+}
+
+#[test]
+fn an_eviction_spares_what_the_block_reads_next() {
+    let (text, want) = far_and_near();
+    assert_eq!(reloads(&text, 0, want), 0);
+}
+
+#[test]
+fn a_value_read_once_more_is_read_in_the_frame() {
+    let (text, want) = far_and_near();
+    assert_eq!(reloads(&text, 1, want), 0);
 }

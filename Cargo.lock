@@ -1469,6 +1469,7 @@ dependencies = [
  "libmimalloc-sys",
  "memledger",
  "mimalloc",
+ "pagegive",
 ]
 
 [[package]]

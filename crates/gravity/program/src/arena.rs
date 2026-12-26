@@ -548,6 +548,8 @@ impl Arena {
                 return None;
             }
             mempolicy::maps::name(p as *mut u8, total, c"pgrust:arena");
+            #[cfg(target_os = "linux")]
+            pagegive::base_again(p as usize, total);
             let ledger = unsafe { std::alloc::alloc(Layout::new::<MappedLedger>()) } as *mut MappedLedger; // alloc: Cold
             if ledger.is_null() {
                 unsafe { libc::munmap(p, total) };

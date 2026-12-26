@@ -280,6 +280,7 @@ fn decommit(start: usize, size: usize) {
         };
         if p as usize == start {
             name(start, size);
+            pagegive::base_again(start, size);
             REMAPS.fetch_add(1, Relaxed);
             return;
         }

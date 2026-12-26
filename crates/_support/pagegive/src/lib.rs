@@ -59,6 +59,28 @@ pub unsafe fn dontneed_split(lo: usize, len: usize) -> core::ffi::c_int {
     rc
 }
 
+/// The process takes huge pages wherever nothing advises them off (`keep_base_pages`).
+static BASE_PAGES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// From here on a fresh mapping that is not to be huge is advised so (`base_again`): on a THP=always host whose kernel
+/// cannot leave huge pages to the advised mappings alone, an unadvised one is huge.
+pub fn keep_base_pages() {
+    BASE_PAGES.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn base_pages_kept() -> bool {
+    BASE_PAGES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The caller's own fresh mapping off huge pages, where the process needs to say so.
+#[cfg(target_os = "linux")]
+pub fn base_again(lo: usize, len: usize) {
+    if base_pages_kept() {
+        // SAFETY: advice only: the bytes are unchanged, and a refusal leaves the mapping as it is.
+        unsafe { libc::madvise(lo as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE) };
+    }
+}
+
 /// # Safety
 /// As `madvise(MADV_DONTNEED)` over the range: page-aligned, inside one mapping of the caller's own described by
 /// `mapping`, its bytes dead, and nothing else touching it during the call. Not for a live thread's stack
@@ -94,6 +116,8 @@ pub unsafe fn give_back(lo: usize, len: usize, mapping: Mapping) -> core::ffi::c
     if huge {
         // SAFETY: advice only; the bytes are unchanged. A refusal leaves base pages, which is correct.
         unsafe { libc::madvise(lo as *mut libc::c_void, len, libc::MADV_HUGEPAGE) };
+    } else {
+        base_again(lo, len);
     }
     0
 }

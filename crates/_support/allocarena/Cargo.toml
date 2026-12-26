@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 memledger = { path = "../memledger" }
+pagegive = { path = "../pagegive" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libmimalloc-sys = { version = "0.1", features = ["extended", "no_thp"] }

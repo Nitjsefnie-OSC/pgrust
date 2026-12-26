@@ -656,23 +656,27 @@ pub fn thp_partial_counts() -> (u8, u64, u64, u64, u64) {
     (thp_partial(), THP_KEPT.load(Relaxed), THP_KEPT_BYTES.load(Relaxed), THP_SPLITS.load(Relaxed), THP_SPLIT_NS.load(Relaxed))
 }
 
-/// The pool zone lies on base pages (`blocks_on_base_pages`).
-static BASE_BLOCKS: AtomicBool = AtomicBool::new(false);
-
-/// Blocks and spans under `pool_lazy_min` on base pages from here on, the regions above it huge as before: nearly every
-/// page of those is used, while a session's first block would hold 2 MiB. False: the pool is off, nothing is advised.
+/// The pool zone on base pages from here on but for the superpages a span fills whole (`span::huge_whole`), the regions of
+/// `pool_lazy_min` and more huge as before: nearly every page of those is used, while a session's first block would hold
+/// 2 MiB. False: the pool is off, nothing is advised.
 #[cfg(target_os = "linux")]
 pub fn blocks_on_base_pages() -> bool {
     if !on() {
         return false;
     }
-    BASE_BLOCKS.store(true, Relaxed);
+    pagegive::keep_base_pages();
     let z = reserve::zones();
     for c in 0..z.chunks as usize {
         // SAFETY: advice only, over a chunk of our own zone; a refusal leaves huge pages.
         unsafe { libc::madvise((z.pool.lo + c * z.stride) as *mut libc::c_void, z.chunk, libc::MADV_NOHUGEPAGE) };
     }
     true
+}
+
+/// Whether `a` lies in the pool zone while that is on base pages.
+#[cfg(target_os = "linux")]
+pub(crate) fn base_block(a: usize) -> bool {
+    pagegive::base_pages_kept() && reserve::zones().pool.has(a)
 }
 
 /// Whether the range at `a`, given back by remap, is advised huge again.
@@ -682,7 +686,7 @@ pub(crate) fn huge_again(a: usize) -> bool {
     if z.lazy.has(a) {
         return span::lazy_info(a).is_none_or(|i| span::region_huge(i.tag));
     }
-    !(BASE_BLOCKS.load(Relaxed) && z.pool.has(a))
+    !base_block(a)
 }
 
 /// `pagegive::give_back` over dead whole pages of a live block from either allocator: named the pool's when the pool owns

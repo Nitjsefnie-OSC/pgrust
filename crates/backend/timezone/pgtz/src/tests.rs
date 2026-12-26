@@ -96,6 +96,12 @@ fn tzset_offset_builds_iso_abbreviation() {
     let east = pg_tzset_offset(-(4 * 3600 + 30 * 60)).unwrap().unwrap();
     assert_eq!(east.name(), b"<+04:30>-04:30");
     assert_eq!(localtime::pg_get_timezone_offset(&east), Some(4 * 3600 + 30 * 60));
+    // kept with the session's zone; a zone with daylight-saving rules and no zone have none
+    let ny = pg_tzset(b"America/New_York").unwrap();
+    for (zone, offset) in [(Some(east), Some(4 * 3600 + 30 * 60)), (ny, None), (Some(west), Some(-5 * 3600)), (None, None)] {
+        set_session_timezone(zone);
+        assert_eq!(localtime::globals::session_timezone_offset(), offset);
+    }
 
     let odd = pg_tzset_offset(-(3600 + 61)).unwrap().unwrap();
     assert_eq!(odd.name(), b"<+01:01:01>-01:01:01");

@@ -13,7 +13,8 @@ use core::cell::RefCell;
 use crate::{PgTz, PgTzRef};
 
 thread_local! {
-    static SESSION_TIMEZONE: RefCell<Option<PgTzRef>> = const { RefCell::new(None) };
+    /// The zone and its constant offset (`pg_get_timezone_offset`), which a fused `date_trunc` asks for at every row.
+    static SESSION_TIMEZONE: RefCell<(Option<PgTzRef>, Option<i64>)> = const { RefCell::new((None, None)) };
     static LOG_TIMEZONE: RefCell<Option<PgTzRef>> = const { RefCell::new(None) };
 }
 
@@ -21,7 +22,7 @@ thread_local! {
 /// captured zone, a SRF's first-call zone). A per-datum reader borrows it with [`with_session_timezone`].
 #[inline]
 pub fn session_timezone() -> Option<PgTzRef> {
-    SESSION_TIMEZONE.with(|c| c.borrow().clone())
+    SESSION_TIMEZONE.with(|c| c.borrow().0.clone())
 }
 
 /// The session zone, borrowed for `f`'s duration: no refcount traffic. Every Gravity pool worker holds a handle on the
@@ -33,11 +34,19 @@ pub fn session_timezone() -> Option<PgTzRef> {
 /// reads (`session_timezone()`, another `with_session_timezone`) inside `f` are shared borrows and fine.
 #[inline]
 pub fn with_session_timezone<R>(f: impl FnOnce(Option<&PgTz>) -> R) -> R {
-    SESSION_TIMEZONE.with(|c| f(c.borrow().as_deref()))
+    SESSION_TIMEZONE.with(|c| f(c.borrow().0.as_deref()))
 }
 
 pub fn set_session_timezone(tz: Option<PgTzRef>) {
-    SESSION_TIMEZONE.with(|c| *c.borrow_mut() = tz);
+    let offset = tz.as_deref().and_then(crate::pg_get_timezone_offset);
+    SESSION_TIMEZONE.with(|c| *c.borrow_mut() = (tz, offset));
+}
+
+/// The session zone's constant UTC offset in seconds, east positive; `None`: it has daylight-saving rules, or no zone is
+/// set.
+#[inline]
+pub fn session_timezone_offset() -> Option<i64> {
+    SESSION_TIMEZONE.with(|c| c.borrow().1)
 }
 
 #[inline]

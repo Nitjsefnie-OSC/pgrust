@@ -309,14 +309,11 @@ fn present(tuple: &HeapTupleData<'_>, natts: usize) -> u64 {
     if !tuple.has_nulls() {
         return u64::MAX;
     }
-    if natts > 56 {
-        // SAFETY: the null bitmap covers `natts` bits, eight bytes here.
-        return u64::from_le(unsafe { tuple.bits_ptr().cast::<u64>().read_unaligned() });
-    }
-    let mut word = [0u8; 8];
-    // SAFETY: the null bitmap covers `natts` bits.
-    unsafe { mcx::copy_short(tuple.bits_ptr(), word.as_mut_ptr(), natts.div_ceil(8)) };
-    u64::from_le_bytes(word)
+    // one load whatever the bitmap's length, its last byte the word's highest: a copy into a zeroed word is read back
+    // before its short stores have ended, which waits for them
+    let n = natts.div_ceil(8).clamp(1, 8);
+    // SAFETY: the null bitmap has `n` bytes at least, and lies behind the 23 bytes of the tuple's header.
+    u64::from_le(unsafe { tuple.bits_ptr().add(n).sub(8).cast::<u64>().read_unaligned() }) >> (64 - 8 * n)
 }
 
 /// Steps over the varlena or cstring `s` at `off`, its cell given to `put` if it is read: the offset behind it.

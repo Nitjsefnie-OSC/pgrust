@@ -41,7 +41,7 @@ pub use affinity::{helper_pins, set_helper_cpus, HELPER_MAX_CPUS};
 pub use api::*;
 pub use claimer::{claim_room, prefill, set_claim_room};
 pub use present::{build_present, cache_present, free_present, meta_present, present, present_age_ms, present_due_now, present_fresh, present_split, present_split_build, present_sweep, present_sweep_by, present_sweep_ns, present_sweeps, present_zero, refresh_present, in_ram_seam, residency_seam};
-pub use purger::{guard_counts, host_counts, set_host_pressed, HostCounts, landing, lazy_pass_now, note_end_give, lazy_pass_timed_now, peak_counts, purge_now, r1_counts, GuardCounts, PeakCounts, CLIMB_MIN, CLIMB_MS, LEVER_AGE, LEVER_DEAD1, LEVER_SKIP, LEVER_WARM1, SKIP_MIN, WALK_MS, GUARD_BINS, GUARD_BIN_ROWS, GUARD_BIN_US, releasable, return_warm, return_warm_now, serve_ask_now, set_pressure, Pressure, R1Counts, R1_BINS, R1_BIN_MS, R1_BIN_ROWS, R1_STEPS, R1_STEP_ROWS};
+pub use purger::{guard_counts, host_counts, set_host_pressed, HostCounts, landing, lazy_pass_now, serve_cap_now, note_end_give, lazy_pass_timed_now, peak_counts, purge_now, r1_counts, GuardCounts, PeakCounts, CLIMB_MIN, CLIMB_MS, LEVER_AGE, LEVER_DEAD1, LEVER_SKIP, LEVER_WARM1, SKIP_MIN, WALK_MS, GUARD_BINS, GUARD_BIN_ROWS, GUARD_BIN_US, releasable, return_warm, return_warm_now, serve_ask_now, set_pressure, Pressure, R1Counts, R1_BINS, R1_BIN_MS, R1_BIN_ROWS, R1_STEPS, R1_STEP_ROWS};
 pub use run::{run_of, Kind, RunInfo};
 pub use shelf::{flush_shelf, low_warm};
 pub use span::{commit_to, give_span, grow_span, guard_past, shrink_span, span, span_at, Span};

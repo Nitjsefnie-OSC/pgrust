@@ -46,11 +46,12 @@ fn lazy_cap() {
     std::thread::sleep(Duration::from_millis(5));
     // SAFETY: as above.
     unsafe { give_span(b) };
-    // 64 MiB warm against a 16 MiB cap, 8 MiB a pass
-    let got = lazy_pass_now();
+    // 64 MiB warm against a 16 MiB cap, 8 MiB a pass: the gives asked for the first one
+    let got = serve_cap_now();
     exact!(sw, got == 8 * MIB, "one budget a pass: {got}");
     exact!(sw, resident(aa + 24 * MIB, 8 * MIB) == 0, "the oldest span's top first");
     exact!(sw, resident(aa, 24 * MIB) >= 24 * MIB && resident(ba, 32 * MIB) >= 32 * MIB, "the rest resident");
+    assert_eq!(serve_cap_now(), 0, "one answer an ask: the rest waits for the period");
     for _ in 0..3 {
         let got = lazy_pass_now();
         exact!(sw, got == 8 * MIB, "a budget: {got}");

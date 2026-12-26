@@ -483,7 +483,8 @@ pub(crate) fn finals_of<'e>(r: &GroupRec<'_, '_>, b: &mut FunctionBuilder<'_>, e
         let (v, null) = match (r.share(a), r.layout.slot_kind(a.d.slot as usize)) {
             (s, _) if crate::ops::agg::trans::value_list::listed(&a.d) => {
                 let d = direct(r, b, env, a, row).unwrap_or_else(|| crate::refuse!(r.node, Reason::Bug { payload: "a percentile without its fraction" }));
-                a.class.finish_direct(b, env, &r.decl(a), r.slot(rec, s.unwrap_or(a).d.slot), &d[..])
+                let crate::face::fold::Acc::Slot { base, off, valid } = r.slot(rec, a.d.slot) else { unreachable!("a record slot") };
+                crate::ops::agg::trans::value_list::finish(b, env, &r.decl(a), r.slot(rec, s.unwrap_or(a).d.slot), (base, off, valid), &d[..])
             }
             (Some(s), _) => a.class.finish_shared(b, env, &r.decl(a), r.slot(rec, s.d.slot), r.slot(rec, a.d.slot)),
             (None, kind) => match (kind, direct(r, b, env, a, row)) {

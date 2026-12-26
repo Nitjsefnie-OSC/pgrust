@@ -22,16 +22,13 @@ use ::types_fmgr::{
     FunctionCallInfoBaseData as Fcinfo, PGFunction,
 };
 
-// ValidIOData (misc.c:786-810): the typname is parsed on the first call and,
-// unless get_fn_expr_arg_stable says the argument is constant, on every call
-// after that (search_path can change between rows); the I/O info is refreshed
-// only when the resolved type OID changes.
+// ValidIOData (misc.c:786-810): the I/O info of the last call's type. The
+// typname is parsed on every call, constant or not: what it names can change
+// with the search_path.
 struct ValidIOData {
     typoid: Oid,
-    typmod: i32,
     typioparam: Oid,
     inputproc: FmgrInfo,
-    typname_constant: bool,
 }
 
 #[cold]
@@ -75,39 +72,26 @@ fn input_is_valid_common(
     let typname_bytes = typname_bytes.data();
 
     if flinfo.fn_extra_ref::<ValidIOData>().is_none() {
-        // Detect whether the typname argument is constant.
-        let typname_constant = funcapi::get_fn_expr_arg_stable(Some(&*flinfo), 1);
         flinfo.set_fn_extra(ValidIOData {
             typoid: InvalidOid,
-            typmod: -1,
             typioparam: InvalidOid,
             inputproc: FmgrInfo::unresolved(),
-            typname_constant,
         });
     }
-    let (memo_typoid, typname_constant) = {
-        let v = flinfo.fn_extra_ref::<ValidIOData>().expect("populated above");
-        (v.typoid, v.typname_constant)
-    };
-    // If the typname argument is constant, we only need to parse it the
-    // first time through.
-    if memo_typoid == InvalidOid || !typname_constant {
-        // C (misc.c:792-794) hands text_to_cstring(typname) to parseTypeString
-        // verbatim; parseTypeString takes &str here, so bytes no &str can
-        // carry (a SQL_ASCII database only: textin validates UTF-8 everywhere
-        // else) are the §11 typed refusal, never a lossy substitution.
-        let typname =
-            core::str::from_utf8(typname_bytes).map_err(|_| non_utf8_typname_error())?;
-        let (typoid, typmod) = parse_utilcmd::parseTypeString(mcx, typname)?;
-        let v = flinfo.fn_extra_mut::<ValidIOData>().expect("populated above");
-        v.typmod = typmod;
-        // Update type-specific info if typoid changed.
-        if v.typoid != typoid {
-            let (typiofunc, typioparam) = lsyscache::getTypeInputInfo(typoid)?;
-            v.inputproc = fmgr_seams::fmgr_info::call(typiofunc)?;
-            v.typioparam = typioparam;
-            v.typoid = typoid;
-        }
+    // C (misc.c:792-794) hands text_to_cstring(typname) to parseTypeString
+    // verbatim; parseTypeString takes &str here, so bytes no &str can
+    // carry (a SQL_ASCII database only: textin validates UTF-8 everywhere
+    // else) are the §11 typed refusal, never a lossy substitution.
+    let typname = core::str::from_utf8(typname_bytes).map_err(|_| non_utf8_typname_error())?;
+    let (typoid, typmod) = parse_utilcmd::parseTypeString(mcx, typname)?;
+    let v = flinfo.fn_extra_mut::<ValidIOData>().expect("populated above");
+    // Update type-specific info if typoid changed.
+    if v.typoid != typoid {
+        v.typoid = InvalidOid; // for safety if the lookup fails
+        let (typiofunc, typioparam) = lsyscache::getTypeInputInfo(typoid)?;
+        v.inputproc = fmgr_seams::fmgr_info::call(typiofunc)?;
+        v.typioparam = typioparam;
+        v.typoid = typoid;
     }
 
     // SAFETY: arg 0 is a non-null text datum (strict function).
@@ -129,7 +113,7 @@ fn input_is_valid_common(
         &mut v.inputproc,
         Some(cstr),
         v.typioparam,
-        v.typmod,
+        typmod,
         mcx,
         Some(escontext),
         &mut converted,

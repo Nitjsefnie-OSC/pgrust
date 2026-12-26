@@ -1,5 +1,5 @@
-//! `blocks_on_base_pages`: the pool zone's blocks and spans on base pages, after a give-back by remap too; a region of
-//! `pool_lazy_min` and more stays advised huge.
+//! `blocks_on_base_pages`: the pool zone's blocks on base pages, after a give-back by remap too; a span's superpages, as far
+//! as its ask fills them, and a region of `pool_lazy_min` and more advised huge.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -30,17 +30,22 @@ fn base_blocks() {
     let was = take(small, 64, h).expect("a span").cast::<u8>().as_ptr() as usize;
     assert!(!thp || flag(was, "hg"), "as the pool opens its zone");
     assert!(blocks_on_base_pages());
-    let p = was;
-    assert!(flag(p, "nh"), "a span under pool_lazy_min");
+    assert!(flag(was, "nh"), "what the zone held before");
+    let block = take(64 << 10, 64, h).expect("a block").cast::<u8>().as_ptr() as usize;
+    assert!(flag(block, "nh"), "a block");
+    let ask = small - SUPER / 2;
+    let p = take(ask, 64, h).expect("a span").cast::<u8>().as_ptr() as usize;
+    assert!(!thp || flag(p, "hg") && flag(p + 2 * SUPER, "hg"), "a span's superpages its ask fills");
+    assert!(flag(p + 3 * SUPER, "nh"), "the one it fills in part");
     // SAFETY: the span we hold, then its free.
     unsafe {
-        (p as *mut u8).write_bytes(7, small);
-        give(core::ptr::NonNull::new(p as *mut u8).unwrap(), small);
+        (p as *mut u8).write_bytes(7, ask);
+        give(core::ptr::NonNull::new(p as *mut u8).unwrap(), ask);
     }
     flush_shelf();
     purge_now(usize::MAX, None);
     assert_eq!(resident(p, small), 0, "given back");
-    assert!(!flag(p, "hg"), "given back by remap: not advised huge again");
+    assert!((0..4).all(|i| flag(p + i * SUPER, "nh")), "given back by remap: on base pages again, whoever takes it next");
     let r = take(large, 64, h).expect("a region").cast::<u8>().as_ptr() as usize;
     assert!(!thp || flag(r, "hg"), "a region past pool_lazy_min");
     // SAFETY: ours, freed once.

@@ -50,7 +50,7 @@ pub fn span(bytes: usize, hint: Hint) -> Option<Span> {
     }
     let n = bytes.div_ceil(SUPER);
     if bytes < zones().cfg.lazy_min && n <= superpage::per_chunk() as usize {
-        let s = pool_span(n as u32, hint).or_else(|| crate::purger::reclaim(hint.class, || pool_span(n as u32, hint)));
+        let s = pool_span(bytes, hint).or_else(|| crate::purger::reclaim(hint.class, || pool_span(bytes, hint)));
         // pppress card 6: what the span claimed while the ladder pressed goes back now, no lock held
         crate::purger::settle();
         s
@@ -126,7 +126,31 @@ fn fill_cold(first: u32, n: u32, mut cold: u32) -> u32 {
     cold
 }
 
-fn pool_span(n: u32, hint: Hint) -> Option<Span> {
+/// Where the pool zone is on base pages, the Cold ones of the superpages `first..first + n` (held), which their span
+/// fills whole, take huge pages: one fault each in place of 512. Their give-back puts them on base pages again.
+#[cfg(target_os = "linux")]
+fn huge_whole(first: u32, n: u32) {
+    if n == 0 || !crate::base_block(superpage::addr_of(first)) {
+        return;
+    }
+    let mut i = first;
+    while i < first + n {
+        let from = i;
+        while i < first + n && superpage::was(i) == State::Cold {
+            i += 1;
+        }
+        if i > from {
+            os::advise_huge(superpage::addr_of(from), (i - from) as usize * SUPER, true);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn huge_whole(_first: u32, _n: u32) {}
+
+fn pool_span(bytes: usize, hint: Hint) -> Option<Span> {
+    let n = bytes.div_ceil(SUPER) as u32;
     let first = if n == 1 {
         let i = state::claim(hint.zero, hint.class, 1)?;
         if hint.zero != Zero::No && meta(i).zero_runs.load(Relaxed) != ALL_RUNS {
@@ -157,6 +181,9 @@ fn pool_span(n: u32, hint: Hint) -> Option<Span> {
         }
         got?
     };
+    if hint.zero != Zero::Sparse {
+        huge_whole(first, (bytes / SUPER) as u32);
+    }
     mark_span(first, n, 0, hint.class, hint.tag);
     let len = n as usize * SUPER;
     stats::in_use(hint.tag, len as isize);
@@ -188,6 +215,7 @@ pub unsafe fn grow_span(s: &mut Span, bytes: usize) -> bool {
     if !adopted {
         return false;
     }
+    huge_whole(first + n, (bytes / SUPER) as u32 - n);
     mark_span(first, want, n, s.class, s.tag);
     stats::in_use(s.tag, ((want - n) as usize * SUPER) as isize);
     s.len = want as usize * SUPER;

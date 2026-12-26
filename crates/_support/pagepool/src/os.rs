@@ -509,6 +509,10 @@ pub(crate) unsafe fn move_pages(from: usize, to: usize, len: usize, keep_from: b
         // SAFETY: the caller's contract; MREMAP_FIXED replaces only our own target range.
         let p = unsafe { libc::mremap(from as *mut c_void, len, len, flags, to as *mut c_void) };
         log::note(log::Op::Mremap, from, len, flags);
+        // the emptied source may have been a span's, on huge pages: whoever takes it next may be a block
+        if keep_from && p as usize == to && crate::base_block(from) {
+            advise_huge(from, len, false);
+        }
         p as usize == to
     }
     #[cfg(not(target_os = "linux"))]

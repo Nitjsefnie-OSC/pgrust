@@ -2416,3 +2416,23 @@ fn copydir_preserves_entry_bytes_recursively() {
     assert_eq!(&contents, b"payload");
     assert_eq!(vfs::close(raw), 0);
 }
+
+/// Ranges in the page cache get no advice, and after 32 in a row seven of eight not even the question; one that is not
+/// cached is advised and starts the count anew; a system that cannot tell is asked once.
+#[test]
+fn cached_ranges_are_not_advised() {
+    let (mut c, mut asked) = (crate::io::Cached::NEW, 0);
+    let mut covers = |c: &mut crate::io::Cached, answer| {
+        c.covers(|| {
+            asked += 1;
+            answer
+        })
+    };
+    assert!((0..31).all(|_| covers(&mut c, Some(true))));
+    assert!(!covers(&mut c, Some(false)));
+    assert!((0..32 + 7).all(|_| covers(&mut c, Some(true))));
+    assert!(!covers(&mut c, Some(false)));
+    assert!(covers(&mut c, Some(true)));
+    assert!((0..3).all(|_| !covers(&mut c, None)));
+    assert_eq!(asked, 32 + 32 + 1 + 1 + 1);
+}

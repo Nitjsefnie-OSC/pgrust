@@ -89,6 +89,7 @@ pub(crate) struct FdState {
     pub next_temp_table_space: i32,
     pub gen_next: u64,
     pub orphan: Option<crate::orphan::Registered>,
+    pub cached: crate::io::Cached,
 }
 
 impl FdState {
@@ -107,6 +108,7 @@ impl FdState {
             next_temp_table_space: 0,
             gen_next: 0,
             orphan: None,
+            cached: crate::io::Cached::NEW,
         }
     }
 

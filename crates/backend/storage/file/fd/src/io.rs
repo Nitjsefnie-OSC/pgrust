@@ -224,6 +224,37 @@ pub fn FileClose(file: File) -> PgResult<()> {
     Ok(())
 }
 
+/// Whether the ranges this session is asked to prefetch lie in the kernel's page cache already, where the advice costs four
+/// times what the question does (cachestat) and brings nothing. After `KNOWN` such ranges in a row only every eighth is
+/// asked about, so the first uncached ones behind them may go without advice: at most seven reads after `KNOWN` hits.
+pub(crate) struct Cached {
+    run: u8,
+    skip: u8,
+    /// No cachestat here (a kernel before 6.5, another system, a sandbox): every range is advised, as in PostgreSQL.
+    unknown: bool,
+}
+
+impl Cached {
+    pub(crate) const NEW: Cached = Cached { run: 0, skip: 0, unknown: false };
+    const KNOWN: u8 = 32;
+
+    /// Whether the range needs no advice; `probe`: all of it is cached, `None` where the system cannot tell.
+    pub(crate) fn covers(&mut self, probe: impl FnOnce() -> Option<bool>) -> bool {
+        if self.unknown {
+            return false;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return true;
+        }
+        let cached = probe();
+        self.unknown = cached.is_none();
+        self.run = if cached == Some(true) { (self.run + 1).min(Self::KNOWN) } else { 0 };
+        self.skip = if self.run == Self::KNOWN { 7 } else { 0 };
+        cached == Some(true)
+    }
+}
+
 pub fn FilePrefetch(file: File, offset: i64, amount: i64, wait_event_info: u32) -> PgResult<i32> {
     let file = file.0;
     debug_assert!(with_fd(|fd| vfd::FileIsValid(fd, file)));
@@ -234,6 +265,13 @@ pub fn FilePrefetch(file: File, offset: i64, amount: i64, wait_event_info: u32) 
     })?;
     if rc < 0 {
         return Ok(get_errno());
+    }
+    let in_page_cache = || {
+        let mut pages = [0; 2];
+        (vfs::cachestat(raw, offset, amount, &mut pages) == 0).then_some(pages[0] >= pages[1])
+    };
+    if with_fd(|fd| fd.cached.covers(in_page_cache)) {
+        return Ok(0);
     }
 
     // The posix_fadvise vs F_RDADVISE split lives inside PosixVfs; the

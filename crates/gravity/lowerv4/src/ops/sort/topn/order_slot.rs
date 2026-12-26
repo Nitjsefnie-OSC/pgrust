@@ -211,7 +211,8 @@ pub(crate) fn native(gx: &Gx<'_, '_>, g: &GroupDecl<'_>, a: &types_nodes::primno
     let cut = || top_of(gx, g).is_some_and(|(k, sd, ops)| crate::props::count_cut(gx, &gx.pipelines()[k], g, sd, projections(ops, gx.mcx).first().copied()));
     let d = g.aggs.iter().find(|d| d.aggno as i32 == a.aggno);
     if int_word(a.aggtype) || a.aggtype == FLOAT8 || text_payload(a.aggtype) {
-        return d.is_some_and(|d| d.slot != NONE) || cut();
+        // a listed percentile's slot heads its values, not its answer
+        return d.is_some_and(|d| d.slot != NONE && !crate::ops::agg::trans::value_list::listed(d)) || cut();
     }
     // N6a: a final of another type is ordered by its slot only when sort_words has an arm for that slot; N13: a keyed
     // numeric extreme's key word is not its value where its side copy holds the extreme (its copy orders, SK_CMP)

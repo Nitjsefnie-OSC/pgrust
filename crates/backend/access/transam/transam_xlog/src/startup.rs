@@ -683,8 +683,7 @@ pub fn StartupXLOG() -> PgResult<()> {
     ctl.lastSegSwitchTime.store(crate::now_pg_time(), Relaxed);
     ctl.lastSegSwitchLSN.store(end_of_log, Relaxed);
 
-    // latestCompletedXid = nextXid - 1 (under ProcArrayLock in C; startup is
-    // still single-threaded here). FullTransactionIdRetreat: values still in
+    // latestCompletedXid = nextXid - 1. FullTransactionIdRetreat: values still in
     // the first epoch below FirstNormalTransactionId stay put (no wrap).
     {
         let mut latest = procarray::TransamVariables().nextXid.load(Relaxed);
@@ -694,7 +693,12 @@ pub fn StartupXLOG() -> PgResult<()> {
                 latest -= 1;
             }
         }
+        // This can move a snapshot's xmax: count it, hot standby sessions may hold cached ones.
+        let proc_array_lock = lwlock::main_lock(types_storage::storage::PROC_ARRAY_LOCK);
+        LWLockAcquire(proc_array_lock, LW_EXCLUSIVE, init_small::globals::MyProcNumber())?;
         procarray::TransamVariables().latestCompletedXid.store(latest, Relaxed);
+        procarray::TransamVariables().xactCompletionCount.fetch_add(1, Relaxed);
+        LWLockRelease(proc_array_lock)?;
     }
 
     // Hot standby already ran StartupSUBTRANS in the redo phase.
@@ -749,7 +753,13 @@ pub fn StartupXLOG() -> PgResult<()> {
 
     LWLockAcquire(ControlFileLock(), LW_EXCLUSIVE, init_small::globals::MyProcNumber())?;
     control_file_update(|cf| cf.state = DB_IN_PRODUCTION);
+    // From here snapshots come from the ProcArray and can have a later xmin: count it, so that no cached
+    // recovery snapshot is reused beside one.
+    let proc_array_lock = lwlock::main_lock(types_storage::storage::PROC_ARRAY_LOCK);
+    LWLockAcquire(proc_array_lock, LW_EXCLUSIVE, init_small::globals::MyProcNumber())?;
     ctl.info_lck.with(|| ctl.SharedRecoveryState.store(RECOVERY_STATE_DONE, Relaxed));
+    procarray::TransamVariables().xactCompletionCount.fetch_add(1, Relaxed);
+    LWLockRelease(proc_array_lock)?;
     UpdateControlFile()?;
     LWLockRelease(ControlFileLock())?;
 

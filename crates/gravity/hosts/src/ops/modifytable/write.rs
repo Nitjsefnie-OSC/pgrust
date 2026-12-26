@@ -189,6 +189,8 @@ enum Park {
     /// D1112 row B (update#164 / #165 / #171 / #176): a moved row's destination parked at its check's SubPlan read
     /// (the source's delete half done); the resume enters the move host (write_move.rs `resume`), then the foreign-key leg.
     Move,
+    /// ON CONFLICT DO UPDATE's checks over the existing row: the next `conflict_check` goes on at the parked one.
+    Conflict,
 }
 
 pub fn writable(heap: &Relation<'_>) -> bool {
@@ -1415,17 +1417,24 @@ impl WriteHost {
     /// H-b: WCO_RLS_CONFLICT_CHECK and WCO_VIEW_CONFLICT_CHECK over the existing row DO UPDATE locked (`existing`, filled by
     /// `insert_on_conflict`). ExecOnConflictUpdate runs them ahead of the DO UPDATE's WHERE, its SET projection and
     /// ExecUpdate, so the IR's arm calls it there (`WRITE_CONFLICT_CHECK`, `Writer::conflict_check`): no expression of the
-    /// user's reads a row that a policy or a view hides.
-    fn conflict_check_pg(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>) -> PgResult<()> {
-        let (Some(w), Some(ex)) = (self.wco.as_mut(), self.existing.as_mut()) else { return Ok(()) };
+    /// user's reads a row that a policy or a view hides. `Ok(true)` = parked at a SubPlan read.
+    fn conflict_check_pg(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>) -> PgResult<bool> {
+        let (Some(w), Some(ex)) = (self.wco.as_mut(), self.existing.as_mut()) else { return Ok(false) };
+        let parked = w.parked_kind();
         exectuples::slot_getallattrs(ex);
         let n = heap.rd_att.natts as usize;
         let b = ex.base();
         // the table's policies, then the views' quals, the innermost view's first
         for kind in [WCOKind::WCO_RLS_CONFLICT_CHECK, WCOKind::WCO_VIEW_CONFLICT_CHECK] {
-            w.check(self.scratch.mcx(), mcx, heap, &b.tts_values[..n], &b.tts_isnull[..n], kind, self.modified, self.root.as_ref())?;
+            // the policies passed before a view's qual parked
+            if kind == WCOKind::WCO_RLS_CONFLICT_CHECK && parked == Some(WCOKind::WCO_VIEW_CONFLICT_CHECK) {
+                continue;
+            }
+            if w.check_parked(self.scratch.mcx(), mcx, heap, &b.tts_values[..n], &b.tts_isnull[..n], kind, self.modified, self.root.as_ref())? {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1639,12 +1648,18 @@ impl Writer for WriteHost {
         Ok(self.recheck_pos)
     }
 
-    fn conflict_check(&mut self) -> Result<()> {
+    fn conflict_check(&mut self) -> Result<Outcome> {
         let Some(heap) = self.heap.take() else { return Err(gravity_driver::Error::host("gravity: a conflict check on an unbound writer")) };
         let r = self.conflict_check_pg(self.scratch.exec_mcx(), &heap).map_err(crate::stash);
         self.heap = Some(heap);
+        // a parked check keeps the context its SubPlan's arguments live in
+        if matches!(r, Ok(true)) {
+            self.park = Park::Conflict;
+            return Ok(Outcome::SubPlan);
+        }
+        self.park = Park::None;
         self.scratch.reset_exec();
-        r
+        r.map(|_| Outcome::Done)
     }
 
     fn existing(&mut self, values: &mut [Word], isnull: &mut [u8]) -> Result<ScanPos> {

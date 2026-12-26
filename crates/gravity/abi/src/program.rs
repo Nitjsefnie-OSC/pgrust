@@ -56,7 +56,7 @@ pub const SUB_ARGS: i32 = 24;
 pub const WRITE_EPQ_ROW: u32 = 6;
 /// ON CONFLICT DO UPDATE: the row-level security check over the existing row the conflict locked (WCO_RLS_CONFLICT_CHECK,
 /// driver `Writer::conflict_check`), called by the IR's arm after its WHERE passed and before its SET, ExecOnConflictUpdate's
-/// order; `WRITE_DONE` or the host's error.
+/// order; `WRITE_DONE`, `WRITE_SUBPLAN` (resumed by this op | `WRITE_RESUME`) or the host's error.
 pub const WRITE_CONFLICT_CHECK: u32 = 7;
 
 /// The `spill(ctx, op, arg)` ops (`breakers.md`).

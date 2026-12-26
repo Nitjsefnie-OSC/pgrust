@@ -58,6 +58,7 @@ use crate::graph::Gx;
 use crate::lx::CellRef;
 use crate::admit::refusal::{Reason, ShapeWhy};
 use crate::face::step::ExprFace;
+use crate::ops::modifytable::rowop_sub;
 use crate::ops::Table;
 
 pub(crate) const ROWS: Table = Table { kinds: &[(KindId::WriteOnconflict, &())], ..crate::ops::NONE };
@@ -109,6 +110,8 @@ struct Arm<'g> {
     /// The existing row is under USING policies or a view's quals (WCO_RLS_CONFLICT_CHECK, WCO_VIEW_CONFLICT_CHECK): the
     /// host checks it ahead of the WHERE (`WRITE_CONFLICT_CHECK`).
     checked: bool,
+    /// The check options' SubPlans: the host parks at them in that check and in the arm's update (write/rowop_sub.rs).
+    fed: rowop_sub::Fed<'g>,
 }
 
 pub(crate) fn arm<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn ConflictArm + 'g> {
@@ -198,7 +201,8 @@ pub(crate) fn arm<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn 
         bug(node, "an ON CONFLICT SET list shorter than its columns");
     }
     let checked = w.checks.iter().any(|c| matches!(c.kind, WCOKind::WCO_RLS_CONFLICT_CHECK | WCOKind::WCO_VIEW_CONFLICT_CHECK));
-    mcx::pg_box_dyn!(mcx, Arm { mcx, atts, filter, set, multi, node, ex, host_row, checked } => dyn ConflictArm + 'g)
+    let fed = rowop_sub::fed(px, k, node);
+    mcx::pg_box_dyn!(mcx, Arm { mcx, atts, filter, set, multi, node, ex, host_row, checked, fed } => dyn ConflictArm + 'g)
 }
 
 /// What a WHERE / SET node reads that the arm's row does not carry: the target's attributes (`rti`) and EXCLUDED's
@@ -249,14 +253,11 @@ impl<'g> ConflictArm for Arm<'g> {
             inner.push_in(att.as_ref().map(|a| push(&mut cells, &mut vals, a.out, d, isnull)));
         }
         let r = RowVals { row: Row { cells }, vals, cols, carry: row.carry.copy_in(env.mcx), next: row.next, at: row.at };
-        env.memo.clear();
-        let outer_inner = env.inner.replace(inner);
-        let types: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(self.mcx);
-        let l_join = b.create_block(&types[..]);
         if self.checked {
             // ExecOnConflictUpdate: the USING policies and the view's quals over the existing row, ahead of the WHERE: a function in it
             // must not see a row they hide (CVE-2026-120154, CVE-2026-16237)
             let st = host_op(b, env, op.site() + 1, WRITE_CONFLICT_CHECK);
+            let st = rowop_sub::serve(b, env, op.site() + 1, WRITE_CONFLICT_CHECK, st, (&self.fed, row), self.node);
             let (l_ok, l_err) = (b.create_block(&[]), b.create_block(&[]));
             b.mark_cold(l_err);
             let neg = b.icmp(IntCond::Slt, st, env.zero);
@@ -265,6 +266,10 @@ impl<'g> ConflictArm for Arm<'g> {
             b.br(env.x.l_stop_in, &[row.carry.out, row.at, st]);
             b.switch_to(l_ok);
         }
+        env.memo.clear();
+        let outer_inner = env.inner.replace(inner);
+        let types: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(self.mcx);
+        let l_join = b.create_block(&types[..]);
         for &f in self.filter.iter() {
             let (pass, l_upd) = (self.ex.0.pred(b, env, self.node, &r, f), b.create_block(&[]));
             if crate::frame::instr::on() && op.write_node() >= 0 {
@@ -307,6 +312,7 @@ impl<'g> ConflictArm for Arm<'g> {
             b.store(np, a as i32, nb);
         }
         let st = host_op(b, env, op.site() + 1, WRITE_UPDATE);
+        let st = rowop_sub::serve(b, env, op.site() + 1, WRITE_UPDATE, st, (&self.fed, row), self.node);
         // Done continues; Skipped leaves the row as it came; an error stops at the row; any other status is unsupported
         let (dn, sk) = (b.iconst(Type::I64, WRITE_DONE), b.iconst(Type::I64, WRITE_SKIPPED));
         let (l_done, l_not, l_rest, l_cold) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[Type::I64]));

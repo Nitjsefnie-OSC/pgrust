@@ -495,6 +495,67 @@ fn a_do_update_runs_the_rls_conflict_check_on_the_existing_row() {
     quiesced();
 }
 
+/// The check options `kinds`, each `EXISTS (SELECT ..)` as its own SubPlan (plan ids from 1).
+fn exists_checks(kinds: &[WCOKind]) -> Rc<[CheckSpec]> {
+    let qctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("subplan quals")));
+    let qm = qctx.mcx();
+    let spec = |(i, &kind): (usize, &WCOKind)| {
+        let sp = Node::mk(qm, types_nodes::primnodes::SubPlan { plan_id: i as i32 + 1, firstColType: 23, ..Default::default() }).unwrap();
+        let node = Node::mk_list(qm, NodeList::make1(qm, sp).unwrap()).unwrap();
+        CheckSpec { kind, relname: Arc::from("t"), polname: Some(Arc::from("p")), node, target: 0, inits: Rc::from([]) }
+    };
+    kinds.iter().enumerate().map(spec).collect()
+}
+
+/// DO UPDATE's checks of the existing row park at their SubPlan reads and go on where they parked: the policy's, then the
+/// view's (the policy not read again), each with the value written into the call's words; a false one raises its error.
+#[test]
+fn a_conflict_check_parks_at_each_subplan_and_goes_on() {
+    use gravity_abi::program::{SUB_PLAN_ID, SUB_RESULT, SUB_RESULT_NULL};
+    let _g = serial();
+    install();
+    set_unique_index(true);
+    set_not_null(false);
+    reset_fixture();
+    let ctx = MemoryContext::new("t");
+    load_rows(ctx.mcx(), &[10]);
+    let snap = static_mvcc_snapshot();
+    let b = binding_ref(&snap);
+
+    let mut w = WriteHost::new(&upsert_plan()).with_checks(Some(exists_checks(&[WCOKind::WCO_VIEW_CONFLICT_CHECK, WCOKind::WCO_RLS_CONFLICT_CHECK])));
+    // the parked SubPlan's plan id, its value answered
+    let answer = |w: &mut WriteHost, v: bool| {
+        let call = w.sub_call().unwrap();
+        // SAFETY: the parked call's words, alive until the resume
+        unsafe {
+            *call.add(SUB_RESULT as usize / 8) = v as u64;
+            *call.add(SUB_RESULT_NULL as usize / 8) = 0;
+            *call.add(SUB_PLAN_ID as usize / 8)
+        }
+    };
+    for view in [true, false] {
+        w.bind(&b).unwrap();
+        assert!(matches!(w.write(WriteOp::Insert, ScanPos::NONE, &[10], &[0]), Ok(Outcome::Conflict)));
+        assert!(matches!(w.conflict_check(), Ok(Outcome::SubPlan)), "the policy's SubPlan");
+        assert_eq!(answer(&mut w, true), 2, "the policies come before the views' quals");
+        assert!(matches!(w.conflict_check(), Ok(Outcome::SubPlan)), "the view's SubPlan");
+        assert_eq!(answer(&mut w, view), 1);
+        let r = w.conflict_check();
+        let e = take_error();
+        if view {
+            assert!(matches!(r, Ok(Outcome::Done)), "both hold: {r:?}");
+            assert!(w.sub_call().is_err(), "nothing is parked any more");
+            take_error();
+        } else {
+            assert!(r.is_err(), "the view hides the row: {r:?}");
+            assert_eq!(e.expect("stashed pg error").message, "conflicting row is not visible through view \"t\"");
+        }
+        w.unbind();
+    }
+    drop(w);
+    quiesced();
+}
+
 /// H-b (D595): a speculative insert that went in runs the view's check option (ExecInsert's WCO_VIEW_CHECK after
 /// the insert; it let the row in: a value where PG raises 44000 with the view's text).
 #[test]

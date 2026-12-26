@@ -560,7 +560,7 @@ impl Writer for RouteHost {
     }
 
     /// The conflicting row's leaf checks it against its own policies.
-    fn conflict_check(&mut self) -> Result<()> {
+    fn conflict_check(&mut self) -> Result<Outcome> {
         let Some(h) = self.conflict_leaf.and_then(|idx| self.hosts.get_mut(idx)).and_then(|h| h.as_mut()) else { return Err(gravity_driver::Error::host("gravity: a conflict outcome without its leaf")) };
         h.conflict_check()
     }

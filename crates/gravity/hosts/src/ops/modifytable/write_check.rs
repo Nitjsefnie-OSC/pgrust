@@ -274,6 +274,11 @@ impl WriteChecks {
         Ok(false)
     }
 
+    /// The kind of the check option whose qual is parked.
+    pub fn parked_kind(&self) -> Option<WCOKind> {
+        self.parked.map(|(i, _)| self.specs[i].kind)
+    }
+
     /// W6-D1112: the parked call's words (`SUB_*` layout) for the IR; `None` when no qual is parked.
     pub fn sub_call(&mut self) -> Option<*mut u64> {
         self.parked.is_some().then(|| self.call.as_mut_ptr())

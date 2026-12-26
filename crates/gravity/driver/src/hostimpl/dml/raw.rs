@@ -57,10 +57,10 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
             Err(e) => fail(n, e),
         };
     }
-    if op == gravity_abi::program::WRITE_CONFLICT_CHECK {
+    if op & !gravity_abi::program::WRITE_RESUME == gravity_abi::program::WRITE_CONFLICT_CHECK {
         let Some(w) = writer_at!(n, i.wrapping_sub(1)) else { return fail(n, Error::host("write host on a read-only program")) };
         return match w.conflict_check() {
-            Ok(()) => WRITE_DONE,
+            Ok(o) => value(o),
             Err(e) => fail(n, e),
         };
     }

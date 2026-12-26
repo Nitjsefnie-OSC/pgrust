@@ -19,7 +19,7 @@
 //! nest.initplan): an InitPlan the qual never reads (an OR's other arm passed) never runs and never raises.
 //! W6-D1112 (V4R-528): a SubPlan in an INSERT's or UPDATE's check option is the host's too, read at the qual's read and
 //! evaluated by the row op step (write/rowop_sub.rs, which refuses the forms it does not serve by name); a write with a
-//! SubPlan in ON CONFLICT or a MERGE action keeps D1112 (`check_only`); one in RETURNING beside the checks' is served as
+//! SubPlan in a MERGE action keeps D1112 (`check_only`); one in RETURNING beside the checks' is served as
 //! each is alone (write.returning `returning_and_checks`, rxnested).
 //! decompose's `IndexDesc::plain()` is false for a partial, expression, INCLUDE or deferrable index, which therefore gets
 //! no IndexPlan. A btree one of these is left unbound by the decomposer (its own member; Decision 18, after H-a). But
@@ -85,14 +85,13 @@ impl Checks {
 
 const SUBPLAN: &str = "a check option qual with a subplan";
 
-/// W6-D1112: whether write `w`'s SubPlans are all its check options' (an INSERT's or UPDATE's, none in RETURNING, ON
-/// CONFLICT or a MERGE action): the host reads those (write/rowop_sub.rs); any other keeps D1112. D1112 (rxnested): an
-/// INSERT's ON CONFLICT DO NOTHING too (no list of its own: the host's conflict path parks at the RLS insert check and the
-/// view check as the plain INSERT's does, hosts write.rs `insert_on_conflict`); DO UPDATE keeps D1112.
+/// W6-D1112: whether write `w`'s SubPlans are its check options' (an INSERT's or UPDATE's, none in RETURNING or a MERGE
+/// action) or an ON CONFLICT DO UPDATE's own: the host reads the former (write/rowop_sub.rs: at the row op, and at the
+/// conflict arm's check of the existing row and its update), the arm the latter (nest.subplan `conflict_only`, which
+/// refuses by name one that both read); any other keeps D1112.
 pub(crate) fn check_only(w: &WriteDesc<'_>) -> bool {
     let ret = |r: Option<&types_nodes::NodeList<'_>>| r.is_some_and(|r| r.iter().any(gravity_decompose::expr::has_subplan));
-    let conflict = w.on_conflict.as_ref().is_none_or(|oc| w.cmd == Cmd::Insert && !oc.update);
-    matches!(w.cmd, Cmd::Insert | Cmd::Update) && conflict && w.merge.is_none() && !ret(w.returning) && !w.targets.iter().any(|t| ret(t.returning))
+    matches!(w.cmd, Cmd::Insert | Cmd::Update) && w.merge.is_none() && !ret(w.returning) && !w.targets.iter().any(|t| ret(t.returning))
 }
 
 fn shape(node: i32, why: &'static str) -> ! {

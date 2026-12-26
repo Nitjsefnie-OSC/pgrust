@@ -448,9 +448,10 @@ pub trait Writer {
         Err(Error::host("gravity: an EvalPlanQual row from a writer that keeps no locked version"))
     }
     /// ON CONFLICT DO UPDATE (`WRITE_CONFLICT_CHECK`): after `Outcome::Conflict` and the arm's WHERE, the row-level security
-    /// check over the existing row (WCO_RLS_CONFLICT_CHECK). A writer with no such policies checks nothing.
-    fn conflict_check(&mut self) -> Result<()> {
-        Ok(())
+    /// check over the existing row (WCO_RLS_CONFLICT_CHECK). A writer with no such policies checks nothing. A check that
+    /// parks at a SubPlan read answers `Outcome::SubPlan`, and the next call goes on there.
+    fn conflict_check(&mut self) -> Result<Outcome> {
+        Ok(Outcome::Done)
     }
     /// W6-D1112: after `Outcome::SubPlan`, the parked call's words (gravity_abi::program's `SUB_*` layout), alive until
     /// the resume.

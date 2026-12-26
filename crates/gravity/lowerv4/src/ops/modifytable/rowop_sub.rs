@@ -7,8 +7,9 @@
 //! nest.subplan lent it (`SubEval`, host-fed: nest/subplan.rs compiles no argument of its own), writes the value back and
 //! resumes the row op (`op | WRITE_RESUME`), which may park again (a second SubPlan, the view check after the RLS one).
 //! A SubPlan the qual never reaches (an earlier conjunct false, an OR arm that passed, an earlier check failing, a row a
-//! BEFORE ROW trigger skipped) is never evaluated; one it reads twice runs twice. Refused here by name (RETURNING, ON
-//! CONFLICT and MERGE keep D1112 at write/insert.rs / update.rs): a ROWCOMPARE or MULTIEXPR SubPlan (an ANY / ALL one's
+//! BEFORE ROW trigger skipped) is never evaluated; one it reads twice runs twice. ON CONFLICT DO UPDATE's arm (write/onconflict.rs)
+//! serves its two host calls the same way: the check of the existing row (`WRITE_CONFLICT_CHECK`) and its update. Refused
+//! here by name (RETURNING and MERGE keep D1112 at write/insert.rs / update.rs): a ROWCOMPARE or MULTIEXPR SubPlan (an ANY / ALL one's
 //! test reads what the host lays after the arguments: a hashed ANY's probe its test's left sides, write_check.rs
 //! `lay_lefts`, keeping an error until the probe proves the set non-empty, subplan's hashed.rs `Lhs::Fed`, refusing a left
 //! side that calls a VOLATILE or user function or reads an executor parameter; a nested one's test the written row,

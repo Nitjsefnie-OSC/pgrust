@@ -428,6 +428,29 @@ fn members_page_boundary_crossed() {
     assert!(got.iter().all(|m| m.status == MultiXactStatusForKeyShare));
 }
 
+// PostgreSQL c837e45e: an aborted updater goes also when the locker is a member already.
+#[test]
+fn expand_by_a_member_removes_the_dead_ones() {
+    let _l = test_lock();
+    setup();
+    transam_seams::transaction_id_did_commit::set(|_| Ok(false));
+
+    multixact_seams::multi_xact_id_set_oldest_member::call().unwrap();
+    let mut members = [
+        MultiXactMember { xid: 811, status: MultiXactStatusForKeyShare },
+        MultiXactMember { xid: 812, status: MultiXactStatusUpdate },
+    ];
+    let multi = MultiXactIdCreateFromMembers(&mut members).unwrap();
+    *IN_PROGRESS_XIDS.lock().unwrap() = vec![811, 812];
+    assert_eq!(MultiXactIdExpand(multi, 811, MultiXactStatusForKeyShare).unwrap(), multi);
+
+    *IN_PROGRESS_XIDS.lock().unwrap() = vec![811];
+    let pruned = MultiXactIdExpand(multi, 811, MultiXactStatusForKeyShare).unwrap();
+    assert_ne!(pruned, multi);
+    assert_eq!(sorted_xids(&get_members(pruned).1), [811]);
+    IN_PROGRESS_XIDS.lock().unwrap().clear();
+}
+
 #[test]
 fn update_xid_and_eoxact_reset() {
     let _l = test_lock();

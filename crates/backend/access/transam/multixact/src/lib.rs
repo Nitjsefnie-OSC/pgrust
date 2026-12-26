@@ -590,14 +590,16 @@ pub fn MultiXactIdExpand(
         return MultiXactIdCreateFromMembers(&mut member);
     }
 
-    for m in members.iter() {
-        if m.xid == xid && m.status == status {
-            return Ok(multi);
-        }
-    }
-
+    // Dead members go even when `xid` is a member already: the caller takes the result to hold no updater once it
+    // found that none is running.
+    let mut already_member = false;
     let mut new_members: PgVec<'_, MultiXactMember> = PgVec::new_in(cx.mcx());
     for m in members.iter() {
+        if m.xid == xid && m.status == status {
+            already_member = true;
+            new_members.push(*m);
+            continue;
+        }
         let keep = procarray_seams::transaction_id_is_in_progress::call(m.xid)?
             || (ISUPDATE_from_mxstatus(m.status)
                 && transam_seams::transaction_id_did_commit::call(m.xid)?);
@@ -605,7 +607,13 @@ pub fn MultiXactIdExpand(
             new_members.push(*m);
         }
     }
-    new_members.push(MultiXactMember { xid, status });
+    if already_member {
+        if new_members.len() == members.len() {
+            return Ok(multi);
+        }
+    } else {
+        new_members.push(MultiXactMember { xid, status });
+    }
 
     MultiXactIdCreateFromMembers(&mut new_members)
 }

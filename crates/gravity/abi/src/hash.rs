@@ -8,8 +8,8 @@
 //! `expr/src/emit/hash.rs`) plus a before / after on the affected bar cells, and counts as a Tuning reopen.
 //!
 //! **The mix: Fibonacci hashing** (S0b §6.4: the fastest mix at 1/2 on every measured set).
-//! - A one-word image `k` hashes as `k · φ64`; a wider image is folded word by word (`(h ^ w) · φ64`, then
-//!   `h ^= h >> IMAGE_SHIFT`), then multiplied once more.
+//! - A one-word image `k` hashes as `k · φ64`; a wider image is folded word by word from 0 (`(h ^ w) · IMAGE_MIX`,
+//!   then `h ^= h >> IMAGE_SHIFT`), then multiplied once more.
 //! - The route (partition, sub-split) reads the TOP bits. A table's home reads the bits just below every route bit its rows
 //!   already consumed (the depth rule, carried by [`Depth`]), so a table refilled from one partition stays uniform.
 //! - A one-word hash is a bijection (φ64 is odd), and bit j of the product depends only on key bits 0..=j. So keys that
@@ -30,6 +30,12 @@
 pub const PHI64: u64 = 0x9E37_79B9_7F4A_7C15;
 /// The per-word xorshift of a multi-word image's fold. TUNABLE.
 pub const IMAGE_SHIFT: u32 = 29;
+/// A multi-word image's multiplier: φ64 with its low 18 bits chosen anew. The lowest six are [`IMAGE_SHIFT`], all of a
+/// shift count the processor reads, so generated code holds both in one register and a round needs no copy of `h`; under
+/// the other twelve every bit of an image flips the route and the home bits most evenly (0.49-0.51 of them, φ64 0.42-0.55:
+/// `avalanche_per_half`). TUNABLE.
+pub const IMAGE_MIX: u64 = 0x9E37_79B9_7F4A_F75D;
+const _: () = assert!(IMAGE_MIX % 2 == 1 && IMAGE_MIX % 64 == IMAGE_SHIFT as u64);
 /// The two right shifts that fold a one-word key's top bits into its low half before the multiply ([`KeyHash::word`]).
 /// Both at least 32, so the fold is its own inverse. TUNABLE: every `i << s` shape (s = 32..63) takes 0.96-1.0 of the
 /// homes random hashes would; one shift of 32 takes 26 % of the homes for `i << 32`.
@@ -157,20 +163,21 @@ impl KeyHash {
         KeyHash((k ^ word_fold(k)).wrapping_mul(PHI64))
     }
 
-    /// The hash of a key image (every image word: exact words and both Fp128 words, the flags words included).
+    /// The hash of a key image (every image word: exact words and both Fp128 words, the flags words included). Its length is
+    /// not in it: a table's images all have the table's.
     #[inline]
     pub const fn of(image: &[u64]) -> KeyHash {
         if image.len() == 1 {
             return KeyHash::word(image[0]);
         }
-        let mut h = PHI64 ^ image.len() as u64;
+        let mut h = 0u64;
         let mut i = 0;
         while i < image.len() {
-            h = (h ^ image[i]).wrapping_mul(PHI64);
+            h = (h ^ image[i]).wrapping_mul(IMAGE_MIX);
             h ^= h >> IMAGE_SHIFT;
             i += 1;
         }
-        KeyHash(h.wrapping_mul(PHI64))
+        KeyHash(h.wrapping_mul(IMAGE_MIX))
     }
 
     /// The home slot in a table of 2^`cap_bits` slots whose rows consumed `at`'s route bits: the `cap_bits` bits just below

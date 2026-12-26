@@ -83,7 +83,7 @@ fn hashing_covers_the_whole_key_tuple() {
     assert_eq!(KeyHash::of(&[1, 2]), KeyHash::of(&[1, 2]));
     assert_ne!(KeyHash::of(&[1, 2]), KeyHash::of(&[2, 1]));
     assert_ne!(KeyHash::of(&[1]), KeyHash::of(&[1, 0]));
-    assert_ne!(KeyHash::of(&[0]), KeyHash::of(&[]));
+    assert_ne!(KeyHash::of(&[1, 0]), KeyHash::of(&[1, 0, 0]));
     let mut seen = std::collections::HashSet::new();
     for k in 0..10_000u64 {
         seen.insert(KeyHash::of(&[k]).home(12, Depth::TOP));

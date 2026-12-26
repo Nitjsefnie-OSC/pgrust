@@ -4,7 +4,7 @@
 //! equality. No caller names a mixing constant or a bit position, so a tuned mix (abi/src/hash.rs, reopen class Tuning)
 //! changes these two files and nothing else. The constants come from abi's; the formula is mirrored here.
 use gravity_abi::breaker::{flag_at, flag_words};
-use gravity_abi::hash::{IMAGE_SHIFT, PHI64, SPLIT_BITS, WORD_FOLD};
+use gravity_abi::hash::{IMAGE_MIX, PHI64, SPLIT_BITS, WORD_FOLD};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{ConvOp, IntBinOp, IntCond, Type, Value};
 
@@ -94,30 +94,22 @@ pub fn emit_key_hash_of(b: &mut FunctionBuilder<'_>, words: &[Value]) -> Value {
     hash_words(b, words)
 }
 
-/// Perf: a loop carries it as a block parameter; the backend rematerializes a 64-bit constant at each use (four
-/// instructions on AArch64).
-pub fn emit_hash_mix(b: &mut FunctionBuilder<'_>) -> Value {
-    k(b, PHI64)
+/// The multiplier of an image of `n` words, for [`emit_key_hash_with`]. Perf: a loop carries it as a block parameter; the
+/// backend rematerializes a 64-bit constant at each use (four instructions on AArch64).
+pub fn emit_hash_mix(b: &mut FunctionBuilder<'_>, n: usize) -> Value {
+    k(b, if n == 1 { PHI64 } else { IMAGE_MIX })
 }
 
 pub fn emit_key_hash_with(b: &mut FunctionBuilder<'_>, words: &[Value], mix: Value) -> Value {
-    if let [w] = words {
-        return word_hash(b, *w, mix);
+    match words {
+        [w] => word_hash(b, *w, mix),
+        _ => image_hash(b, words, mix),
     }
-    let shift = k(b, IMAGE_SHIFT as u64);
-    let n = k(b, words.len() as u64);
-    let h = b.int_bin(IntBinOp::Xor, mix, n);
-    image_hash(b, words, h, mix, shift)
 }
 
 fn hash_words(b: &mut FunctionBuilder<'_>, words: &[Value]) -> Value {
-    let phi = k(b, PHI64);
-    if let [w] = words {
-        return word_hash(b, *w, phi);
-    }
-    let shift = k(b, IMAGE_SHIFT as u64);
-    let h = k(b, PHI64 ^ words.len() as u64);
-    image_hash(b, words, h, phi, shift)
+    let mix = emit_hash_mix(b, words.len());
+    emit_key_hash_with(b, words, mix)
 }
 
 fn word_hash(b: &mut FunctionBuilder<'_>, w: Value, phi: Value) -> Value {
@@ -129,14 +121,20 @@ fn word_hash(b: &mut FunctionBuilder<'_>, w: Value, phi: Value) -> Value {
     b.int_bin(IntBinOp::Mul, x, phi)
 }
 
-fn image_hash(b: &mut FunctionBuilder<'_>, words: &[Value], mut h: Value, phi: Value, shift: Value) -> Value {
-    for &w in words {
+/// `mix` is the shift's count too: the IR takes it modulo 64, which leaves `IMAGE_SHIFT` of `IMAGE_MIX`.
+fn image_hash(b: &mut FunctionBuilder<'_>, words: &[Value], mix: Value) -> Value {
+    let Some((&first, rest)) = words.split_first() else { return k(b, 0) };
+    let round = |b: &mut FunctionBuilder<'_>, x: Value| {
+        let h = b.int_bin(IntBinOp::Mul, x, mix);
+        let s = b.int_bin(IntBinOp::Ushr, h, mix);
+        b.int_bin(IntBinOp::Xor, h, s)
+    };
+    let mut h = round(b, first);
+    for &w in rest {
         let x = b.int_bin(IntBinOp::Xor, h, w);
-        h = b.int_bin(IntBinOp::Mul, x, phi);
-        let s = b.int_bin(IntBinOp::Ushr, h, shift);
-        h = b.int_bin(IntBinOp::Xor, h, s);
+        h = round(b, x);
     }
-    b.int_bin(IntBinOp::Mul, h, phi)
+    b.int_bin(IntBinOp::Mul, h, mix)
 }
 
 /// `(route, full)`: the hash of the image's first `route_words` words (the partition keys) and of the whole image, from one

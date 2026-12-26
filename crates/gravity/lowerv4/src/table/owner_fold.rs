@@ -42,7 +42,7 @@ pub fn emit(pb: &mut ProgramBuilder, f: &Fold) -> Option<Func> {
     let one = b.iconst(Type::I64, 1);
     let zero = b.iconst(Type::I64, 0);
     let rec_c = b.iconst(Type::I64, rec as i64);
-    let mix0 = emit_hash_mix(&mut b);
+    let mix0 = emit_hash_mix(&mut b, nw);
     let words = |b: &mut FunctionBuilder<'_>, p: Value| {
         let mut w = [zero; FOLD_KEYS];
         for (k, v) in w.iter_mut().enumerate().take(nw) {

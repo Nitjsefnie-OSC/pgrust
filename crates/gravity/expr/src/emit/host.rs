@@ -182,6 +182,7 @@ pub fn leaf(call: &Call) -> Option<Leaf> {
     match shim.name {
         "texteq" if varlena::bytes_decide_equality(call.collation) => by_value("gravity_expr::text_eq", text_eq as *const () as usize),
         "textne" if varlena::bytes_decide_equality(call.collation) => by_value("gravity_expr::text_ne", text_ne as *const () as usize),
+        "array_cardinality" => by_value("gravity_expr::array_len", array_len as *const () as usize),
         "numeric_float8" => by_value("gravity_expr::numeric_f8", numeric_f8 as *const () as usize),
         "numeric_int4" => by_value("gravity_expr::numeric_i4", numeric_i4 as *const () as usize),
         "numeric_int8" => by_value("gravity_expr::numeric_i8", numeric_i8 as *const () as usize),
@@ -392,6 +393,26 @@ gravity_abi::host! {
             }
             None => STATUS_NULL as u64,
         }
+    }
+}
+
+gravity_abi::host! {
+    /// `cardinality`'s leaf: an array of one dimension or none, whose length its header holds.
+    /// # Safety — `a` is a non-null array datum; `out` a live word.
+    pub unsafe fn array_len(a: u64, out: u64) -> u64 {
+        // ndim, dataoffset, elemtype, then the first dimension's length
+        let Some(b) = payload(a as *const u8) else { return STATUS_NULL as u64 };
+        let word = |at: usize| b.get(at..at + 4).map(|w| i32::from_ne_bytes([w[0], w[1], w[2], w[3]]));
+        let n = match word(0) {
+            Some(0) => 0,
+            Some(1) => match word(12) {
+                Some(n) => n,
+                None => return STATUS_NULL as u64,
+            },
+            _ => return STATUS_NULL as u64,
+        };
+        *(out as *mut i64) = n as i64;
+        STATUS_OK as u64
     }
 }
 

@@ -30,7 +30,7 @@ gravity_abi::host! {
         let images = T1::img_resolve(images); // D1392 (a): a state's words name its table's
         let d = img_bump(images, need, |bytes| gravity_abi::program::pin(ctx, bytes)); // D3312: the arena's one bump
         if d.is_null() { gravity_kernels::host_abi::pin_refused(need); return -1; } // D1392 (b): named, 53200
-        core::ptr::copy_nonoverlapping(src.as_ptr(), d, src.len());
+        mcx::copy_short(src.as_ptr(), d, src.len());
         if let Some(e) = entry {
             T1::img_note(cache, e, d, src.len());
         }

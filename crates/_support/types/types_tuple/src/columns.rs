@@ -313,7 +313,7 @@ fn present(tuple: &HeapTupleData<'_>, natts: usize) -> u64 {
     }
     let mut word = [0u8; 8];
     // SAFETY: the null bitmap covers `natts` bits.
-    unsafe { core::ptr::copy_nonoverlapping(tuple.bits_ptr(), word.as_mut_ptr(), natts.div_ceil(8)) };
+    unsafe { mcx::copy_short(tuple.bits_ptr(), word.as_mut_ptr(), natts.div_ceil(8)) };
     u64::from_le_bytes(word)
 }
 

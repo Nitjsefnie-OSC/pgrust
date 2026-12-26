@@ -23,6 +23,8 @@ mod external_allocation_guard;
 mod freed;
 mod generation;
 mod memo_map;
+mod short_copy;
+pub use short_copy::copy_short;
 pub mod governor;
 pub mod heap;
 pub mod ladder;

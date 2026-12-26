@@ -113,30 +113,42 @@ fn a_state_handed_from_loop_to_loop_keeps_its_slots() {
     assert!(stored <= 4, "{stored}");
 }
 
-/// Twenty values, more than there are registers, are made in one block for the next one's parameters: one evicted on the way
-/// is stored in its parameter's place, not in one of its own and moved from there.
+/// Thirty-two values, twice the registers, are made in each of two blocks for the parameters of the next one: a value
+/// evicted on the way is stored in its parameter's place, not in one of its own and moved from there.
 #[test]
 fn a_value_made_for_a_phi_is_stored_in_its_slot() {
-    const N: usize = 20;
+    const N: usize = 32;
     let each = |f: &dyn Fn(usize) -> String| (0..N).map(f).collect::<String>();
-    let sum = |x: &str, w: &str| each(&|k| format!("(r{k} (iadd {} {x}{k})) ", if k == 0 { w.into() } else { format!("r{}", k - 1) }));
-    let text = |body: &str| format!("(program (fn f ((p ptr) (q ptr)) (i64) (block entry ((p ptr) (q ptr)) (z (const i64 0)) (one (const i64 1)) (n (const i64 5)) {body})))\n");
+    let sum = |r: &str, x: &str, w: &str| each(&|k| format!("({r}{k} (iadd {} {x}{k})) ", if k == 0 { w.into() } else { format!("{r}{}", k - 1) }));
+    let text = |body: &str| format!("(program (fn f ((p ptr) (q ptr)) (i64) (block entry ((p ptr) (q ptr)) (z (const i64 0)) (one (const i64 1)) (n (const i64 5)) {body}))\n");
     let params = |x: &str| each(&|k| format!(" ({x}{k} i64)"));
     let list = |x: &str| each(&|k| format!(" {x}{k}"));
-    let load = each(&|k| format!("(a{k} (load i64 p {})) ", 8 * k));
+    let load = |x: &str| each(&|k| format!("({x}{k} (load i64 p {})) ", 8 * k));
     let powers = (0..N as u32).map(|k| 3i64.pow(k)).sum::<i64>();
-    let s = text(&format!("(br m)) (block m () {load}(br j{})) (block j ({}) {}(return r{}))", list("a"), params("s"), sum("s", "z"), N - 1));
-    assert_eq!(events(&s, 3, |_| true, powers), 0, "a value is stored, loaded and stored again");
-    // a round's old state is read behind the new one, by an instruction (`r` adds all of `s`) or by the edge (`u1` takes `s0`)
-    let new = each(&|k| format!("(v{k} (iadd s{k} one)) "));
-    let round = |l: &str| format!("{load}(br l z z{})) (block l ((i i64) (w i64){}) {new}{}(i1 (iadd i one)) (br g i1 r{}{l})) (block g ((j i64) (x i64){}) (c (icmp slt j n)) (condbr c (l j x{}) (e))) (block e () (return x))", list("a"), params("s"), sum("s", "w"), N - 1, params("u"), list("u"));
-    events(&text(&round(&list("v"))), 3, |_| true, 5 * powers + N as i64 * 10);
-    let mut a: Vec<i64> = (0..N as u32).map(|k| 3i64.pow(k)).collect();
+    let way = |x: &str| format!("(block m{x} () {}(br j{}))", load(x), list(x));
+    let s = text(&format!("(h (load i64 p 0)) (c (icmp eq h one)) (condbr c (ma) (mb))) {} {} (block j ({}) {}(return r{}))", way("a"), way("b"), params("s"), sum("r", "s", "z"), N - 1));
+    // a parameter that lies in a register takes its value from the frame; there are some forty where no slot is shared
+    let loaded = events(&s, 3, |_| true, powers);
+    assert!(loaded <= 4, "{loaded}");
+    // a round's old state is read behind the new one: by an instruction (`r` adds all of `s`), or by the edge alone (each odd
+    // parameter takes the old value whose place the even one before it has)
+    let make = |x: &str| each(&|k| format!("({x}{k} (iadd s{k} one)) "));
+    let way = |x: &str, first: bool, l: &dyn Fn(usize) -> String| {
+        let r = sum(&format!("r{x}"), "s", "w");
+        let body = if first { make(x) + &r } else { r + &make(x) };
+        format!("(block m{x} () {body}(br g r{x}{}{}))", N - 1, each(l))
+    };
+    let round = |first: bool, l: &dyn Fn(&str, usize) -> String| {
+        text(&format!("{}(br l z z{})) (block l ((i i64) (w i64){}) (i1 (iadd i one)) (o (iand i one)) (c (icmp eq o z)) (condbr c (ma) (mb))) {} {} (block g ((x i64){}) (d (icmp slt i1 n)) (condbr d (l i1 x{}) (e))) (block e () (return x))", load("e"), list("e"), params("s"), way("a", first, &|k| l("a", k)), way("b", first, &|k| l("b", k)), params("u"), list("u")))
+    };
+    events(&round(true, &|x, k| format!(" {x}{k}")), 3, |_| true, 5 * powers + N as i64 * 10);
+    let mut state: Vec<i64> = (0..N as u32).map(|k| 3i64.pow(k)).collect();
     let mut want = 0;
     for _ in 0..5 {
-        want += a.iter().sum::<i64>();
-        a.rotate_right(1);
-        a[0] = a[1] + 1;
+        want += state.iter().sum::<i64>();
+        for k in (0..N).step_by(2) {
+            (state[k], state[k + 1]) = (state[k] + 1, state[k]);
+        }
     }
-    events(&text(&round(&each(&|k| if k == 0 { " v0".into() } else { format!(" s{}", k - 1) }))), 3, |_| true, want);
+    events(&round(false, &|x, k| if k % 2 == 0 { format!(" {x}{k}") } else { format!(" s{}", k - 1) }), 3, |_| true, want);
 }

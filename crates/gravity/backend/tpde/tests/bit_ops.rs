@@ -75,6 +75,29 @@ fn two_choices_by_one_flag_test_it_once() {
 }
 
 #[test]
+fn a_shift_read_through_masks_alone_is_a_rotation() {
+    let x = 0x8123_4567_89ab_cdefu64 as i64;
+    let has = std::is_x86_feature_detected!("bmi2");
+    // `x` stays in use, so the shift needs a register of its own; `rorx r64, r/m64, imm8`
+    let rotations = |code: &[u8]| code.windows(4).filter(|w| w[0] == 0xc4 && w[2] == 0xfb && w[3] == 0xf0).count();
+    let shift = |k: u32, m: i64, rest: &str| {
+        run(&format!("(x (load i64 p 0)) (k (const i64 {k})) (y (ushr x k)) (m (const i64 {m})) (a (iand y m)) (o (const i64 1)) (b (iand y o)) {rest}"), &[x])
+    };
+    let sum = "(s (iadd a b)) (r (iadd s x)) (return r)";
+    for (k, m, rotates) in [(1, 0xff, true), (40, 0xff_ffff, true), (40, 0x1ff_ffff, false), (63, 1, true), (63, 3, false), (32, -8, false)] {
+        let y = (x as u64 >> k) as i64;
+        let (got, code) = shift(k, m, sum);
+        assert_eq!(got, (y & m) + (y & 1) + x, "{k} {m:#x}");
+        assert_eq!(rotations(&code), (has && rotates) as usize, "{k} {m:#x}: {code:x?}");
+    }
+    // a use that reads the whole word keeps the shift
+    let (got, code) = shift(8, 0xff, "(s (iadd a b)) (t (iadd s y)) (r (iadd t x)) (return r)");
+    let y = (x as u64 >> 8) as i64;
+    assert_eq!(got, (y & 0xff) + (y & 1) + y + x);
+    assert_eq!(rotations(&code), 0, "{code:x?}");
+}
+
+#[test]
 fn a_flag_kept_as_a_value_still_stands_for_the_choice_behind_it() {
     for x in [6i64, 7] {
         let (got, code) = run("(x (load i64 p 0)) (z (const i64 0)) (a (load i64 p 8)) (b (load i64 p 16)) (one (const i64 1)) (y (iand x one)) (c (icmp eq y z)) (w (zext i64 c)) (d (icmp ne y z)) (v (select d b a)) (s (iadd v w)) (r (iadd s y)) (return r)", &[x, 10, 20]);

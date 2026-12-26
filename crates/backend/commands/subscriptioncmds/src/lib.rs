@@ -28,7 +28,7 @@ use types_nodes::parsenodes::{
     AlterSubscriptionStmt, AlterSubscriptionType, CreateSubscriptionStmt, DefElem,
     DropSubscriptionStmt, ObjectType,
 };
-use types_nodes::NodeList;
+use types_nodes::{Node, NodeList};
 use types_rel::{AccessExclusiveLock, NoLock, Relation, RowExclusiveLock};
 use types_tuple::{HeapTupleData, NameData, TupleDescData};
 
@@ -1542,6 +1542,7 @@ fn ReportSlotConnectionError(
     .into())
 }
 
+/// The caller holds AccessExclusiveLock on the subscription.
 fn AlterSubscriptionOwner_internal<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
@@ -1554,10 +1555,7 @@ fn AlterSubscriptionOwner_internal<'mcx>(
     let passwordrequired =
         getattr(td, tup.as_tuple(), Anum_pg_subscription_subpasswordrequired).0.as_bool();
 
-    if subowner == new_owner_id {
-        return Ok(());
-    }
-
+    // Before the early return: nobody but the owner may get as far as holding the lock.
     if !aclchk::object_ownercheck(SubscriptionRelationId, subid, miscinit::GetUserId())? {
         // SAFETY: a name attr datum addresses NAMEDATALEN in-tuple bytes.
         let name = unsafe {
@@ -1568,6 +1566,10 @@ fn AlterSubscriptionOwner_internal<'mcx>(
         };
         let name_str = core::str::from_utf8(name.name_str()).expect("subname is UTF-8");
         aclchk::aclcheck_error(ACLCHECK_NOT_OWNER, ObjectType::OBJECT_SUBSCRIPTION, name_str)?;
+    }
+
+    if subowner == new_owner_id {
+        return Ok(());
     }
 
     if !passwordrequired && !superuser::superuser()? {
@@ -1617,36 +1619,22 @@ fn AlterSubscriptionOwner_internal<'mcx>(
 
 pub fn AlterSubscriptionOwner<'mcx>(
     mcx: Mcx<'mcx>,
-    name: &str,
+    object: Node<'mcx>,
     new_owner_id: Oid,
 ) -> PgResult<ObjectAddress> {
-    let db = init_small::globals::MyDatabaseId();
-    let rel = table::table_open(mcx, SubscriptionRelationId, RowExclusiveLock)?;
-
-    let Some(tup) = SearchSysCacheCopy(
+    // Locked before its row is read, as every other command does: else two of them can deadlock.
+    let (address, _) = catalog_objectaddress::get_object_address(
         mcx,
-        SUBSCRIPTIONNAME,
-        SysCacheKey::Value(Datum::from_oid(db)),
-        SysCacheKey::Str(name),
-        SysCacheKey::UNUSED,
-        SysCacheKey::UNUSED,
-    )?
-    else {
-        return Err(err(
-            format!("subscription \"{name}\" does not exist"),
-            ERRCODE_UNDEFINED_OBJECT,
-        ));
-    };
-
-    let subid = getattr(rel.descr(), tup.as_tuple(), Anum_pg_subscription_oid).0.as_oid();
-
-    AlterSubscriptionOwner_internal(mcx, &rel, &tup, new_owner_id)?;
-
-    rel.close(RowExclusiveLock)?;
-
-    Ok(ObjectAddress::set(SubscriptionRelationId, subid))
+        ObjectType::OBJECT_SUBSCRIPTION,
+        object,
+        AccessExclusiveLock,
+        false,
+    )?;
+    AlterSubscriptionOwner_oid(mcx, address.objectId, new_owner_id)?;
+    Ok(address)
 }
 
+/// The caller holds AccessExclusiveLock on the subscription.
 pub fn AlterSubscriptionOwner_oid<'mcx>(
     mcx: Mcx<'mcx>,
     subid: Oid,
@@ -1663,10 +1651,7 @@ pub fn AlterSubscriptionOwner_oid<'mcx>(
         SysCacheKey::UNUSED,
     )?
     else {
-        return Err(err(
-            format!("subscription with OID {subid} does not exist"),
-            ERRCODE_UNDEFINED_OBJECT,
-        ));
+        return Err(PgError::error(format!("cache lookup failed for subscription {subid}")).into());
     };
 
     AlterSubscriptionOwner_internal(mcx, &rel, &tup, new_owner_id)?;

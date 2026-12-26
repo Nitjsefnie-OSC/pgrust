@@ -37,6 +37,7 @@ heaptuple = { path = "../../access/common/heaptuple" }
 genam = { path = "../../access/index/genam" }
 catalog = { path = "../../catalog/catalog" }
 catalog_indexing = { path = "../../catalog/catalog_indexing" }
+catalog_objectaddress = { path = "../../catalog/objectaddress" }
 pg_depend = { path = "../../catalog/pg_depend" }
 pg_shdepend = { path = "../../catalog/pg_shdepend" }
 pg_subscription = { path = "../../catalog/pg_subscription" }

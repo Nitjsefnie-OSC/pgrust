@@ -776,12 +776,8 @@ pub fn ExecAlterOwnerStmt<'mcx>(mcx: Mcx<'mcx>, stmt: &AlterOwnerStmt<'mcx>) -> 
             commands_publicationcmds::AlterPublicationOwner(mcx, name, newowner)
         }
         ObjectType::OBJECT_SUBSCRIPTION => {
-            let name = stmt
-                .object
-                .and_then(|o| o.as_string())
-                .expect("ALTER SUBSCRIPTION OWNER object is a String")
-                .sval;
-            subscriptioncmds::AlterSubscriptionOwner(mcx, name, newowner)
+            let object = stmt.object.expect("ALTER SUBSCRIPTION OWNER has an object");
+            subscriptioncmds::AlterSubscriptionOwner(mcx, object, newowner)
         }
         ObjectType::OBJECT_SCHEMA => {
             let name = stmt

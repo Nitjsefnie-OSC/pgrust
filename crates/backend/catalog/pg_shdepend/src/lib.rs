@@ -1021,16 +1021,18 @@ fn getObjectDescription<'mcx>(
 
 /// Locks a tablespace ahead of its catalog tuple's update, the order of DROP TABLESPACE; false, with the lock given
 /// back, when the dependency `tup` is gone by then.
-fn lock_tablespace_and_recheck<'mcx>(
+fn lock_shared_object_and_recheck<'mcx>(
     mcx: Mcx<'mcx>,
     scan: &mut genam::SysScanDescData<'mcx>,
     tup: &HeapTupleData<'_>,
+    classid: Oid,
     objid: Oid,
+    lockmode: LOCKMODE,
 ) -> PgResult<bool> {
-    lmgr::LockSharedObject(TABLE_SPACE_RELATION_ID, objid, 0, AccessShareLock)?;
+    lmgr::LockSharedObject(classid, objid, 0, lockmode)?;
     let live = genam::systable_recheck_tuple(mcx, scan, tup)?;
     if !live {
-        lmgr::UnlockSharedObject(TABLE_SPACE_RELATION_ID, objid, 0, AccessShareLock)?;
+        lmgr::UnlockSharedObject(classid, objid, 0, lockmode)?;
     }
     Ok(live)
 }
@@ -1110,7 +1112,14 @@ pub fn shdepDropOwned<'mcx>(
                     && deleteobjs.contains(&(form.classid, form.objid, 0)) => {}
                 b'a' if form.classid != catalog::AuthMemRelationId => {
                     if form.classid == TABLE_SPACE_RELATION_ID
-                        && !lock_tablespace_and_recheck(mcx, &mut scan, tup, form.objid)?
+                        && !lock_shared_object_and_recheck(
+                            mcx,
+                            &mut scan,
+                            tup,
+                            form.classid,
+                            form.objid,
+                            AccessShareLock,
+                        )?
                     {
                         continue;
                     }
@@ -1219,9 +1228,19 @@ pub fn shdepReassignOwned<'mcx>(mcx: Mcx<'mcx>, roleids: &[Oid], newrole: Oid, c
                     ));
                 }
                 b'o' => {
-                    if form.classid != TABLE_SPACE_RELATION_ID
-                        || lock_tablespace_and_recheck(mcx, &mut scan, tup, form.objid)?
-                    {
+                    let lockmode = match form.classid {
+                        TABLE_SPACE_RELATION_ID => Some(AccessShareLock),
+                        // Every other command locks the subscription before it changes its row.
+                        catalog::SubscriptionRelationId => Some(AccessExclusiveLock),
+                        _ => None,
+                    };
+                    let live = match lockmode {
+                        Some(mode) => {
+                            lock_shared_object_and_recheck(mcx, &mut scan, tup, form.classid, form.objid, mode)?
+                        }
+                        None => true,
+                    };
+                    if live {
                         shdepReassignOwned_Owner(mcx, &form, newrole)?
                     }
                 }

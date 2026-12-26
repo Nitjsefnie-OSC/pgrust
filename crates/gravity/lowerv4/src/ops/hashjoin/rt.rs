@@ -58,6 +58,10 @@ impl Merge for BuildMerge {
         crate::ops::hashjoin::build_part::merge(leader, part, plan, partials)
     }
 
+    fn copied_blocks(&self, leader: Region, part: u32, plan: PartitionPlan, partials: &[Partial<'_>], give: &mut dyn FnMut(*const u8, usize)) {
+        crate::ops::hashjoin::raw::copied_blocks(leader, part, plan, partials, give)
+    }
+
     fn room_for(&self, _leader: &[u8], _partial: Partial<'_>) -> bool {
         true
     }

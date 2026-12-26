@@ -91,7 +91,16 @@ mod tests {
             let (d, len, sink) = (lead.as_mut_ptr() as *mut u8, 65536, &mut NoRows);
             let plan = PartitionPlan { pbits: 3, groups: (a.len() + b.len()) as u64, record: 16 };
             BUILD_MERGE.prepare_partitions_in(&mut State::new(core::slice::from_raw_parts_mut(d, len), SinkRef::of(sink)), plan, &partials).unwrap();
-            (0..8).for_each(|p| BUILD_MERGE.merge_partition(Region { ptr: d, len }, p, plan, &partials).unwrap());
+            // what a job says it has copied is overwritten before the next one runs
+            let mut gone = 0;
+            (0..8).for_each(|p| {
+                BUILD_MERGE.merge_partition(Region { ptr: d, len }, p, plan, &partials).unwrap();
+                BUILD_MERGE.copied_blocks(Region { ptr: d, len }, p, plan, &partials, &mut |at, n| {
+                    gone += n;
+                    core::ptr::write_bytes(at as *mut u8, 0xA5, n);
+                });
+            });
+            assert_eq!(gone, 16 * (a.len() + b.len()));
             BUILD_MERGE.finish(&mut State::new(core::slice::from_raw_parts_mut(d, len), SinkRef::of(sink))).unwrap();
             let (form, lo, dir) = (rd::<u8>(d, FORM), rd::<i64>(d, LO), rd::<u64>(d, DIR) as usize);
             let rec = |i1: u64| d.add(HDR + 16 * (i1 as usize - 1));

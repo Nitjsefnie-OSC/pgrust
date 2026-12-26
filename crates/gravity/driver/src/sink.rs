@@ -279,6 +279,11 @@ pub trait Merge: Sync {
         Err(crate::Error::Unsupported(gravity_abi::status::UNSUPPORTED_SCRATCH))
     }
 
+    /// `merge_partition` of `part` has copied its records into the leader and nothing reads them in `partials` again, whatever
+    /// becomes of the other partitions: `give` gets the memory they alone lie in. Nothing for a merge whose phase 2 may be
+    /// refused into a second fold of the partials.
+    fn copied_blocks(&self, _leader: Region, _part: u32, _plan: PartitionPlan, _partials: &[Partial<'_>], _give: &mut dyn FnMut(*const u8, usize)) {}
+
     /// The bound a worker's partial proves after a claim (the zone walk, §1.10 increment 3 step 5): no row or group with a key past it can still be among the statement's answer. `None` for breakers without one.
     fn bound(&self, _partial: Partial<'_>) -> Option<i64> {
         None

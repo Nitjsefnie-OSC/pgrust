@@ -162,6 +162,7 @@ impl Open<'_> {
         let n = self.partials(&mut partials[..self.width.min(SLOTS as u16) as usize]);
         let (ptr, len) = self.leader.get();
         let leader = crate::sink::Region { ptr, len };
+        let gives = plan.groups.saturating_mul(plan.record as u64) >= FOLD_GIVES_MIN as u64;
         // a pool may size a claim past the partition count: a job never touches a slice past the table
         // C9: a pool job runs outside a kernel call: the statement's byte is lent to it, and a tick per partition reads it
         raw::lend_cancel(self.exec.node().ctx(), || -> Result<()> {
@@ -172,6 +173,9 @@ impl Open<'_> {
                     let h = raw::head_words(leader);
                     self.exec.node().counters.p2_fail.set([part, h[0], (h[3] & 0xff) as u32, h[1]]);
                     return Err(e);
+                }
+                if gives {
+                    merge.copied_blocks(leader, part, plan, &partials[..n], &mut |p, n| crate::mem::region::give_pages_inside(p, n));
                 }
             }
             Ok(())
@@ -606,8 +610,9 @@ fn fire_small_open(partials: &[Partial<'_>]) {
     }
 }
 
-/// The least record bytes an owner phase gives back partition by partition (`Merge::folded_blocks`): a call to the kernel a
-/// 32 KiB block, which a small fold's memory is not worth.
+/// The least record bytes an owner phase gives back partition by partition (`Merge::folded_blocks`), as a phase 2 does that
+/// copies its partials' records (`Merge::copied_blocks`): a call to the kernel a block (32 KiB in a fold), which a small
+/// one's memory is not worth.
 pub(crate) const FOLD_GIVES_MIN: usize = 32 << 20;
 
 /// Whether an opened owner's runs take `held` bytes of records whatever their groups are: the runs form alone, its records

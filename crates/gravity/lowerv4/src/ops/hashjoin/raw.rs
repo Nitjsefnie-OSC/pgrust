@@ -608,6 +608,31 @@ pub(crate) fn merge_part(leader: Region, part: u32, plan: PartitionPlan, partial
     Ok(())
 }
 
+/// The records and images `merge_part` copied for partition `part`, in the workers' regions, which hold them a second time
+/// until the pipeline's end otherwise. A compact build copies none, and its phase 2 may be refused into the serial fold.
+pub(crate) fn copied_blocks(leader: Region, part: u32, plan: PartitionPlan, partials: &[Partial<'_>], give: &mut dyn FnMut(*const u8, usize)) {
+    // SAFETY: as `merge_part`, which ran for `part`; the headers lie before every record and are only read.
+    unsafe {
+        let t = Rt::of(leader.ptr, leader.len);
+        if t.compact {
+            return;
+        }
+        let (lo, hi) = (t.n * part as usize >> plan.pbits, t.n * (part as usize + 1) >> plan.pbits);
+        let mut base = t.n - live(partials).map(|s| rd::<u64>(s, N) as usize).sum::<usize>();
+        for s in live(partials) {
+            let ns = rd::<u64>(s, N) as usize;
+            let (a, b) = (lo.max(base), hi.min(base + ns));
+            if a < b {
+                give(s.add(t.base + (a - base) * t.rec), (b - a) * t.rec);
+            }
+            if (lo..hi).contains(&base) {
+                give(s.add(rd::<u64>(s, TOP) as usize), tail(s));
+            }
+            base += ns;
+        }
+    }
+}
+
 /// D276's reading of a finished build (a `RegionFn`, HOSTS' BuildSideLive): one item `(0, N, FORM)`, or `None` for a region
 /// that is not a laid-out build. A zeroed header (phase 0, kind 0, N 0) is a build no row opened: the runner's unclaimed
 /// open maps it zeroed after the merge's finish, so it reads as the empty build the probe finds there (FORM 0, EMPTY).

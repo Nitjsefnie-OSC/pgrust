@@ -1102,6 +1102,9 @@ impl<'s> FnView<'s> {
                         continue;
                     }
                     seen[b] = epoch;
+                    if b == x {
+                        break;
+                    }
                     stack.extend_copy(&self.blocks[b].succs);
                 }
                 // `p` read in the region, `X` itself included, or in `X` after
@@ -1207,53 +1210,58 @@ impl<'s> FnView<'s> {
             }
         }
         let mut live = filled_in(m, 0u64, nb * w);
-        let mut changed = true;
-        while changed {
-            changed = false;
+        // a block again only after a successor's set changed: the rounds at which each was last computed and last changed
+        let (mut done, mut grew) = (filled_in(m, 0u32, nb), filled_in(m, 1u32, nb));
+        let mut row = filled_in(m, 0u64, w);
+        let mut now = 1u32;
+        loop {
+            let before = now;
             for b in (0..nb).rev() {
-                for k in 0..w {
-                    let out = self.blocks[b].succs.iter().fold(reads[b * w + k], |x, &s| x | live[s as usize * w + k]);
-                    let into = out & !writes[b * w + k];
-                    changed |= into != live[b * w + k];
-                    live[b * w + k] = into;
+                if done[b] != 0 && self.blocks[b].succs.iter().all(|&s| grew[s as usize] <= done[b]) {
+                    continue;
                 }
+                done[b] = now;
+                row.copy_from_slice(&reads[b * w..(b + 1) * w]);
+                for &s in &self.blocks[b].succs {
+                    row.iter_mut().zip(&live[s as usize * w..(s as usize + 1) * w]).for_each(|(x, l)| *x |= l);
+                }
+                row.iter_mut().zip(&writes[b * w..(b + 1) * w]).for_each(|(x, d)| *x &= !d);
+                let into = &mut live[b * w..(b + 1) * w];
+                if *into != row[..] {
+                    into.copy_from_slice(&row);
+                    now += 1;
+                    grew[b] = now;
+                }
+            }
+            if now == before {
+                break;
             }
         }
+        // `clash[p]`: what may not be in `p`'s web, noted with the phi that is written; so two webs are asked both ways
         let mut clash = filled_in(m, 0u64, n * w);
-        let ones = |row: &[u64], f: &mut dyn FnMut(u32)| {
-            for (k, &x) in row.iter().enumerate() {
-                let mut x = x;
-                while x != 0 {
-                    f(k as u32 * 64 + x.trailing_zeros());
-                    x &= x - 1;
-                }
-            }
-        };
+        let mut froms: PgVec<u32> = PgVec::new_in(m);
         for b in 0..nb {
-            let written = &writes[b * w..(b + 1) * w];
-            if written.iter().all(|&x| x == 0) {
-                continue;
+            let phis = &self.blocks[b].phis;
+            for p in phis {
+                if let Some(i) = at(p.0) {
+                    let row = &mut clash[i as usize * w..(i as usize + 1) * w];
+                    row.iter_mut().zip(&writes[b * w..]).zip(&live[b * w..]).for_each(|((x, d), l)| *x |= d | l);
+                }
             }
-            ones(written, &mut |p| {
-                for k in 0..w {
-                    clash[p as usize * w + k] |= written[k] | live[b * w + k];
+            let Some(first) = phis.iter().find_map(|p| self.phis[p.index()].as_ref()).filter(|_| phis.len() > 1) else { continue };
+            for (e, &(pred, _)) in first.incoming.iter().enumerate() {
+                // another phi's value on the same edge must still be there when `to` has been written
+                froms.clear();
+                for p in phis {
+                    let edges = self.phis[p.index()].as_ref().map_or(&[][..], |phi| &phi.incoming[..]);
+                    let v = edges.get(e).filter(|x| x.0 == pred).or_else(|| edges.iter().find(|x| x.0 == pred));
+                    froms.push_in(v.and_then(|v| at(v.1.0)).unwrap_or(NONE));
                 }
-            });
-            ones(&live[b * w..(b + 1) * w], &mut |q| {
-                for k in 0..w {
-                    clash[q as usize * w + k] |= written[k];
-                }
-            });
-            for p in &self.blocks[b].phis {
-                let Some(to) = at(p.0) else { continue };
-                for &(pred, v) in self.phis[p.index()].iter().flat_map(|phi| &phi.incoming) {
-                    for q in self.blocks[b].phis.iter().filter(|q| *q != p) {
-                        // `q`'s value on the same edge must still be there when `p` has been written
-                        let Some(&(_, u)) = self.phis[q.index()].iter().flat_map(|phi| &phi.incoming).find(|e| e.0 == pred) else { continue };
-                        if let Some(from) = at(u.0).filter(|_| rep(u.0) != rep(v.0)) {
-                            set(&mut clash[to as usize * w..(to as usize + 1) * w], from);
-                            set(&mut clash[from as usize * w..(from as usize + 1) * w], to);
-                        }
+                for (k, p) in phis.iter().enumerate() {
+                    let Some(to) = at(p.0) else { continue };
+                    let row = &mut clash[to as usize * w..(to as usize + 1) * w];
+                    for &from in froms.iter().filter(|&&f| f != NONE && f != froms[k]) {
+                        set(row, from);
                     }
                 }
             }
@@ -1268,7 +1276,8 @@ impl<'s> FnView<'s> {
         edges.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
         for &(_, from, to) in &edges {
             let (a, b) = (find_rep(&mut root, from as usize), find_rep(&mut root, to as usize));
-            if a == b || (0..w).any(|k| members[a * w + k] & clash[b * w + k] != 0) {
+            let apart = |a: usize, b: usize| members[a * w..(a + 1) * w].iter().zip(&clash[b * w..(b + 1) * w]).fold(0, |x, (m, c)| x | m & c) == 0;
+            if a == b || !apart(a, b) || !apart(b, a) {
                 continue;
             }
             root[b] = a as u32;
@@ -1281,8 +1290,9 @@ impl<'s> FnView<'s> {
         let mut slot = filled_in(m, NONE, self.phis.len());
         for i in 0..n {
             let r = find_rep(&mut root, i);
-            if members[r * w..(r + 1) * w].iter().map(|x| x.count_ones()).sum::<u32>() > 1 {
+            if r != i {
                 slot[names[i] as usize] = r as u32;
+                slot[names[r] as usize] = r as u32;
             }
         }
         self.phi_slot = slot;
@@ -1900,39 +1910,39 @@ impl<'s> FnView<'s> {
     /// Skip pure instructions whose result nothing uses: the lowerer builds
     /// constants and conversions it then folds away (a Datum constant
     /// truncated to its width, a null flag OR'd with `false`), and TPDE
-    /// would materialize each of them. Iterates to a fixpoint so an operand
-    /// that only fed a dead instruction goes too.
+    /// would materialize each of them. Backwards, so an operand that only
+    /// fed a dead instruction goes in the same walk; once more while one
+    /// did whose definition may stand behind its use.
     fn eliminate_dead(&mut self, func: &Function) {
-        loop {
-            let uses = self.uses_snapshot();
-            let mut dead = PgVec::new_in(self.mcx);
-            for (ii, vi) in self.insts.iter().enumerate() {
-                if self.fused[ii] {
-                    continue;
-                }
-                let VInst::Op { block, idx } = *vi else { continue };
+        let mut uses = self.uses_snapshot();
+        let mut again = true;
+        while again {
+            again = false;
+            for ii in (0..self.insts.len()).rev() {
                 let r = self.results[ii];
-                if r == u32::MAX || uses[r as usize] != 0 {
+                if r == u32::MAX || uses[r as usize] != 0 || self.fused[ii] {
                     continue;
                 }
+                let VInst::Op { block, idx } = self.insts[ii] else { continue };
                 let pure = matches!(
                     func.blocks[block as usize].insts[idx as usize].op,
                     Op::Const { .. } | Op::IntBin { .. } | Op::IntOvf { .. } | Op::IntUn { .. } | Op::Icmp { .. } | Op::FloatBin { .. } | Op::FloatUn { .. } | Op::Fcmp { .. } | Op::Conv { .. } | Op::Select { .. } | Op::Load { .. } | Op::LoadZext { .. } | Op::StackAddr { .. } | Op::PtrAdd { .. } | Op::Crc32c { .. } | Op::AddHi { .. }
                         | Op::VecLoad { .. } | Op::VecBin { .. } | Op::VecShift { .. } | Op::VecCmp { .. } | Op::VecSelect { .. } | Op::VecReduceAdd { .. } | Op::VecMovmask { .. } | Op::VecSplat { .. } | Op::VecExtract { .. } | Op::VecInsert { .. } | Op::VecWiden { .. } | Op::VecNarrow { .. }
                 );
-                if pure {
-                    dead.push_hot(ii as u32);
+                if !pure {
+                    continue;
                 }
-            }
-            self.uses = uses;
-            if dead.is_empty() {
-                return;
-            }
-            for ii in dead {
-                self.fused[ii as usize] = true;
-                self.clear_operands(ii);
+                for k in self.ops_begin[ii]..self.ops_end[ii] {
+                    let v = self.operands[k as usize] as usize;
+                    let n = &mut uses[self.rename.get(v).map_or(v, |r| *r as usize)];
+                    *n -= 1;
+                    again |= *n == 0;
+                }
+                self.fused[ii] = true;
+                self.clear_operands(ii as u32);
             }
         }
+        self.uses = uses;
     }
 
     /// Fuse `Icmp`/`Fcmp` (and a small constant right operand) into the
@@ -3621,30 +3631,33 @@ impl<'s> FnView<'s> {
                 _ => 1.0 / n.max(1) as f32,
             }
         };
-        for _ in 0..8 {
-            let mut changed = false;
-            for b in 0..nb {
-                let Some(li) = innermost[b] else { continue };
-                let h = bodies[li].0;
-                let mut sum = 0.0f32;
-                for &pi in &self.preds[b] {
-                    let pi = pi as usize;
-                    for (ei, e) in func.blocks[pi].term.edges().enumerate() {
-                        if e.target.index() != b {
-                            continue;
-                        }
-                        // The header counts its entries (the back edges are
-                        // the loop's own), a body block its in-range
-                        // predecessors (a nested loop's exit carries 1/100
-                        // of its scaled frequency: the outer's again).
-                        let counts = if b == h { !in_range(li, pi) } else { in_range(li, pi) };
-                        if counts {
-                            sum += freq[pi] * weight(pi, ei, b);
-                        }
+        // Per block in a loop the edges that count and their weights, found once: the rounds below only add them up. The
+        // header counts its entries (the back edges are the loop's own), a body block its in-range predecessors (a nested
+        // loop's exit carries 1/100 of its scaled frequency: the outer's again).
+        let mut flows: PgVec<(u32, f32)> = PgVec::new_in(m);
+        let mut looped: PgVec<(u32, f32, u32)> = PgVec::new_in(m);
+        for b in 0..nb {
+            let Some(li) = innermost[b] else { continue };
+            let header = b == bodies[li].0;
+            for &pi in &self.preds[b] {
+                if header == in_range(li, pi as usize) {
+                    continue;
+                }
+                for (ei, e) in func.blocks[pi as usize].term.edges().enumerate() {
+                    if e.target.index() == b {
+                        flows.push_hot((pi, weight(pi as usize, ei, b)));
                     }
                 }
-                let f = if b == h { sum * 100.0 } else { sum };
-                let f = f.max(0.001);
+            }
+            looped.push_hot((b as u32, if header { 100.0 } else { 1.0 }, flows.len() as u32));
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            let mut lo = 0;
+            for &(b, times, hi) in &looped {
+                let sum = flows[lo..hi as usize].iter().fold(0.0f32, |sum, &(pi, w)| sum + freq[pi as usize] * w);
+                lo = hi as usize;
+                let (b, f) = (b as usize, (sum * times).max(0.001));
                 if (f - freq[b]).abs() > freq[b] * 1e-3 {
                     freq[b] = f;
                     changed = true;

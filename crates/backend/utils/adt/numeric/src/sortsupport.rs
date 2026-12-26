@@ -49,6 +49,60 @@ pub fn numeric_fast_cmp(x: &[u8], y: &[u8]) -> i32 {
     crate::cmp_numerics(aligned(x, &mut bx), aligned(y, &mut by))
 }
 
+/// The abbreviated key of a numeric's payload without the state that asks whether such keys pay.
+pub fn abbrev_word(payload: &[u8]) -> u64 {
+    abbrev(payload).0
+}
+
+// The key, and whether the value is a special.
+fn abbrev(payload: &[u8]) -> (u64, bool) {
+    let mut buf = MaybeUninit::uninit();
+    let value = aligned(payload, &mut buf);
+    let result = if !value.is_special() {
+        convert_var(value.view())
+    } else if value.is_pinf() {
+        NUMERIC_ABBREV_PINF
+    } else if value.is_ninf() {
+        NUMERIC_ABBREV_NINF
+    } else {
+        NUMERIC_ABBREV_NAN
+    };
+    (result as u64, value.is_special())
+}
+
+// numeric_abbrev_convert_var, NUMERIC_ABBREV_BITS == 64:
+// 0 + 7-bit excess-44 word weight + 4 x 14-bit digit words, negated
+// relative to the original so NaN (i64::MIN) sorts highest.
+fn convert_var(var: VarView<'_>) -> i64 {
+    let ndigits = var.ndigits;
+    let weight = var.weight;
+    let mut result: i64;
+
+    if ndigits == 0 || weight < -44 {
+        result = 0;
+    } else if weight > 83 {
+        result = i64::MAX;
+    } else {
+        result = ((weight + 44) as i64) << 56;
+        let d = var.digits;
+        if ndigits >= 4 {
+            result |= d[3] as i64;
+        }
+        if ndigits >= 3 {
+            result |= (d[2] as i64) << 14;
+        }
+        if ndigits >= 2 {
+            result |= (d[1] as i64) << 28;
+        }
+        result |= (d[0] as i64) << 42;
+    }
+
+    if var.sign == NUMERIC_POS {
+        result = -result;
+    }
+    result
+}
+
 pub struct NumericAbbrevState {
     input_count: i64,
     estimating: bool,
@@ -68,59 +122,11 @@ impl NumericAbbrevState {
     /// word. Specials never feed the cardinality estimator (C parity).
     pub fn convert(&mut self, payload: &[u8]) -> u64 {
         self.input_count += 1;
-        let mut buf = MaybeUninit::uninit();
-        let value = aligned(payload, &mut buf);
-        let result = if value.is_special() {
-            if value.is_pinf() {
-                NUMERIC_ABBREV_PINF
-            } else if value.is_ninf() {
-                NUMERIC_ABBREV_NINF
-            } else {
-                NUMERIC_ABBREV_NAN
-            }
-        } else {
-            self.convert_var(value.view())
-        };
-        result as u64
-    }
-
-    // numeric_abbrev_convert_var, NUMERIC_ABBREV_BITS == 64:
-    // 0 + 7-bit excess-44 word weight + 4 x 14-bit digit words, negated
-    // relative to the original so NaN (i64::MIN) sorts highest.
-    fn convert_var(&mut self, var: VarView<'_>) -> i64 {
-        let ndigits = var.ndigits;
-        let weight = var.weight;
-        let mut result: i64;
-
-        if ndigits == 0 || weight < -44 {
-            result = 0;
-        } else if weight > 83 {
-            result = i64::MAX;
-        } else {
-            result = ((weight + 44) as i64) << 56;
-            let d = var.digits;
-            if ndigits >= 4 {
-                result |= d[3] as i64;
-            }
-            if ndigits >= 3 {
-                result |= (d[2] as i64) << 14;
-            }
-            if ndigits >= 2 {
-                result |= (d[1] as i64) << 28;
-            }
-            result |= (d[0] as i64) << 42;
+        let (word, special) = abbrev(payload);
+        if self.estimating && !special {
+            self.abbr_card.add(hashfn::hash_bytes_uint32(word as u32 ^ (word >> 32) as u32));
         }
-
-        if var.sign == NUMERIC_POS {
-            result = -result;
-        }
-
-        if self.estimating {
-            let tmp = (result as u32) ^ ((result as u64 >> 32) as u32);
-            self.abbr_card.add(hashfn::hash_bytes_uint32(tmp));
-        }
-
-        result
+        word
     }
 
     /// `numeric_abbrev_abort`: commit once past 100k distinct abbrevs, abort

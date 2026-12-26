@@ -49,3 +49,12 @@ fn a_stable_an_owner_param_or_a_top_level_store_gets_none_from_it() {
     assert_eq!(volatile_protos("regress-full/lock-001.plan"), (0, 0), "a top-level VOLATILE store");
     assert_eq!(volatile_protos("regress-full/rangefuncs-046.plan").1, 0, "an IMMUTABLE store reading the grand-owner's parameter");
 }
+
+/// A builtin set function that is not VOLATILE, called again for each owner row (srf-025 and join-054: LATERAL unnest /
+/// generate_series), marks no pull exact: CREATE TABLE AS over one filled its table one pull a row.
+#[test]
+fn a_builtin_store_reading_its_owners_parameter_is_not_volatile() {
+    for rel in ["srf-025.plan", "regress-full/join-054.plan"] {
+        assert_eq!(volatile_protos(rel), (0, 0), "{rel}");
+    }
+}

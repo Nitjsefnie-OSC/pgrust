@@ -263,9 +263,10 @@ impl<'g> StoreRead<'g> {
         let w = core::array::from_fn(|i| px.frame_word(WordKey::Open { face: Face::Srf, k: rt.k, j: crate::frame::px::key_j(rt.j), i: WORDS * rt.member + i as u8 }) as i32 * 8);
         let hosts = [host::store_batch as *const () as usize, host::store_rewind as *const () as usize, host::store_param as *const () as usize];
         // D439 (V4R-518, D1873): a re-opened store's calls run again in PG's executor state at an open after its owner
-        // changed a parameter (a VOLATILE member or argument expr.volatile never sees): a pull (a cursor's FETCH n,
-        // Execute's max_rows, a PL FOR loop) asks for the rows it still owes, so no owner row PG never pulls fills it
-        if !pars.is_empty() {
+        // changed a parameter: where one is VOLATILE (a member or argument expr.volatile never sees) or user code (D2044), a
+        // pull (a cursor's FETCH n, Execute's max_rows, a PL FOR loop) asks for the rows it still owes, so no owner row PG
+        // never pulls fills it. Any other fill ahead shows nowhere, and the mark has a table fill (D866) pull row by row
+        if !pars.is_empty() && store_calls.iter().any(|&n| crate::effects::visible::calls(px.gx, n) || crate::effects::user_fn(px.gx, n)) {
             px.declare_proto(Proto::new(ProtoKind::Volatile, rt.k as u16));
         }
         StoreRead { node: rt.node, cols, width: rt.types.len(), natts, need, max, w, hosts, pars, seen, win: Once::new(None) }

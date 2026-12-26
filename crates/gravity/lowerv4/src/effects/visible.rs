@@ -257,7 +257,7 @@ pub fn order_shown(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// Whether expression `n` makes a VOLATILE call: the union of the VOLATILE readings (T2; effects/volatile.rs `any`: a call
 /// D1871's nodes make whose function pg_proc marks VOLATILE or cannot answer, and (D1899) a cast to a domain whose CHECK
 /// makes one), so does a range function over a range whose comparison is user code (D2065, K2).
-fn calls(gx: &Gx<'_, '_>, n: Node<'_>) -> bool {
+pub(crate) fn calls(gx: &Gx<'_, '_>, n: Node<'_>) -> bool {
     calls_by(gx, n, RangeCmp::Hidden)
 }
 

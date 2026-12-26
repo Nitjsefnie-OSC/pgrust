@@ -125,6 +125,11 @@ pub fn GetNewOidWithIndex<'mcx>(
         let key = [oid_eq_key(oidcolumn, new_oid)?];
         let mut scan =
             genam::systable_beginscan(mcx, relation, indexId, true, Some(Rc::clone(&snapshot)), &key)?;
+        // A dead entry's row may still be in the heap, where scans that ignore the unlogged LP_DEAD marks
+        // (all of them during recovery) find it.
+        if let genam::SysScanArm::Index { iscan, .. } = &mut scan.arm {
+            iscan.ignore_killed_tuples = false;
+        }
         let collides = genam::systable_getnext(mcx, &mut scan)?.is_some();
         genam::systable_endscan(mcx, scan)?;
         Ok(collides)

@@ -784,16 +784,15 @@ impl SourceMech for RunEmit {
     fn pipeline_desc(&self, px: &Px<'_, '_>, k: usize) -> Pipeline {
         let d = px.gx.pipelines()[k].desc;
         match self.cosplit {
-            // D3336 (A1a): a K-cut fill's claims are the window's objects (exec answers them); a call a pool thread cannot
-            // run keeps it on the leader, its one claim reading every row, dealt
-            Some(c) if self.cut.is_some() => {
+            // a call a pool thread cannot run keeps it on the leader, its one claim reading every part (D3336 (A1a): a K-cut
+            // fill's claims are the window's objects, exec answers them, its rows dealt)
+            Some(c) => {
                 let parallel = match crate::hir::hosted_serial(px, k) {
                     Some(reason) => gravity_program::Parallel::Ineligible { site: c.site as i16, reason },
                     None => gravity_program::Parallel::Eligible,
                 };
                 Pipeline { parallel, driving_site: c.site as i16, predicted_rows: c.rows, ..d }
             }
-            Some(c) => Pipeline { parallel: gravity_program::Parallel::Eligible, driving_site: c.site as i16, predicted_rows: c.rows, ..d },
             None => d,
         }
     }

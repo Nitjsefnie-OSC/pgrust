@@ -819,8 +819,6 @@ struct CteRows<'g> {
     chunks: Option<usize>,
     /// The fill's predicted rows (a claims reader's).
     rows: u64,
-    /// D3336 (A2 (iii)): a claims reader into a sort's runs (`Px::wide`; wholefill.rs `sort_reader`).
-    sorts: bool,
 }
 
 /// D3256: a claims reader's nominal driving site (exec reads no row through it, runner/plan.rs cuts it no claims): the
@@ -1036,7 +1034,7 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
         fires::fire("cte.claims"); // the road's own name, apart from cte.batch's in this file
     }
     let rows = gx.pipelines()[q].desc.predicted_rows;
-    mcx::pg_box_dyn!(px.mcx(), CteRows { rec, keep, h, x, pull, bound, cursor, win: Once::new(false), node: p.node_id, eager: rerun_member(gx, q) || filled, chunks, rows, sorts } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), CteRows { rec, keep, h, x, pull, bound, cursor, win: Once::new(false), node: p.node_id, eager: rerun_member(gx, q) || filled, chunks, rows } => dyn SourceMech + 'g)
 }
 
 impl<'g> CteRows<'g> {
@@ -1199,9 +1197,9 @@ impl<'g> SourceMech for CteRows<'g> {
     fn pipeline_desc(&self, px: &Px<'_, '_>, k: usize) -> Pipeline {
         let d = px.gx.pipelines()[k].desc;
         match self.chunks {
-            // D3336 (A2 (iii)): a sort's claims reader the leader keeps (a pool-unsafe call: emit_group.rs `kept_on_leader`,
-            // whose end then seals its run itself, `RunEnd::kept_serial`) reads its claim whole on the leader
-            Some(_) if self.sorts && crate::table::emit_group::kept_on_leader(px, k) => serial(d, Why::Host),
+            // a claims reader the leader keeps (a pool-unsafe call: emit_group.rs `kept_on_leader`; D3336 (A2 (iii)): a
+            // sort's end then seals its run itself, `RunEnd::kept_serial`) reads its claim whole on the leader
+            Some(_) if crate::table::emit_group::kept_on_leader(px, k) => serial(d, Why::Host),
             // D3256: a claims reader is wide (the fill's predicted rows)
             Some(s) => Pipeline { parallel: Parallel::Eligible, driving_site: s as i16, predicted_rows: self.rows, ..d },
             None => serial(d, Why::Host),

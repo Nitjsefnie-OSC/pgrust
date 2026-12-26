@@ -104,7 +104,8 @@ impl Sketch {
         let words = (nblocks as usize * (first_page / 4).max(8)).next_power_of_two().min(1 << 23);
         let zero = || AtomicU64::new(0);
         let cells = core::iter::repeat_with(zero).take(words).collect(); // alloc: Exec
-        Sketch { cells, kept: Mutex::new(Vec::new()), rest: OnceLock::new(), nblocks, next: zero(), noted: zero(), rows: zero(), out: zero(), state: AtomicU8::new(RUNNING), done: Mutex::new(()), woken: Condvar::new() }
+        let kept = Mutex::new(Vec::new()); // alloc: Exec
+        Sketch { cells, kept, rest: OnceLock::new(), nblocks, next: zero(), noted: zero(), rows: zero(), out: zero(), state: AtomicU8::new(RUNNING), done: Mutex::new(()), woken: Condvar::new() }
     }
 
     fn state(&self) -> u8 {

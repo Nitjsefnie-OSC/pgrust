@@ -463,7 +463,12 @@ impl NumericImage {
     pub(crate) fn from_words(words: &[u16]) -> NumericImage {
         let mut out = NumericImage::empty();
         out.words.clear();
-        out.words.extend_from_slice(words);
+        out.words.reserve(words.len());
+        // SAFETY: room for every word is reserved, and all of them are written before the length says so.
+        unsafe {
+            mcx::copy_short(words.as_ptr().cast(), out.words.as_mut_ptr().cast(), core::mem::size_of_val(words));
+            out.words.set_len(words.len());
+        }
         out
     }
 

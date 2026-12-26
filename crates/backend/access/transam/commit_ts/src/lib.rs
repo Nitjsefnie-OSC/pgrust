@@ -578,8 +578,9 @@ fn WriteTruncateXlogRec(pageno: i64, oldestXid: TransactionId) -> PgResult<()> {
     xlrec[0..8].copy_from_slice(&pageno.to_ne_bytes());
     xlrec[8..12].copy_from_slice(&oldestXid.to_ne_bytes());
 
-    xloginsert_seams::xlog_insert::call(RM_COMMIT_TS_ID, COMMIT_TS_TRUNCATE, &[&xlrec])?;
-    Ok(())
+    // The segments must not go before the record is on disk.
+    let recptr = xloginsert_seams::xlog_insert::call(RM_COMMIT_TS_ID, COMMIT_TS_TRUNCATE, &[&xlrec])?;
+    transam_xlog_seams::xlog_flush::call(recptr)
 }
 
 // Main-data sizes commit_ts_redo reads from a record. C memcpy's these fixed
@@ -653,6 +654,8 @@ pub fn commit_ts_redo(record: &mut XLogReaderState) -> PgResult<()> {
         // the sanity test in SimpleLruTruncate.
         ctl.set_latest_page_number(pageno);
 
+        // The segments are gone for good: minRecoveryPoint must cover this record first.
+        transam_xlog_seams::xlog_flush::call(record.EndRecPtr)?;
         SimpleLruTruncate(ctl, pageno)
     } else {
         ereport(PANIC)

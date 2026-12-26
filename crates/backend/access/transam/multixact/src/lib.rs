@@ -2561,6 +2561,9 @@ pub fn multixact_redo(record: &mut XLogReaderState) -> PgResult<()> {
             ),
         );
 
+        // The segments are gone for good: minRecoveryPoint must cover this record first.
+        transam_xlog_seams::xlog_flush::call(record.EndRecPtr)?;
+
         LWLockAcquire(MultiXactTruncationLock(), LW_EXCLUSIVE, globals::MyProcNumber())?;
         let res = (|| {
             SetMultiXactIdLimit(end_trunc_off, oldest_multi_db, false)?;

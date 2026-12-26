@@ -758,6 +758,8 @@ pub fn clog_redo(record: &mut XLogReaderState) -> PgResult<()> {
 
         varsup_seams::advance_oldest_clog_xid::call(oldest_xact)?;
 
+        // The segments are gone for good: minRecoveryPoint must cover this record first.
+        transam_xlog_seams::xlog_flush::call(record.EndRecPtr)?;
         SimpleLruTruncate(ctl, pageno)
     } else {
         ereport(PANIC)

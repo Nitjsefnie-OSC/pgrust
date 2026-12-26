@@ -12,7 +12,7 @@ use gravity_abi::status::UNSUPPORTED_SHAPE;
 use gravity_driver::{Error, Partial, PartitionPlan, Region, State};
 
 use crate::ops::hashjoin::layout;
-use crate::ops::hashjoin::build::{ALLOW, A_DENSE, A_KEEP, A_MARKS, BITS, DENSE, DIR, D_CSTR, D_VARLENA, EMPTY, END, FAILED, FLAGS, FORM, F_COMPACT, F_DUP, F_FP128, F_RANGE, F_RANGE0, F_SPLIT, GUARD, GUARD_BUCKETS, HASH, HDR, HI, KEPT, KIND, LIMIT, LO, LOW, MARKS, N, NULLKEY, PHASE, REC, RF_BITS, SLOTS, TOP, WORDS};
+use crate::ops::hashjoin::build::{PACKED, ALLOW, A_DENSE, A_KEEP, A_MARKS, BITS, DENSE, DIR, D_CSTR, D_VARLENA, EMPTY, END, FAILED, FLAGS, FORM, F_COMPACT, F_DUP, F_FP128, F_RANGE, F_RANGE0, F_SPLIT, GUARD, GUARD_BUCKETS, HASH, HDR, HI, KEPT, KIND, LIMIT, LO, LOW, MARKS, N, NULLKEY, PHASE, REC, RF_BITS, SLOTS, TOP, WORDS};
 use crate::ops::hashjoin::strategies::rowfilter;
 use crate::ops::hashjoin::rt::{dir_bits, past_share};
 use crate::ops::hashjoin::strategies::dense_bits as bits;
@@ -32,6 +32,8 @@ pub(crate) struct Rt {
     /// The first record's offset and the payload columns (layout.rs: past 32 columns the descriptor runs past the header).
     pub base: usize,
     pub pay: usize,
+    /// join.key.pack: the first image word holds two keys (`PACKED`).
+    pub pack: bool,
 }
 
 pub(crate) unsafe fn rd<T: Copy>(d: *const u8, off: usize) -> T {
@@ -46,7 +48,7 @@ impl Rt {
     pub unsafe fn of(d: *mut u8, len: usize) -> Rt {
         let (n, rec, words, compact) = (rd::<u64>(d, N) as usize, rd::<u32>(d, REC) as usize, rd::<u8>(d, WORDS) as usize, rd::<u8>(d, FLAGS) & F_COMPACT != 0);
         let pay = layout::pay_of(d);
-        Rt { d, len, n, rec, words, compact, kept: kept(d), marks: rd::<u8>(d, ALLOW) & A_MARKS != 0, base: layout::base(pay), pay }
+        Rt { d, len, n, rec, words, compact, kept: kept(d), marks: rd::<u8>(d, ALLOW) & A_MARKS != 0, base: layout::base(pay), pay, pack: rd::<u8>(d, PACKED) != 0 }
     }
 
     pub unsafe fn rec(&self, i: usize) -> *mut u8 {
@@ -60,6 +62,11 @@ impl Rt {
 
     pub unsafe fn key(&self, i: usize) -> i64 {
         if self.compact { rd::<u32>(self.rec(i), 0) as i32 as i64 } else { rd::<i64>(self.rec(i), 0) }
+    }
+
+    /// The first key of `word`, a record's first image word (or a bound of them: `LO`, `HI`).
+    pub fn first(&self, word: i64) -> i64 {
+        if self.pack { word >> 32 } else { word }
     }
 
     pub unsafe fn hash(&self, i: usize) -> KeyHash {

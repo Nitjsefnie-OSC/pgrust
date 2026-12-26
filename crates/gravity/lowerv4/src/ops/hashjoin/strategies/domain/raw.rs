@@ -30,7 +30,7 @@ pub(super) unsafe fn domain_keys(region: *const u8, words: &[u64], _owner: Optio
         let set = (0..=(rd::<i64>(d, HI) - lo) as usize).filter(|&k| rd::<u64>(d, dir + 8 * (k >> 6)) >> (k & 63) & 1 != 0);
         set.for_each(|k| emit((lo + k as i64) as u64, 0, 1));
     } else {
-        (0..t.n).for_each(|i| emit(t.key(i) as u64, 0, 1));
+        (0..t.n).for_each(|i| emit(t.first(t.key(i)) as u64, 0, 1));
     }
     Some(t.n)
 }

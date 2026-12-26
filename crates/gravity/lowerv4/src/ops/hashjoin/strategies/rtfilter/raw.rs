@@ -34,7 +34,7 @@ pub(super) unsafe fn export(region: *const u8, words: &[u64], _owner: Option<gra
         (0..t.n).for_each(|i| emit(2, rd::<u64>(t.rec(i), 0), rd::<u64>(t.rec(i), 8)));
         return Some(t.n);
     }
-    emit(0, rd::<i64>(d, LO) as u64, rd::<i64>(d, HI) as u64);
+    emit(0, t.first(rd::<i64>(d, LO)) as u64, t.first(rd::<i64>(d, HI)) as u64);
     let one = words.last().is_some_and(|a| a & ARG_ONE != 0);
     if t.n > if one { cap } else { cap.max(gravity_program::cost::RTFILTER_RUNS_READ) } {
         return Some(1);
@@ -45,7 +45,7 @@ pub(super) unsafe fn export(region: *const u8, words: &[u64], _owner: Option<gra
         let set = (0..=(rd::<i64>(d, HI) - lo) as usize).filter(|&k| rd::<u64>(d, dir + 8 * (k >> 6)) >> (k & 63) & 1 != 0);
         set.for_each(|k| emit(1, (lo + k as i64) as u64, 0));
     } else {
-        (0..t.n).for_each(|i| emit(1, t.key(i) as u64, 0));
+        (0..t.n).for_each(|i| emit(1, t.first(t.key(i)) as u64, 0));
     }
     Some(1 + t.n)
 }
@@ -89,6 +89,25 @@ mod tests {
         assert_eq!(items(&region(0, F_FP128)), (Some(0), vec![]), "an empty build");
         assert_eq!(items(&region(3, 0)).0, None, "neither F_RANGE nor F_FP128");
         assert_eq!(items(&region(3, F_RANGE)).1.first().map(|i| i.0), Some(0), "an integer build still leads with its range");
+    }
+
+    /// join.key.pack: a build whose first image word holds two keys exports the first one, its range and its values.
+    #[test]
+    fn a_packed_build_exports_its_first_key() {
+        let mut buf = region(3, F_RANGE0);
+        let d = buf.as_mut_ptr() as *mut u8;
+        let word = |a: i32, b: i32| (a as i64) << 32 | b as u32 as i64;
+        let ws = [word(-5, 7), word(-5, -1), word(9, i32::MIN)];
+        // SAFETY: `buf` holds the header and three 24-byte records.
+        unsafe {
+            wr::<u8>(d, crate::ops::hashjoin::build::PACKED, 1);
+            (wr::<i64>(d, LO, ws.into_iter().min().unwrap()), wr::<i64>(d, HI, ws.into_iter().max().unwrap()));
+            for (i, &w) in ws.iter().enumerate() {
+                wr::<i64>(d.add(HDR + 24 * i), 0, w);
+            }
+        }
+        let five = -5i64 as u64;
+        assert_eq!(items(&buf), (Some(4), vec![(0, five, 9), (1, five, 0), (1, five, 0), (1, 9, 0)]));
     }
 
     /// PS1-21 / PS1-26: op 14's held build error (rt.rs `defer_error`: FORM `FAILED`, N 0, the flags as the build's last

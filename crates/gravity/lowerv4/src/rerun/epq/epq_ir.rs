@@ -100,7 +100,7 @@ enum Redo<'g> {
     /// D3747: a LEFT probe's too (`left`): its NULL-extended record stays NULL-extended (no build row matched, so no test
     /// tuple), and a matched record whose key or join qual fails over the newest version is NULL-extended (`run_on`), as
     /// ExecHashJoin's unmatched outer row over EvalPlanQual's test tuples, never skipped.
-    Probe { node: i32, keys: PgVec<'g, crate::ops::hashjoin::keys::KeySrc>, quals: PgVec<'g, ExId>, left: bool },
+    Probe { node: i32, keys: crate::ops::hashjoin::keys::Keys<'g>, quals: PgVec<'g, ExId>, left: bool },
     /// lockrows REFFETCH: an INNER hash probe whose build is a REFERENCE-marked relation's own scan (`Fetch`).
     Ref(PgBox<'g, Fetch<'g>>),
     /// lockrows REFBUILD: the same with the sides swapped: the row so far is the build side's (the locked relation's), the
@@ -873,7 +873,7 @@ fn redo_n<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize, node: i32, sys: Shape
                 }
                 nested = true;
                 let n = crate::rerun::inner::op_node(p, i);
-                let ks = keys.iter().zip(decls.iter()).map(|(x, d)| crate::ops::hashjoin::keys::key_src(px, x, n, d)).collect_in(m);
+                let ks = crate::ops::hashjoin::keys::Keys::of(px, keys, n, decls);
                 let qs = qual.iter().map(|q| ex.0.compile(px, q, None, n)).collect_in(m);
                 redo.push_in(Redo::Probe { node: n, keys: ks, quals: qs, left: *jt == JoinType::JOIN_LEFT });
             }
@@ -1528,7 +1528,7 @@ fn site_row_in<'x>(b: &mut FunctionBuilder<'_>, env: &mut Env, mcx: Mcx<'x>, sit
 pub(crate) struct BuildKeys<'g> {
     probe: i32,
     build: i32,
-    keys: PgVec<'g, crate::ops::hashjoin::keys::KeySrc>,
+    keys: crate::ops::hashjoin::keys::Keys<'g>,
 }
 
 /// mergecmd D655 Row C: a probe's hash clauses decide its match by the key images alone (none runs again on each
@@ -1544,7 +1544,7 @@ impl<'g> BuildKeys<'g> {
         let pq = &gx.pipelines()[q];
         let build = pq.node_id;
         let Some(Op::Join(JoinDesc::Build { keys, decls, .. })) = pq.ops.last() else { crate::refuse!(build, Reason::Bug { payload: "a hashed MERGE target's producer without its build op" }) };
-        let keys = keys.iter().zip(decls.iter()).map(|(x, d)| crate::ops::hashjoin::keys::key_src(px, x, build, d)).collect_in(mcx);
+        let keys = crate::ops::hashjoin::keys::Keys::of(px, keys, build, decls);
         BuildKeys { probe: crate::rerun::inner::op_node(&gx.pipelines()[k], jp), build, keys }
     }
 

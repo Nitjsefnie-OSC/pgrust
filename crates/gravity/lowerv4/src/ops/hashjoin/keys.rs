@@ -42,14 +42,59 @@ pub(crate) enum KeySrc {
     NameEx(ExId, TypeFacts, KeyColl),
 }
 
+/// A side's keys in the order of the pairs, with what the pairs say of their image.
+pub(crate) struct Keys<'g> {
+    src: PgVec<'g, KeySrc>,
+    /// `packs`: the first two keys share the image's first word.
+    pub(crate) pack: bool,
+}
+
+impl core::ops::Deref for Keys<'_> {
+    type Target = [KeySrc];
+    fn deref(&self) -> &[KeySrc] {
+        &self.src
+    }
+}
+
+impl<'g> Keys<'g> {
+    /// The keys `list` of one side of pairs `decls`, computed at node `id`.
+    pub(crate) fn of<'p>(px: &mut Px<'g, 'p>, list: &NodeList<'p>, id: i32, decls: &[JoinKeyDecl<'_>]) -> Keys<'g> {
+        let (mcx, pack) = (px.mcx(), packs(px.gx.facts, decls));
+        Keys { src: list.iter().zip(decls.iter()).map(|(n, d)| key_src(px, n, id, d)).collect_in(mcx), pack }
+    }
+
+    /// The same pairs read from other columns.
+    pub(crate) fn with<'m>(&self, src: PgVec<'m, KeySrc>) -> Keys<'m> {
+        Keys { src, pack: self.pack }
+    }
+}
+
+/// join.key.pack: whether the first two of `decls` share one image word, the first in its upper half: on both sides each is a
+/// sign-extended integer of at most 32 bits (int2, int4, date, a domain over one), so equal words are equal pairs. The
+/// record is a word shorter and the probe compares one word less. The word is no column's value: the build's `F_RANGE`
+/// stays off for it, and a reader of the first key takes `Rt::first`.
+pub(crate) fn packs(facts: &dyn Facts, decls: &[JoinKeyDecl<'_>]) -> bool {
+    pack_types(facts, decls.iter().map(|d| d.key.types))
+}
+
+/// `packs` over the pairs' types.
+fn pack_types(facts: &dyn Facts, mut pairs: impl Iterator<Item = (u32, u32)>) -> bool {
+    use gravity_decompose::catalog::typefacts::{facts_of, WordImage};
+    let narrow = |t: u32| facts_of(facts, t).is_some_and(|f| f.image == WordImage::Raw { signed: true } && matches!(f.typlen, 2 | 4));
+    let mut next = || pairs.next().is_some_and(|(a, b)| narrow(a) && narrow(b));
+    next() && next()
+}
+
 /// D1899: probe `keys` whose expression holds its value (`Ex::held`: it acts) read it back on the row a stop inside the
 /// probe's matches re-enters (`offset`, its StepOffset word): PG computes an outer row's hash key once
 /// (ExecHashJoinOuterGetTuple), where the re-entered row would run its key, and the CHECK, again.
-pub(crate) fn held_by<'g>(px: &Px<'g, '_>, keys: PgVec<'g, KeySrc>, offset: i32) -> PgVec<'g, KeySrc> {
-    keys.into_iter().map(|k| match k {
+pub(crate) fn held_by<'g>(px: &Px<'g, '_>, keys: Keys<'g>, offset: i32) -> Keys<'g> {
+    let pack = keys.pack;
+    let src = keys.src.into_iter().map(|k| match k {
         KeySrc::Ex(id, tf, c) if px.placed(id).held.len() >= 2 => KeySrc::Held(id, tf, c, offset),
         k => k,
-    }).collect_in(px.mcx())
+    }).collect_in(px.mcx());
+    Keys { src, pack }
 }
 
 /// Key `n` of pair `d` (its side's half): a name beside a text keys as its text (keys_name.rs).
@@ -146,15 +191,15 @@ fn coll_of(k: &KeySrc) -> KeyColl {
 
 /// The image of non-NULL key cells, in scope `Program` (both sides' images compare), each under its clause's collation; a
 /// name beside a text images as its text (keys_name.rs `text_cell`).
-pub(crate) fn image(lx: &mut Lx<'_, '_, '_>, node: i32, cells: &KeyVals<'_>, keys: &[KeySrc]) -> keyimg::ImageWords {
+pub(crate) fn image(lx: &mut Lx<'_, '_, '_>, node: i32, cells: &KeyVals<'_>, keys: &Keys<'_>) -> keyimg::ImageWords {
     crate::ops::hashjoin::keys_bpchar::code_untrimmed(lx, node, cells);
     let mcx = lx.mcx;
-    let cells: &PgVec<'_, (Cell, Value, Option<Value>, TypeFacts)> = &cells.iter().zip(keys).map(|(c, k)| match k {
+    let cells: &PgVec<'_, (Cell, Value, Option<Value>, TypeFacts)> = &cells.iter().zip(keys.iter()).map(|(c, k)| match k {
         KeySrc::NameCol(..) | KeySrc::NameEx(..) => keys_name::text_cell(lx, node, c),
         _ => tid_word(lx, c),
     }).collect_in(mcx);
-    let kc: PgVec<'_, KeyCell<'_>> = cells.iter().zip(keys).map(|(c, k)| KeyCell { cell: CellRef { cell: &c.0, val: c.1, null: None }, tf: &c.3, scope: Scope::Program, coll: coll_of(k) }).collect_in(mcx);
-    let img = match cells.iter().any(|c| bucket(c.3.typid).is_some()) {
+    let kc: PgVec<'_, KeyCell<'_>> = cells.iter().zip(keys.iter()).map(|(c, k)| KeyCell { cell: CellRef { cell: &c.0, val: c.1, null: None }, tf: &c.3, scope: Scope::Program, coll: coll_of(k) }).collect_in(mcx);
+    let mut img = match cells.iter().any(|c| bucket(c.3.typid).is_some()) {
         true => bucket_words(lx, node, &kc[..]),
         false => keyimg::image(lx, &kc[..]),
     };
@@ -163,6 +208,15 @@ pub(crate) fn image(lx: &mut Lx<'_, '_, '_>, node: i32, cells: &KeyVals<'_>, key
     }
     if img.words.words.len() > JOIN_KEY_IMAGE_WORDS {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy("a join key image wider than 16 words") });
+    }
+    if keys.pack {
+        let words = &mut img.words.words;
+        let (b, low) = (&mut *lx.b, words.remove(1));
+        let s32 = b.iconst(Type::I64, 32);
+        let high = b.int_bin(IntBinOp::Shl, words[0], s32);
+        let low = b.conv(ConvOp::Trunc, Type::I32, low);
+        let low = b.conv(ConvOp::Zext, Type::I64, low);
+        words[0] = b.int_bin(IntBinOp::Or, high, low);
     }
     img
 }
@@ -293,6 +347,18 @@ mod tests {
         let user = opaque(70_004, 70_004, 4, true, false);
         for (a, b) in [(t(23), t(26)), (t(1082), t(1114)), (t(21), t(26)), (t(25), t(19)), (en, en2), (user, t(26)), (user, en), (dom(70_010, 23), t(26))] {
             assert!(!same(a, b), "{} = {} must stay a cross-type key", a.typid, b.typid);
+        }
+    }
+
+    /// join.key.pack: two pairs of integers of at most 32 bits on both sides share a word; a wider or unsigned one on
+    /// either side, a text, or a lone pair does not.
+    #[test]
+    fn two_narrow_integer_pairs_share_a_word() {
+        use gravity_decompose::catalog::NoFacts;
+        let pack = |ts: &[(u32, u32)]| super::pack_types(&NoFacts, ts.iter().copied());
+        assert!(pack(&[(23, 23), (23, 23)]) && pack(&[(21, 23), (1082, 1082)]) && pack(&[(23, 21), (23, 23), (25, 25)]));
+        for no in [&[(23, 23)][..], &[(23, 20), (23, 23)], &[(23, 23), (20, 23)], &[(26, 26), (23, 23)], &[(23, 23), (25, 25)], &[(700, 700), (23, 23)]] {
+            assert!(!pack(no), "{no:?}");
         }
     }
 

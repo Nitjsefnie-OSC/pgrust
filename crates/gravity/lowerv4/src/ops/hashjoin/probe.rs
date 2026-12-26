@@ -39,7 +39,7 @@ use crate::admit::refusal::{Reason, ShapeWhy};
 use crate::frame::iface::kind_impl;
 
 use crate::ops::hashjoin::build::{region, A_RF, BITS, DBITS, DENSE, DIR, EMPTY, FORM, HI, LO, LOW, N, SLOTS};
-use crate::ops::hashjoin::keys::{any_null, check_keys, image, key_cells, key_src, KeySrc};
+use crate::ops::hashjoin::keys::{any_null, check_keys, image, key_cells, KeySrc, Keys};
 use crate::ops::hashjoin::build_class::{feed, side_by, Side};
 use crate::ops::hashjoin::build_side::Shape;
 use crate::ops::hashjoin::walk::Rec;
@@ -61,7 +61,7 @@ impl StepMech for Pass {
 
 pub(crate) struct Probe<'g> {
     pub(crate) sh: Rc<Shape>,
-    pub(crate) keys: PgVec<'g, KeySrc>,
+    pub(crate) keys: Keys<'g>,
     pub(crate) qual: PgVec<'g, ExId>,
     pub(crate) node: i32,
     pub(crate) consumed: usize,
@@ -204,7 +204,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let Some(consumed) = px.consumed(k, *slot) else { crate::refuse!(node, Reason::Bug { payload: "a probe of a slot its pipeline does not consume" }) };
     let sh = crate::ops::hashjoin::build_side::shape(px, *slot, life.0 as usize);
     let mcx = px.mcx();
-    let keys = keys.iter().zip(decls.iter()).map(|(n, d)| key_src(px, n, node, d)).collect_in(mcx);
+    let keys = Keys::of(px, keys, node, decls);
     // D1899 (keys.rs `confirms`): the hash clauses run on each image-equal record ahead of the join qual, as PG's bucket scan
     let confirm = crate::ops::hashjoin::keys::confirms(gx, clauses);
     if let Some(why) = crate::ops::hashjoin::keys::bucket_refusal(p, j, clauses, decls) {
@@ -696,7 +696,7 @@ pub(crate) fn make_swapped<'g>(px: &mut Px<'g, '_>, s: &Swap) -> PgBox<'g, dyn S
     let Some(consumed) = p.desc.consumes.iter().position(|x| x == slot) else { crate::refuse!(node, Reason::Bug { payload: "a probe of a slot its pipeline does not consume" }) };
     let sh = crate::ops::hashjoin::build_side::shape_swapped(px, s);
     let mcx = px.mcx();
-    let keys = keys.iter().zip(decls.iter()).map(|(n, d)| key_src(px, n, node, d)).collect_in(mcx);
+    let keys = Keys::of(px, keys, node, decls);
     let qual: PgVec<'g, ExId> = qual.iter().map(|q| crate::step::expr::compile(px, q, None, node)).collect_in(mcx);
     let offset = stop::resume_word(px, ResumeWord::StepOffset { k: s.probe, j: crate::frame::px::key_j(s.at) });
     let (life, held) = (LifeId(s.build as u16), qual.iter().map(|&q| px.placed(q).held.len()).sum::<usize>() as u8);

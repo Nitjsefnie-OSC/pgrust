@@ -1027,8 +1027,8 @@ fn a_group_of_percentiles_needs_no_sort() {
 }
 
 /// Grouping sets keep a percentile's values and a numeric sum's state in their records too (`Shape::recorded`), in a set's
-/// own group and in the tagged group of all sets; and no set is folded from the records of a finer one that hold such
-/// lists, which the finer set still emits.
+/// own group and in the tagged group of all sets; and a set is folded from the records of a finer one that hold such lists,
+/// which it reads where they lie.
 #[test]
 fn grouping_sets_hold_no_hosted_percentile() {
     for (plan, percentiles) in [
@@ -1044,7 +1044,7 @@ fn grouping_sets_hold_no_hosted_percentile() {
         gravity_decompose::dump::dump(&g, &mut out).unwrap();
         assert_eq!((out.contains("AvgNumDyn"), out.contains("SumNumDyn")), (true, true), "{name}");
         assert!(g.groups.iter().all(|g| percentiles == g.aggs.iter().any(|a| a.fnoid == 3974)), "{name}");
-        assert!(g.cascades.is_empty(), "{name}");
+        assert!(!g.cascades.is_empty(), "{name}");
     }
 }
 

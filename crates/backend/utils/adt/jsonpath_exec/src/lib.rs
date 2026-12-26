@@ -2640,6 +2640,17 @@ fn detoasted_passing_image<'mcx>(mcx: Mcx<'mcx>, val: Datum) -> PgResult<&'mcx [
     Ok(image)
 }
 
+/// C: OidOutputFunctionCall, the text copied into `mcx`: the function may answer in its call's own scratch.
+pub(crate) fn output_text<'mcx>(mcx: Mcx<'mcx>, typoutput: Oid, val: Datum) -> PgResult<&'mcx [u8]> {
+    let mut flinfo = fmgr_seams::fmgr_info::call(typoutput)?;
+    let out = types_fmgr::function_call1_coll_in(&mut flinfo, types_core::InvalidOid, mcx, val)?;
+    // SAFETY: output functions return a NUL-terminated cstring, alive as long as `flinfo`
+    let text = unsafe { core::ffi::CStr::from_ptr(out.as_usize() as *const core::ffi::c_char) }.to_bytes();
+    let mut copy = mcx::vec_with_capacity_in(mcx, text.len())?;
+    mcx::vec_append_bytes(&mut copy, text)?;
+    Ok(copy.leak())
+}
+
 /// C: JsonItemFromDatum — the SQL/JSON PASSING value coercion.
 fn json_item_from_datum<'mcx>(
     mcx: Mcx<'mcx>,
@@ -2736,10 +2747,7 @@ fn json_item_from_datum<'mcx>(
         // transformJsonValueExpr passes every type of the string category as it is: name, extension types (PostgreSQL 23f3c0b)
         _ if lsyscache::get_type_category_preferred(typid)?.0 == b'S' as i8 => {
             let (typoutput, _) = lsyscache::getTypeOutputInfo(typid)?;
-            let mut flinfo = fmgr_seams::fmgr_info::call(typoutput)?;
-            let out = types_fmgr::function_call1_coll_in(&mut flinfo, types_core::InvalidOid, mcx, val)?;
-            // SAFETY: output functions return a NUL-terminated cstring in `mcx`.
-            Ok(JbV::String(unsafe { core::ffi::CStr::from_ptr((out.as_usize() as *const u8).cast()) }.to_bytes()))
+            Ok(JbV::String(output_text(mcx, typoutput, val)?))
         }
         _ => Err(Box::new(
             PgError::error(format!(

@@ -770,3 +770,21 @@ fn jsonpath_recursion_stack_per_level_is_capped() {
     let cap = stack_depth::per_level_cap(1_700, 44_000);
     assert!(per_level <= cap, "'-' chain costs {per_level} B/level (cap {cap})");
 }
+
+// PASSING 'ab'::name and domains go through the type's output function, which answers in scratch that dies with the call
+#[test]
+fn an_output_functions_text_outlives_its_call() {
+    fmgr_seams::fmgr_info::set(|oid| {
+        Ok(types_fmgr::FmgrInfo::new(
+            |flinfo, _| Ok(types_fmgr::cstring_scratch(flinfo, "out", b"kept until the path has run")),
+            oid,
+            1,
+            true,
+            false,
+        ))
+    });
+    let cx = MemoryContext::new("out");
+    let text = crate::output_text(cx.mcx(), 35, datum::Datum::from_i32(0)).unwrap();
+    let _reused = [vec![b'x'; 28], vec![b'x'; 28]];
+    assert_eq!(text, b"kept until the path has run");
+}

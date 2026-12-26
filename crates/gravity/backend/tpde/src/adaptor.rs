@@ -284,6 +284,9 @@ impl tpde_compiler::compiler_base::CompilerAdaptor for GravityAdaptor<'_> {
         let phi = *self.view.phi_reuse.get(value.0 as usize)?;
         (phi != u32::MAX).then_some(GValue(phi))
     }
+    fn phi_slot(&self, local: ValLocalIdx) -> Option<u32> {
+        self.view.phi_slot.get(local.get() as usize).copied().filter(|&s| s != u32::MAX)
+    }
     fn reads_ahead(&self, block: GBlock, inst: GInst, mut read: impl FnMut(ValLocalIdx) -> bool) {
         const FAR: u32 = 64;
         let end = self.view.blocks[block.0 as usize].inst_end.min(inst.0 + FAR);

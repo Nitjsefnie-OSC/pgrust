@@ -54,6 +54,12 @@ pub trait CompilerAdaptor:
         let _ = value;
         None
     }
+    /// The frame slot (a number) the phi `local` shares with other phis, none of which is live when another is; each is
+    /// written only by the moves of the edges into its block. Default: none.
+    fn phi_slot(&self, local: ValLocalIdx) -> Option<u32> {
+        let _ = local;
+        None
+    }
     /// The values `block`'s instructions read from `inst` on, in order, each given to `read` until it says stop: what an
     /// eviction asks for the value needed last (`FunctionSession::select_reg`). Bounded; default: nothing is known.
     fn reads_ahead(&self, block: Self::BlockRef, inst: Self::InstRef, read: impl FnMut(ValLocalIdx) -> bool) {
@@ -83,6 +89,8 @@ pub struct CompilerBase<'m, 'id, A: CompilerAdaptor, T: CompilerTarget<A, N>, co
     /// Locals whose fixed register belongs to a phi (`shadow_phi`): the
     /// register is not released when the local is freed.
     shadows: RefCell<SmallVectorGuard<'m, bool, 64>>,
+    /// The frame offset of each shared slot (`CompilerAdaptor::phi_slot`), 0 before its first use; kept to the function's end.
+    phi_slots: RefCell<SmallVectorGuard<'m, i32, 64>>,
     delayed: RefCell<SmallVectorGuard<'m, ValLocalIdx, 64>>,
     entry: RefCell<EntryRegs<'m>>,
     labels: RefCell<SmallVectorGuard<'m, Label, 64>>,
@@ -135,6 +143,7 @@ pub fn with_compiler_base<'m, A: CompilerAdaptor, T: CompilerTarget<A, N>, R, co
             pinned: RefCell::new([0; N]),
             weights: RefCell::new(SmallVectorGuard::new(mcx)),
             shadows: RefCell::new(SmallVectorGuard::new(mcx)),
+            phi_slots: RefCell::new(SmallVectorGuard::new(mcx)),
             delayed: RefCell::new(SmallVectorGuard::new(mcx)),
             entry: RefCell::new(EntryRegs::new(mcx)),
             labels: RefCell::new(SmallVectorGuard::new(mcx)),
@@ -174,6 +183,7 @@ pub struct FunctionSession<
     pinned: &'s RefCell<[u32; N]>,
     weights: &'s RefCell<SmallVectorGuard<'m, u32, 64>>,
     shadows: &'s RefCell<SmallVectorGuard<'m, bool, 64>>,
+    phi_slots: &'s RefCell<SmallVectorGuard<'m, i32, 64>>,
     delayed: &'s RefCell<SmallVectorGuard<'m, ValLocalIdx, 64>>,
     entry: &'s RefCell<EntryRegs<'m>>,
     labels: &'s RefCell<SmallVectorGuard<'m, Label, 64>>,
@@ -366,6 +376,7 @@ impl<'m, 'id, A: CompilerAdaptor, T: CompilerTarget<A, N>, const N: usize>
                             pinned: &self.pinned,
                             weights: &self.weights,
                             shadows: &self.shadows,
+                            phi_slots: &self.phi_slots,
                             delayed: &self.delayed,
                             entry: &self.entry,
                             labels: &self.labels,
@@ -888,6 +899,10 @@ impl<
         self.pinned.borrow_mut()[bank.id() as usize] += 1;
         Ok(steal.valid())
     }
+    /// The offset of the slot `local` shares, 0 for none or before its first use.
+    fn shared_slot(&self, local: ValLocalIdx) -> i32 {
+        self.adaptor.phi_slot(local).and_then(|slot| self.phi_slots.borrow().get(slot as usize).copied()).unwrap_or(0)
+    }
     fn free_assignment(&self, local: ValLocalIdx) {
         let assignment = self
             .slots
@@ -941,7 +956,8 @@ impl<
         } else {
             assignment.frame_off() != 0
         };
-        if !assignment.variable_ref() && has_stack {
+        let shared = || self.shared_slot(local) == assignment.frame_off();
+        if !assignment.variable_ref() && has_stack && !shared() {
             self.frame
                 .borrow_mut()
                 .free(assignment.frame_off(), assignment.size())
@@ -1272,6 +1288,7 @@ impl<
         Ok(())
     }
     fn begin_function(&self, index: u32) -> PgResult<()> {
+        self.phi_slots.borrow_mut().clear();
         self.output
             .borrow_mut()
             .begin_func(self.adaptor.func_align(), self.analyzer.num_insts.wrapping_mul(8).wrapping_add(64))?;
@@ -1829,6 +1846,25 @@ impl<
             let phi = phis && self.adaptor.block_phis(self.block_ref(target)).into_iter().any(|phi| self.adaptor.val_local_idx(phi) == local);
             (kept && !phi).then_some(register_file::Assignment { local_idx: local, part })
         })
+    }
+    fn allocate_phi_slot(&self, local: ValLocalIdx, part: u32) -> PgResult<()> {
+        if let Some(slot) = self.adaptor.phi_slot(local) {
+            let (frame, size, parts) = self.with_assignment(local, |a| (a.frame_off(), a.size(), a.part_count()));
+            tpde_assert_eq!(parts, 1);
+            if frame == 0 {
+                let mut slots = self.phi_slots.borrow_mut();
+                if slots.len() <= slot as usize {
+                    slots.resize(slot as usize + 1, 0)?;
+                }
+                if slots[slot as usize] == 0 {
+                    slots[slot as usize] = self.frame.borrow_mut().allocate(size, T::FRAME_INDEXING_NEGATIVE)?;
+                }
+                let offset = slots[slot as usize];
+                self.with_assignment(local, |a| a.set_frame_off(offset));
+                return Ok(());
+            }
+        }
+        self.allocate_spill_part(local, part)
     }
     fn coalesces_phis(&self) -> bool {
         T::PHI_COALESCING

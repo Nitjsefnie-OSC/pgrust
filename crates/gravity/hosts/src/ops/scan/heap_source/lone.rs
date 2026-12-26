@@ -483,6 +483,9 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
         let walked = collect_visible(buf, blk, self.recipe.heap, want, snapshot, &mut self.vis, None);
         lock_buffer::call(buf, BUFFER_LOCK_UNLOCK)?;
+        if !self.local && blk as u64 + 1 < self.hi {
+            raw::hint_next(buf);
+        }
         Ok((buf, walked?.0))
     }
 }

@@ -1206,6 +1206,9 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             // (nodeIndexonlyscan.c); PD_ALL_VISIBLE is set and cleared with the map's bit, read here under the share lock
             let fetches = matches!(self.walk, Some((_, true))) && !raw::pinned_page(buf).is_all_visible();
             lock_buffer::call(buf, BUFFER_LOCK_UNLOCK)?;
+            if !self.local && self.block + 1 < to {
+                raw::hint_next(buf);
+            }
             let (nvis, flags, direct) = walked?;
             self.nvis = nvis;
             self.flags = flags;

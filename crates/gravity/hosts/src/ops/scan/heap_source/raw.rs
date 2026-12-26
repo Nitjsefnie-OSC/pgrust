@@ -47,6 +47,16 @@ pub(super) fn pinned_page<'a>(buf: Buffer) -> PageRef<'a> {
     unsafe { PageRef::from_raw(bufmgr_seams::buffer_page_ptr(buf)) }
 }
 
+/// Hints the page of the buffer behind `buf`, which a table read in order finds its next block in: its lines come while this
+/// page's rows are worked on, instead of one by one under the next page's lock.
+pub(super) fn hint_next(buf: Buffer) {
+    let next = bufmgr_seams::buffer_page_ptr(buf).as_ptr().wrapping_add(BLCKSZ);
+    // bounded("one page's cache lines, a hint each")
+    for line in (0..BLCKSZ).step_by(64) {
+        gravity_abi::breaker::prefetch_read(next.wrapping_add(line));
+    }
+}
+
 /// heap_window's `deform_rows` over the staged page. The caller keeps the page pinned while it is staged, `vis` holding
 /// its normal line pointers.
 pub(super) fn deform_page(page: &PageRef<'_>, blk: BlockNumber, s: &Shape<'_>, out: &mut Lanes<'_>, vis: &[u16], rows: Option<&[u32]>, upto: usize) -> PgResult<()> {

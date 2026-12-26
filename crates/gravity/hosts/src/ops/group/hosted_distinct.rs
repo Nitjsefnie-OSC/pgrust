@@ -120,8 +120,8 @@ mod tests {
     #[test]
     fn one_input_under_two_sort_keys_is_no_datum_sort() {
         let key = |op: Oid| (1i16, op, 0, false);
-        let of = |keys: Vec<(i16, Oid, Oid, bool)>| Sorted { typ: 2249, cols: vec![(-1, false)], eqfns: vec![2981; keys.len()], keys, ninputs: 1, fed: None };
-        assert!(of(vec![key(2990)]).single());
-        assert!(!of(vec![key(2990), key(3190)]).single(), "record's < then its *<");
+        let of = |keys: Vec<(i16, Oid, Oid, bool)>| Sorted { typ: 2249, cols: vec![(-1, false)], eqfns: vec![2981; keys.len()], keys, ninputs: 1, fed: None }; // alloc: Cold
+        assert!(of(vec![key(2990)]).single()); // alloc: Cold
+        assert!(!of(vec![key(2990), key(3190)]).single(), "record's < then its *<"); // alloc: Cold
     }
 }

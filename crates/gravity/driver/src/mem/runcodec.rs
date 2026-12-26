@@ -1166,7 +1166,7 @@ mod tests {
         for (chunk, most) in [(0xffff, 8), (BLOCK, 44)] {
             let calls = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0)); // alloc: Cold
             let d = Decoder::new(Box::new(Counted(f.b.clone(), 0, calls.clone()))); // alloc: Cold
-            assert!(read_all(Box::new(d), chunk) == raw);
+            assert!(read_all(Box::new(d), chunk) == raw); // alloc: Cold
             let calls = calls.load(core::sync::atomic::Ordering::Relaxed);
             assert!(calls <= most, "{calls} reads by {chunk}");
         }

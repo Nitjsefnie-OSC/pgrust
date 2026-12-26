@@ -99,6 +99,9 @@ pub const OP_ASK: u64 = 11;
 /// another partition is not stored: `PUT_OTHER`.
 pub const OP_PUT_WITHIN: u64 = 12;
 pub const PUT_OTHER: i64 = 2;
+/// Bit 0 of a put's record address (a record is 8-aligned): no reader asks for the row, so an object that folds its
+/// partitions as their rows come folds it and stores nothing.
+pub const REC_UNREAD: u64 = 1;
 
 /// `m10_win_open`'s `fill` word (`OP_OPEN`'s argument): a reader's open whose walk is the only one over the rows its fill
 /// stored, so each passed partition's rows are freed as the walk leaves it (D3345, PG's release_partition).

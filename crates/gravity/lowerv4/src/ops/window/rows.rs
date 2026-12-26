@@ -26,7 +26,7 @@ use core::cell::Cell as Once;
 
 use gravity_decompose::ops::window::arg_cells;
 use gravity_decompose::catalog::typefacts::TypeFacts;
-use gravity_decompose::Source;
+use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, ConvOp, IntBinOp, IntCond, Type, Value};
 use gravity_kernels::ops::window::entries as abi;
@@ -145,6 +145,47 @@ struct WinEnd<'g> {
     /// read.
     #[allow(dead_code)]
     ahead: Option<gravity_decompose::effects::Licence>,
+    /// The reader's filter, asked of a row before it is stored.
+    unread: Option<Unread<'g>>,
+}
+
+/// The boolean input column the filter above the window tests (`WHERE is_read` over a subquery), so a row the reader
+/// would drop is only folded where the object folds its partitions as their rows come (`abi::REC_UNREAD`; any other
+/// object stores it, and the filter drops it). PostgreSQL projects such a row before its filter, so the projection may
+/// not raise at it: `floor`, the columns `x` of each `max(x) OVER (..) - x`, which cannot overflow where `x` is not below 0.
+struct Unread<'g> {
+    col: usize,
+    floor: PgVec<'g, usize>,
+}
+
+fn unread<'g>(px: &Px<'g, '_>, q: usize) -> Option<Unread<'g>> {
+    /// `int8 - int8` and `max(int8)`.
+    const INT8_MINUS: u32 = 685;
+    const MAX_INT8: u32 = 2115;
+    let (d, node) = desc_of(px, q);
+    let [Op::Window(_), Op::Project(l), Op::Filter(f), ..] = &px.gx.pipelines()[q].ops[..] else { return None };
+    // EXPLAIN ANALYZE counts the rows the window hands on and those the filter removes
+    if crate::frame::instr::on() || pulled(px, node) || d.volatile_args || d.volatile_proj || !d.run_condition.is_nil() || !d.plan.plan.qual.is_nil() {
+        return None;
+    }
+    let natts = d.natts as i16;
+    let col = |n: Node<'_>| n.as_var().map(|v| v.varattno).filter(|a| (1..=natts).contains(a));
+    let pure = |n: Node<'_>| crate::effects::visible::merge::pure(px.gx, n);
+    let args_pure = d.functions.iter().all(|f| f.func.winagg && f.func.args.iter().chain(f.func.aggfilter).all(pure));
+    let entry = |a: i16| l.iter().filter_map(|n| n.as_target_entry()).find(|t| t.resno == a).map(|t| t.expr);
+    let kept = f.as_var().and_then(|v| entry(v.varattno)).and_then(col).filter(|_| args_pure)?;
+    let mut floor = PgVec::new_in(px.mcx());
+    for e in l.iter().filter_map(|n| n.as_target_entry()).map(|t| t.expr).filter(|&e| !pure(e)) {
+        let o = e.as_op_expr().filter(|o| o.opno == INT8_MINUS && o.args.len() == 2)?;
+        let mut ab = o.args.iter();
+        let (m, x) = (ab.next()?.as_var()?.varattno, col(ab.next()?)?);
+        let w = d.functions.iter().nth(usize::try_from(m - natts - 1).ok()?)?.func;
+        if w.winfnoid != MAX_INT8 || w.aggfilter.is_some() || w.args.iter().next().and_then(col) != Some(x) {
+            return None;
+        }
+        floor.push_in(x as usize - 1);
+    }
+    Some(Unread { col: kept as usize - 1, floor })
 }
 
 /// A stored argument / FILTER cell: evaluated here, left to the object (`CELL_LAZY`, D1232) or to the step (D1415).
@@ -194,7 +235,8 @@ fn make_end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     let h = handle(px, node, k, d);
     let part = crate::ops::window::lower::parted(px, node).filter(|p| p.fill == k);
     let obj = part.filter(|p| p.cut.is_some()).map(|_| crate::face::partfill::object_word(px, k));
-    mcx::pg_box_dyn!(px.mcx(), WinEnd { node, h, ex, cols, args, pulled: pulled(px, node), part, obj, ahead } => dyn EndMech + 'g)
+    let unread = unread(px, q);
+    mcx::pg_box_dyn!(px.mcx(), WinEnd { node, h, ex, cols, args, pulled: pulled(px, node), part, obj, ahead, unread } => dyn EndMech + 'g)
 }
 
 /// `m10_win_open(ctx, h, open)` at a pipeline's open (PG's ExecReScanWindowAgg, D2346): the object's walk restarts, and
@@ -237,11 +279,13 @@ impl<'g> EndMech for WinEnd<'g> {
             None => h,
         };
         let nulls = 8 * nc as i32;
+        let mut words = PgVec::new_in(env.mcx);
         let mut cx = env.lx(b, self.node);
         for (c, tf) in self.cols.iter().enumerate() {
             let Some(cr) = row.col(c as i16 + 1) else { crate::refuse!(self.node, Reason::Bug { payload: "a stored column past the row" }) };
             let (d, null) = crate::rep::datum(&mut cx, cr, tf);
             let w = cx.b.select(null, env.zero, d);
+            words.push_in(w);
             cx.b.store(rec, 8 * c as i32, w);
             let nb = cx.b.conv(ConvOp::Zext, Type::I8, null);
             cx.b.store(rec, nulls + c as i32, nb);
@@ -290,6 +334,16 @@ impl<'g> EndMech for WinEnd<'g> {
             b.store(rec, nulls + c as i32, nb);
             env.memo.restore(memo);
         }
+        // a NULL's word is 0: neither true nor below 0
+        let rec = self.unread.as_ref().map_or(rec, |u| {
+            let mut drop = b.icmp(IntCond::Eq, words[u.col], env.zero);
+            for &x in u.floor.iter() {
+                let ok = b.icmp(IntCond::Sge, words[x], env.zero);
+                drop = b.int_bin(IntBinOp::And, drop, ok);
+            }
+            let bit = b.conv(ConvOp::Zext, Type::I64, drop);
+            b.ptr_add(rec, bit, abi::REC_UNREAD as u8, 0)
+        });
         let put = |b: &mut FunctionBuilder<'_>| {
             let f = host(b, "m10_win_put", &[Type::Ptr, Type::I64, Type::Ptr], gravity_abi::host_words!(abi::m10_win_put(ctx, h, rec)));
             b.call_host(f, &[env.ctx, h, rec], Some(Type::I64)).expect("m10_win_put returns its status")

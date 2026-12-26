@@ -297,22 +297,28 @@ pub(crate) unsafe fn agg_flush(ctx: *mut Ctx, st: *mut AggState) -> Result<(), i
 /// in memory past work_mem; only a spent reservation or a refused draw sets `T1_NOFOLD`. NEW-numeric-1 (P): a buffer's
 /// records of a key are in row order, so `fold(into, from)` folds the newer into the older (`Rec::fold_newer`: an
 /// order-key layout's tie takes the newer member, as PostgreSQL does).
+/// A `T1_FLOOR` table commits its floor before any of this (`floor_grown`), but one of `T1_FOLD_FIRST` bytes folds before
+/// each doubling where that halves its records at least: every fold then frees what the next one reads anew, so a record
+/// is read again about once, and a group's repeated rows do not wait in memory for the owner phase.
 /// The compact's block map and index (and the image reclaim's lists) are one scratch arena of this call on the table's
 /// own breaker slot owner (`OpArena::own_owner_kind`: the allocator's road, charged to that owner under its kind) when
 /// they may reach `ARENA_SCRATCH_MIN` (LEDGER2 step 5's rule: a smaller cut asks no owner and stays uncharged, where a
 /// `Vec` was); a carve it refuses is the statement's out of memory (`Err` with the error stashed), where the allocator's
 /// `Vec` aborted.
 unsafe fn folded_in_memory(ctx: *mut Ctx, st: *mut AggState) -> Result<bool, i64> {
-    use gravity_abi::breaker::{T1_FLOOR, T1_NOFOLD};
+    use gravity_abi::breaker::{T1_FLOOR, T1_FOLD_FIRST, T1_NOFOLD};
     use gravity_fn::arena::{AVec, Kind, OpArena};
     let (t, layout) = ((*st).t.ptr(), &*(*st).layout.ptr());
     // a never-compacted table that started small (`T1_GROWS`, pass 1's bare table) still grows its pool in place first
     let nofold = (*t).flags & (T1_NOFOLD | gravity_abi::breaker::T1_GROWS) == T1_NOFOLD;
-    if (*t).flags & (T1_HOLD | T1_FLOOR) == T1_FLOOR && !nofold && (*t).buffered != 0 && floor_grown(ctx, t) {
+    let raises = |k: SlotKind| matches!(k, SlotKind::SumF64 | SlotKind::SumF32 | SlotKind::F64Accum | SlotKind::AggState);
+    let folds = (*t).flags & (T1_HOLD | T1_NOFOLD) == 0 && (*t).buffered != 0 && !layout.slot_kinds().iter().any(|&k| raises(k));
+    let floor = (*t).flags & (T1_HOLD | T1_FLOOR) == T1_FLOOR && !nofold && (*t).buffered != 0;
+    let mut first = floor && folds && (*t).pool_growth() != 0 && (*t).nblocks as u64 * (*t).block_bytes as u64 >= T1_FOLD_FIRST;
+    if floor && !first && floor_grown(ctx, t) {
         return Ok(true);
     }
-    let raises = |k: SlotKind| matches!(k, SlotKind::SumF64 | SlotKind::SumF32 | SlotKind::F64Accum | SlotKind::AggState);
-    if (*t).flags & (T1_HOLD | T1_NOFOLD) != 0 || (*t).buffered == 0 || layout.slot_kinds().iter().any(|&k| raises(k)) {
+    if !folds {
         return Ok(false);
     }
     let refused = |r: gravity_fn::arena::Refused| crate::ops::agg::trans::entries::failed(crate::ops::agg::trans::entries::out_of_memory(r.bytes as usize));
@@ -331,9 +337,22 @@ unsafe fn folded_in_memory(ctx: *mut Ctx, st: *mut AggState) -> Result<bool, i64
         let before = (*t).next_block;
         let mut index = AVec::<u32>::new();
         index.resize(&a, (2 * (*t).longest_chain()).max(2).next_power_of_two(), 0).map_err(refused)?;
-        T1::compact(t, index.as_mut_slice(&a), map.as_mut_slice(&a), &mut |into, from| Rec::at(into, layout).fold_newer(&Rec::at(from as *mut u8, layout)).is_ok());
+        let (_, whole) = T1::compact(t, index.as_mut_slice(&a), map.as_mut_slice(&a), if first { 2 } else { 3 }, &mut |into, from| Rec::at(into, layout).fold_newer(&Rec::at(from as *mut u8, layout)).is_ok());
         // the newest carve back: the map's growth below extends it in place
         index.release(&a);
+        if first {
+            if whole && 2 * ((*t).nblocks - (*t).next_block) >= (*t).nblocks && T1::drain(t) {
+                crate::table::img_reclaim::reclaim(t, &a).map_err(refused)?;
+                return Ok(true);
+            }
+            if floor_grown(ctx, t) {
+                return Ok(true);
+            }
+            // the floor is spent or refused: the folds from here on are what stops a spill
+            first = false;
+            map.resize(&a, (*t).nblocks as usize, 0).map_err(refused)?;
+            continue;
+        }
         let free = |t: *mut T1| 4 * ((*t).nblocks - (*t).next_block) >= (*t).nblocks;
         let (mut room, mut grew) = (free(t), false);
         while !room && pool_grown(ctx, t) {

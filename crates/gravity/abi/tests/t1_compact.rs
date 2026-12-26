@@ -59,7 +59,7 @@ impl Fold {
         let before = self.records(t).iter().map(|r| r.2).sum::<i64>();
         let mut index = vec![0u32; (2 * unsafe { (*t).longest_chain() }).max(2).next_power_of_two()];
         let mut map = vec![0u32; unsafe { (*t).nblocks } as usize];
-        let held = unsafe { T1::compact(t, &mut index, &mut map, &mut |into, from| Rec::at(into, l).fold(&Rec::at(from as *mut u8, l)).is_ok()) };
+        let (held, _) = unsafe { T1::compact(t, &mut index, &mut map, 3, &mut |into, from| Rec::at(into, l).fold(&Rec::at(from as *mut u8, l)).is_ok()) };
         let recs = self.records(t);
         assert_eq!(held as usize, recs.len(), "the records held");
         assert_eq!(recs.iter().map(|r| r.2).sum::<i64>(), before, "no row lost or doubled");

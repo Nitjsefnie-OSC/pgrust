@@ -2772,6 +2772,9 @@ pub const T1_SHARE_MIN: u64 = 8192;
 /// The copies after which a bypassing table's cache is judged: it goes (`DEDUPE_OFF`) where fewer than one image was
 /// found for eight copied.
 pub const T1_SHARE_TRIAL: u64 = 8192;
+/// The pool bytes from which a `T1_FLOOR` table folds its records by key before it doubles (kernels `folded_in_memory`):
+/// the doubling takes as much memory again, and a smaller one is not worth reading the pool once more.
+pub const T1_FOLD_FIRST: u64 = 32 << 20;
 /// The dedupe word of a table whose texts do not repeat (odd, as a count is; no address has the top bit).
 const DEDUPE_OFF: u64 = 1 << 63 | 1;
 /// The words behind a dedupe cache's pairs: the images found, the images copied.
@@ -4133,10 +4136,11 @@ impl T1 {
     /// key at its front, a later one folded in by `fold(into, from)` (false: kept as its own, as a buffer may hold a key
     /// twice and the merge folds them); its emptied tail blocks are dropped and the kept blocks packed down to the pool's
     /// start in pool order (a block's new index is its rank, never above its own), so the freed blocks are taken again.
-    /// `index`: scratch, a power of two at least twice `longest_chain`; `map`: scratch, `nblocks` long. The records held.
+    /// `index`: scratch, a power of two at least twice `longest_chain`; `map`: scratch, `nblocks` long; `most`: the records
+    /// of four read that the sample may keep for the fold to go on. The records held, and whether every chain was folded.
     /// # Safety
     /// `this` is a live table with no appender open; `fold` writes `into` only.
-    pub unsafe fn compact(this: *mut T1, index: &mut [u32], map: &mut [u32], fold: &mut dyn FnMut(*mut u8, *const u8) -> bool) -> u64 {
+    pub unsafe fn compact(this: *mut T1, index: &mut [u32], map: &mut [u32], most: u64, fold: &mut dyn FnMut(*mut u8, *const u8) -> bool) -> (u64, bool) {
         let (rec, nk, br, parts) = ((*this).layout.size() as usize, (*this).layout.nkeys(), (*this).block_recs as usize, (*this).parts());
         let (first, next, heads, bb) = ((*this).first(), (*this).next(), (*this).heads(), (*this).block_bytes as usize);
         let (mask, ibits, depth) = (index.len() - 1, index.len().trailing_zeros(), Depth::part((*this).pbits as u32).unwrap_or(Depth::TOP));
@@ -4214,13 +4218,13 @@ impl T1 {
             *next.add(wb as usize) = NO_BLOCK;
             *heads.add(part) = ((bb - wi * rec) as u64) << HEAD_LEFT | ((*this).block_ptr(wb) as usize + wi * rec) as u64;
             // a key's partition is its hash's top bits, so the chains sample the keys alike: once the chains folded so far
-            // read `COMPACT_SAMPLE` records, a fold keeping three quarters of them frees too little to stop a spill, and the
-            // walk over the other chains is not paid
+            // read `COMPACT_SAMPLE` records, a fold keeping more than `most` quarters of them frees too little (three stop no
+            // spill), and the walk over the other chains is not paid
             (s_read, s_held) = (s_read + read as u64, s_held + (held - start));
-            sampled = s_read >= T1::COMPACT_SAMPLE && 4 * s_held > 3 * s_read;
+            sampled = s_read >= T1::COMPACT_SAMPLE && 4 * s_held > most * s_read;
         }
         ((*this).next_block, (*this).buffered) = (T1::pack_blocks(this, map), held);
-        held
+        (held, !sampled)
     }
 
     /// spillopt #5 (hybrid T1): after its host wrote the chains of the partitions `out` names (bit `part % 64` of word

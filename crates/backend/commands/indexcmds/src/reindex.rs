@@ -700,6 +700,9 @@ fn ReindexRelationConcurrently<'mcx>(
 
     let mut heap_relation_ids: mcx::PgVec<'mcx, Oid> = mcx::PgVec::new_in(mcx);
     let mut index_ids: mcx::PgVec<'mcx, ReindexIndexInfo> = mcx::PgVec::new_in(mcx);
+    // Held open until the session locks are taken: the functions of a later index's expressions could drop or
+    // reindex these (CheckTableNotInUse stops them).
+    let mut phase1_rels: Vec<types_rel::Relation<'mcx>> = Vec::new();
 
     let relkind = lsyscache::get_rel_relkind(relationOid)? as u8;
     match relkind {
@@ -734,7 +737,7 @@ fn ReindexRelationConcurrently<'mcx>(
                 pgrc_refuse_concurrent_reindex(&heapRelation)?;
             }
             for &cell_oid in index_list.iter() {
-                collect_index_for_concurrent_reindex(mcx, cell_oid, &mut index_ids)?;
+                collect_index_for_concurrent_reindex(mcx, cell_oid, &mut index_ids, &mut phase1_rels)?;
             }
 
             let toast_oid = heapRelation.rd_rel.reltoastrelid;
@@ -743,7 +746,7 @@ fn ReindexRelationConcurrently<'mcx>(
                 heap_relation_ids.push(toast_oid);
                 let toast_indexes = relcache::indexlist::RelationGetIndexList(mcx, toast_oid)?;
                 for &cell_oid in toast_indexes.iter() {
-                    collect_index_for_concurrent_reindex(mcx, cell_oid, &mut index_ids)?;
+                    collect_index_for_concurrent_reindex(mcx, cell_oid, &mut index_ids, &mut phase1_rels)?;
                 }
                 toastRelation.close(types_rel::NoLock)?;
             }
@@ -893,7 +896,7 @@ fn ReindexRelationConcurrently<'mcx>(
         relation_locks.push(newIndexRel.rd_lockInfo.lockRelId);
 
         indexam::index_close(indexRel, types_rel::NoLock)?;
-        indexam::index_close(newIndexRel, types_rel::NoLock)?;
+        phase1_rels.push(newIndexRel);
 
         guc::AtEOXact_GUC(false, save_nestlevel);
         guard.restore();
@@ -918,6 +921,7 @@ fn ReindexRelationConcurrently<'mcx>(
     for lockrelid in relation_locks.iter() {
         lmgr::LockRelationIdForSession(lockrelid, ShareUpdateExclusiveLock)?;
     }
+    drop(phase1_rels);
 
     snapmgr::PopActiveSnapshot()?;
     xact::CommitTransactionCommand()?;
@@ -1132,6 +1136,7 @@ fn collect_index_for_concurrent_reindex<'mcx>(
     mcx: Mcx<'mcx>,
     cell_oid: Oid,
     index_ids: &mut mcx::PgVec<'mcx, ReindexIndexInfo>,
+    phase1_rels: &mut Vec<types_rel::Relation<'mcx>>,
 ) -> PgResult<()> {
     let index_relation = indexam::index_open(mcx, cell_oid, ShareUpdateExclusiveLock)?;
     let form = index_relation.rd_index.as_ref().expect("index relation");
@@ -1175,6 +1180,8 @@ fn collect_index_for_concurrent_reindex<'mcx>(
             am_id: InvalidOid,
             safe: false,
         });
+        phase1_rels.push(index_relation);
+        return Ok(());
     }
     indexam::index_close(index_relation, types_rel::NoLock)
 }

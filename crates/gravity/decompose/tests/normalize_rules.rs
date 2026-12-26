@@ -1026,6 +1026,28 @@ fn a_group_of_percentiles_needs_no_sort() {
     assert_eq!(sorts(&swap(&format!("{half}{value}"), &null)), (true, false), "a NULL fraction");
 }
 
+/// Grouping sets keep a percentile's values and a numeric sum's state in their records too (`Shape::recorded`), in a set's
+/// own group and in the tagged group of all sets; and no set is folded from the records of a finer one that hold such
+/// lists, which the finer set still emits.
+#[test]
+fn grouping_sets_hold_no_hosted_percentile() {
+    for (plan, percentiles) in [
+        (include_str!("../../lowerv4/tests/fixtures/m6/m6x-057.plan"), true),
+        (include_str!("../../lowerv4/tests/fixtures/m6/m6x-058.plan"), true),
+        (include_str!("../../lowerv4/tests/fixtures/m6/m6x-059.plan"), false),
+    ] {
+        let ctx = MemoryContext::new("normalize");
+        let fx = gravity_decompose::corpus::load(ctx.mcx(), plan).unwrap();
+        let arena = gravity_program::Arena::new(1 << 22);
+        let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).expect("the grouping sets map");
+        let (mut out, name) = (String::new(), plan.lines().next().unwrap());
+        gravity_decompose::dump::dump(&g, &mut out).unwrap();
+        assert_eq!((out.contains("AvgNumDyn"), out.contains("SumNumDyn")), (true, true), "{name}");
+        assert!(g.groups.iter().all(|g| percentiles == g.aggs.iter().any(|a| a.fnoid == 3974)), "{name}");
+        assert!(g.cascades.is_empty(), "{name}");
+    }
+}
+
 /// Over an incremental Sort, which no group absorbs, a percentile's groups come one by one (hosted states of 16 KiB each,
 /// freed group by group), and a numeric sum's stay in their table with their state in the record (`Shape::recorded`): a
 /// table of hosted states held them all to the input's end.

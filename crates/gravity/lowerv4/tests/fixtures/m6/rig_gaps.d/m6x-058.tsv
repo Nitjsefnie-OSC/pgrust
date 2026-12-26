@@ -1,0 +1,1 @@
+percentile_cont kept as a list (value_list.rs): the crate rig binds its owners with a work_mem of 0 and no statement grant, so the list's first image chunk (64 KiB, hostimpl arena pin) trips a debug build's count of pins past the grant (driver mem/grow.rs C10); the server runner judges it, and gravity_fn value_list's unit tests its arithmetic

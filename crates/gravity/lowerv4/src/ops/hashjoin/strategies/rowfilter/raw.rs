@@ -24,6 +24,12 @@ impl Words {
         *self.at.add(at) |= m;
     }
 
+    /// The word `set` writes for `h`, hinted ahead of it.
+    #[inline(always)]
+    pub(crate) fn hint(&self, h: KeyHash) {
+        gravity_abi::breaker::prefetch_read(self.at.wrapping_add(place(h, self.fb).0) as *const u8);
+    }
+
     /// A partitioned merge's job (the jobs share the words): `h`'s bits ORed in atomically.
     ///
     /// # Safety

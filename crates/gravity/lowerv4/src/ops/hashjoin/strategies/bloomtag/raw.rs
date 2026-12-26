@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
+use gravity_abi::breaker::{prefetch_read, FOLD_PF};
 
 /// The KeyHash directory over every record: 2^bits heads at <= 1/2 load (rt.rs `dir_bits`), each head its chain's first
 /// record + 1 with the tags of its records above; each record inserted at its chain's head (LIFO). Under join.mult a
@@ -22,23 +23,37 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<(u8, usize)> {
     let fifo = rd::<u8>(t.d, ALLOW) & crate::ops::hashjoin::build::A_FIFO != 0; // pushed last to first: chains in record order
     // join.dedup: a copy of a record its chain holds stays unchained (dedup.rs)
     let (dedup, mut dropped) = (rd::<u8>(t.d, crate::ops::hashjoin::build::FLAGS) & crate::ops::hashjoin::build::F_DEDUP != 0 && !t.compact && !mult, 0usize);
-    for n in 0..t.n {
-        let i = if fifo { t.n - 1 - n } else { n };
-        let h = t.hash(i);
-        if let Some(w) = &rf {
-            w.set(h);
+    // heads and words are two random lines a record: a batch's are hinted first, so their misses overlap
+    let mut hs = [KeyHash::word(0); FOLD_PF];
+    // bounded("the build's records, FOLD_PF at a time")
+    for from in (0..t.n).step_by(FOLD_PF) {
+        let at = |k: usize| if fifo { t.n - 1 - from - k } else { from + k };
+        let hs = &mut hs[..FOLD_PF.min(t.n - from)];
+        for (k, x) in hs.iter_mut().enumerate() {
+            let h = t.hash(at(k));
+            if let Some(w) = &rf {
+                w.hint(h);
+            }
+            prefetch_read(heads.add(h.home(bits, Depth::TOP)) as *const u8);
+            *x = h;
         }
-        let s = heads.add(h.home(bits, Depth::TOP));
-        if mult && crate::ops::hashjoin::strategies::multiplicity::collapse(t, *s & IDX, i).is_some() {
-            continue;
+        for (k, &h) in hs.iter().enumerate() {
+            let i = at(k);
+            if let Some(w) = &rf {
+                w.set(h);
+            }
+            let s = heads.add(h.home(bits, Depth::TOP));
+            if mult && crate::ops::hashjoin::strategies::multiplicity::collapse(t, *s & IDX, i).is_some() {
+                continue;
+            }
+            if dedup && crate::ops::hashjoin::strategies::dedup::seen(t, *s & IDX, i) {
+                dropped += 1;
+                continue;
+            }
+            let l = t.link(i);
+            *l = (*l & !LOW) | (*s & IDX);
+            *s = (*s & !IDX) | (i as u64 + 1) | if tags { bit(h) } else { 0 };
         }
-        if dedup && crate::ops::hashjoin::strategies::dedup::seen(t, *s & IDX, i) {
-            dropped += 1;
-            continue;
-        }
-        let l = t.link(i);
-        *l = (*l & !LOW) | (*s & IDX);
-        *s = (*s & !IDX) | (i as u64 + 1) | if tags { bit(h) } else { 0 };
     }
     if dropped > 0 {
         fires::fire_shared("exec.join.dedup"); // shapecheck fire signal: a lay-out left copies unchained

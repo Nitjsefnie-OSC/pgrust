@@ -141,6 +141,16 @@ fn scan_filtered(qd: &QueryDesc, id: i32) -> Option<f64> {
     Some(cells.iter().zip(s.instr.iter()).filter(|(x, _)| x.0 == id && x.1 == 2).map(|(_, &v)| v).sum::<u64>() as f64)
 }
 
+/// A Subquery Scan's Rows Removed by Filter where its frame counts rows where they leave a node (lowerv4 frame/instr.rs
+/// `filters_counted`, no `Ctr::Filtered1` cell of its own): its plan's rows but the `rows` it returned. 0 otherwise.
+fn subquery_filtered(qd: &QueryDesc, id: i32, rows: f64) -> f64 {
+    let cell = qd.serve.as_ref().is_some_and(|s| s.a.program.instr.iter().any(|x| x.0 == id && x.1 == 2));
+    if cell || !gravity_decompose::explain::is_filtered_subquery(qd.plannedstmt(), id) {
+        return 0.0;
+    }
+    child_rows(qd, id).map_or(0.0, |n| (n - rows).max(0.0))
+}
+
 /// An Index Scan's rows its walk's qual dropped before the program's Filter saw them (hosts `BitmapCounts::FILTERED` of
 /// its site: the node is the only Index Scan over its heap and index, one plain index site walks them); `None` otherwise.
 fn index_filtered(qd: &QueryDesc, id: i32) -> Option<u64> {
@@ -362,7 +372,7 @@ fn served_instrument(qd: &QueryDesc, id: i32) -> Option<Instrumentation> {
         nloops: loops,
         // a bitmap heap scan's walk drops rows by its qual before the program's Filter (its site's count)
         // a pgrcolumnar scan's: not kept (-1, absent), see `granule_scan`
-        nfiltered1: if granule_scan(qd, id) || once { -1.0 } else { filtered(2) + bitmap_counts(qd, id).filter(|b| b.0 == id).map_or(0.0, |b| b.1[4] as f64) + index_filtered(qd, id).unwrap_or(0) as f64 },
+        nfiltered1: if granule_scan(qd, id) || once { -1.0 } else { filtered(2) + bitmap_counts(qd, id).filter(|b| b.0 == id).map_or(0.0, |b| b.1[4] as f64) + index_filtered(qd, id).unwrap_or(0) as f64 + subquery_filtered(qd, id, rows) },
         // a bitmap heap scan's Rows Removed by Index Recheck: its site's recheck count
         // (the host's where its walk rechecks, the program's Filtered2 where a morsel form's filter does)
         nfiltered2: if once { -1.0 } else { filtered(3) + bitmap_counts(qd, id).filter(|b| b.0 == id).map_or(0.0, |b| b.1[3] as f64) },

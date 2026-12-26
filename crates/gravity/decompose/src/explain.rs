@@ -24,6 +24,12 @@ pub fn is_silent_write(stmt: &PlannedStmt<'_>, id: i32) -> bool {
     located(cx.mcx(), stmt, id).and_then(|(_, n)| n.as_modify_table()).is_some_and(|m| m.returningLists.is_nil())
 }
 
+/// Node `id` is a Subquery Scan with a filter: every row its plan hands it is one it returns or removes.
+pub fn is_filtered_subquery(stmt: &PlannedStmt<'_>, id: i32) -> bool {
+    let cx = mcx::MemoryContext::new_bump("GravityExplainScan"); // the walk's path: gone with the call
+    located(cx.mcx(), stmt, id).and_then(|(_, n)| n.as_subquery_scan()).is_some_and(|s| !s.scan.plan.qual.is_nil())
+}
+
 /// Node `id`'s heap and index when it is an Index Only Scan and the only one over them in the statement's plan tree and
 /// its subplans (a site that walks that index for its heap's rows is then this node's); `None` otherwise.
 pub fn sole_index_only(stmt: &PlannedStmt<'_>, id: i32) -> Option<(u32, u32)> {

@@ -1,6 +1,7 @@
 # EXPLAIN ANALYZE of statements whose nodes run more than once or not at all: an inner bitmap scan, SubPlans (one with
 # a LIMIT that runs again), an inner over an aggregate, a CTE's write without RETURNING, a merge join and an empty
-# hash build. Every node prints its rows and loops, PostgreSQL's where both engines read the node alike.
+# hash build; filters above a window, a LIMIT and one that runs again. Every node prints its rows and loops,
+# PostgreSQL's where both engines read the node alike.
 
 setup
 {
@@ -62,9 +63,18 @@ step silent	{
  EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
  WITH u AS (UPDATE ic_a SET k = k + 1 WHERE id < 5) SELECT count(*) FROM ic_d;
 }
+step removed	{
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT * FROM (SELECT f, id, max(id) OVER (PARTITION BY f) AS top FROM ic_r) z WHERE top - id < 100;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT * FROM (SELECT f, id FROM ic_r ORDER BY m, id LIMIT 500) z WHERE f = 3;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT d.id, z.id FROM ic_d d, LATERAL (SELECT r.id, r.m FROM ic_r r WHERE r.f = d.id ORDER BY r.id LIMIT 5) z WHERE z.m = 1;
+}
 teardown	{ ROLLBACK; }
 
 permutation bitmap
 permutation lateral
 permutation merge
 permutation lookup least result arr empty silent
+permutation removed

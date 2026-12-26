@@ -178,3 +178,53 @@ Aggregate (actual rows=1.00 loops=1)
   ->  Seq Scan on ic_d (actual rows=11.00 loops=1)       
 (7 rows)
 
+
+starting permutation: removed
+step removed: 
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT * FROM (SELECT f, id, max(id) OVER (PARTITION BY f) AS top FROM ic_r) z WHERE top - id < 100;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT * FROM (SELECT f, id FROM ic_r ORDER BY m, id LIMIT 500) z WHERE f = 3;
+ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+ SELECT d.id, z.id FROM ic_d d, LATERAL (SELECT r.id, r.m FROM ic_r r WHERE r.f = d.id ORDER BY r.id LIMIT 5) z WHERE z.m = 1;
+
+QUERY PLAN                                                               
+-------------------------------------------------------------------------
+Subquery Scan on z (actual rows=100.00 loops=1)                          
+  Filter: ((z.top - z.id) < 100)                                         
+  Rows Removed by Filter: 1900                                           
+  ->  WindowAgg (actual rows=2000.00 loops=1)                            
+        Window: w1 AS (PARTITION BY ic_r.f)                              
+        ->  Index Scan using ic_r_f on ic_r (actual rows=2000.00 loops=1)
+              Index Searches: 1                                          
+Gravity: driver road, 2 pipelines, 2 sites                               
+  p1  emit (NoDrivingSite)                                               
+  Program: admitted, shape GRAPH                                         
+(10 rows)
+
+QUERY PLAN                                                      
+----------------------------------------------------------------
+Subquery Scan on z (actual rows=49.00 loops=1)                  
+  Filter: (z.f = 3)                                             
+  Rows Removed by Filter: 451                                   
+  ->  Limit (actual rows=500.00 loops=1)                        
+        ->  Sort (actual rows=500.00 loops=1)                   
+              Sort Key: ic_r.m, ic_r.id                         
+              Sort Method: top-N heapsort  Memory: 44kB         
+              ->  Seq Scan on ic_r (actual rows=2000.00 loops=1)
+(8 rows)
+
+QUERY PLAN                                                                        
+----------------------------------------------------------------------------------
+Nested Loop (actual rows=8.00 loops=1)                                            
+  ->  Seq Scan on ic_d d (actual rows=11.00 loops=1)                              
+  ->  Subquery Scan on z (actual rows=0.73 loops=11)                              
+        Filter: (z.m = 1)                                                         
+        Rows Removed by Filter: 4                                                 
+        ->  Limit (actual rows=4.55 loops=11)                                     
+              ->  Index Scan using ic_r_pkey on ic_r r (actual rows=4.55 loops=11)
+                    Filter: (f = d.id)                                            
+                    Rows Removed by Filter: 219                                   
+                    Index Searches: 11                                            
+(10 rows)
+

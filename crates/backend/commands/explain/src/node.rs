@@ -1540,6 +1540,11 @@ pub fn ExplainNode<'mcx>(
                     ExplainCloseGroup("Target Table", None, true, es)?;
                 }
             }
+            // Before the properties below: they are the ModifyTable node's own, and make no valid JSON or YAML in the
+            // list of its targets.
+            if labeltargets {
+                ExplainCloseGroup("Target Tables", Some("Target Tables"), false, es)?;
+            }
             // ON CONFLICT stanza (show_modifytable_info, explain.c:4674).
             if mt.onConflictAction != 0 {
                 let resolution = if mt.onConflictAction
@@ -1659,9 +1664,6 @@ pub fn ExplainNode<'mcx>(
                         crate::format::ExplainPropertyFloat("Tuples Skipped", None, skipped, 0, es)?;
                     }
                 }
-            }
-            if labeltargets {
-                ExplainCloseGroup("Target Tables", Some("Target Tables"), false, es)?;
             }
         }
         _ => unreachable!(),

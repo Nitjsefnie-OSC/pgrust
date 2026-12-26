@@ -323,6 +323,10 @@ impl Facts for RelcacheFacts<'_> {
         x
     }
 
+    fn att_nulls(&self, relid: u32, attno: i16) -> Option<u32> {
+        stats_nulls(self.mcx, relid as Oid, attno)
+    }
+
     /// pgrc's footer width less its 4-byte header (pgrc_write facts' `VARLENA_HEADER_BYTES`), else ANALYZE's `stawidth`
     /// less a short value's 1-byte header (analyze.c's `VARSIZE_ANY` of the stored datum); any other table's `stawidth` so.
     fn att_value_bytes(&self, relid: u32, attno: i16) -> Option<u32> {
@@ -1019,6 +1023,14 @@ fn stats_width(mcx: Mcx<'_>, relid: Oid, attno: i16) -> Option<u32> {
     }
     let w = syscache_seams::lookup_pg_statistic_bundle::call(mcx, relid, attno, false).ok().flatten()?.stawidth;
     u32::try_from(w).ok().filter(|&w| w > 0)
+}
+
+/// ANALYZE's NULL share of column `attno` (`stanullfrac`) in thousandths, none without statistics.
+fn stats_nulls(mcx: Mcx<'_>, relid: Oid, attno: i16) -> Option<u32> {
+    if !syscache_seams::lookup_pg_statistic_bundle::is_installed() {
+        return None;
+    }
+    Some((syscache_seams::lookup_pg_statistic_bundle::call(mcx, relid, attno, false).ok().flatten()?.stanullfrac * 1000.0) as u32)
 }
 
 fn stats_distinct(mcx: Mcx<'_>, relid: Oid, attno: i16, rows: u64) -> Option<u64> {

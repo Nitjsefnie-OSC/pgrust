@@ -189,7 +189,7 @@ mod tests {
             slot: 0, build: 0, probe: None, payload: vec![1], allow: A_DENSE, words: VCell::new(1), rec: VCell::new(24),
             range: VCell::new(true), vbits: VCell::new(vbits), kept: RefCell::new(Vec::new()), rel: VCell::new([0; crate::ops::hashjoin::layout::REL_WORDS]), mult: VCell::new(false), dedup: VCell::new(0),
             swapped: false, hoist: VCell::new(None), form: VCell::new(None), valued: VCell::new([0; crate::ops::hashjoin::layout::REL_WORDS]),
-            bits: VCell::new(None), fp: crate::ops::hashjoin::strategies::payload_fp::FpCols::NONE, fp_live: Default::default(),
+            bits: VCell::new(None), fp: crate::ops::hashjoin::strategies::payload_fp::FpCols::NONE, fp_live: Default::default(), side: Default::default(),
         };
         let mut pb = ProgramBuilder::new();
         let core = env::declare(&mut pb);

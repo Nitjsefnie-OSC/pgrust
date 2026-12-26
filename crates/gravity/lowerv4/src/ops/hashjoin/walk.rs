@@ -112,7 +112,19 @@ impl Probe<'_> {
         let mut r = RowVals { row: crate::cell::Row { cells: mcx::to_vec_in(&row.row.cells[..], m) }, vals: mcx::to_vec_in(&row.vals[..], m), cols: mcx::to_vec_in(&row.cols[..], m), carry: carry.copy_in(m), next: row.at, at: row.at };
         let (one, zero) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, 0));
         let mut links = crate::lx::FpLinks::NONE;
+        let side = match *rec {
+            Rec::At(r, link) => crate::ops::hashjoin::side::of(b, &self.sh, hv.base, r, link),
+            Rec::Words(..) => None,
+        };
         for (i, c) in self.sh.kept.borrow().iter().enumerate() {
+            if let Some(j) = self.sh.side_at(i) {
+                let Some(s) = &side else { crate::refuse!(self.node, crate::admit::refusal::Reason::Bug { payload: "a record's image read without the record" }) };
+                let (w, bit) = s.column(b, j);
+                let null = b.icmp(IntCond::Ne, bit, zero);
+                r.row.cells.push_in(Cell::of_record(c.rep, c.typid, c.num, crate::ops::hashjoin::build_side::home_of(c, self.life), i as u16, Nullable::Maybe));
+                r.vals.push_in((w, Some(null)));
+                continue;
+            }
             let mut w = match *rec {
                 Rec::At(r, _) => b.load(Type::I64, r, self.sh.pay_off(i)),
                 Rec::Words(w, _, _) => w[i],

@@ -199,6 +199,8 @@ struct BuildEnd<'g> {
     guard: Option<(u16, u8)>,
     /// PS1-22: the build's one key is a text fingerprint (`F_FP128`).
     fp128: bool,
+    /// join.side: the payload columns that may lie outside the records (side.rs `candidates`).
+    side: u64,
 }
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
@@ -264,7 +266,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
         Err(w) => (0, Some(w)),
     };
     let fp128 = matches!(&decls[..], [d] if crate::ops::hashjoin::strategies::rtfilter::text_fp_key(&d.key));
-    mcx::pg_box_dyn!(mcx, BuildEnd { sh, facts: gx.facts, keys, node, hoist, compact: Default::default(), range0: Default::default(), keep, marks, spill, why, br, arms: run, foreign, guard, fp128 } => dyn EndMech + 'g)
+    let plain = !run && !keep && !marks && hoist.is_none() && keys.len() > 1 && sh.fp.cols().is_empty();
+    let side = if plain { crate::ops::hashjoin::side::candidates(gx, k, &sh.payload) } else { 0 };
+    mcx::pg_box_dyn!(mcx, BuildEnd { side, sh, facts: gx.facts, keys, node, hoist, compact: Default::default(), range0: Default::default(), keep, marks, spill, why, br, arms: run, foreign, guard, fp128 } => dyn EndMech + 'g)
 }
 
 /// D4054: where build end `k` (graph pipeline `k`, slot `slot`) stands among the program pipelines that append its records.
@@ -364,7 +368,7 @@ pub(crate) fn make_swapped<'g>(px: &mut Px<'g, '_>, s: &Swap) -> PgBox<'g, dyn E
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(crate::rep::keylane::USER_BATCHES) })
     }
     let br = crate::frame::iface::breaker_of(&px.gx.pipelines()[s.build].desc).unwrap_or(Breaker::sized(BreakerKind::HashBuild, 0));
-    mcx::pg_box_dyn!(px.mcx(), BuildEnd { sh, facts: px.gx.facts, keys, node, hoist: None, compact: Default::default(), range0: Default::default(), keep: false, marks: false, spill: 0, why: Some(NoSpill::BuildSwapped), br, arms: false, foreign: false, guard: None, fp128 } => dyn EndMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), BuildEnd { side: 0, sh, facts: px.gx.facts, keys, node, hoist: None, compact: Default::default(), range0: Default::default(), keep: false, marks: false, spill: 0, why: Some(NoSpill::BuildSwapped), br, arms: false, foreign: false, guard: None, fp128 } => dyn EndMech + 'g)
 }
 
 
@@ -585,7 +589,11 @@ impl EndMech for BuildEnd<'_> {
         if live != 0 {
             fires::fire("join.payload_fp"); // shapecheck fire signal (join.payload_fp): the build stores its text payloads' Fp128 words
         }
-        let full = 8 * (words + 1 + self.sh.payload.len() + crate::ops::hashjoin::layout::null_words(self.sh.payload.len()) + 2 * live.count_ones() as usize);
+        // join.side: words alone, a by-reference column's bytes are an image of their own already
+        let word = |i: usize| self.sh.payload.get(i).and_then(|&a| row.col(a)).is_some_and(|c| matches!(c.cell.rep, Rep::Word { .. }));
+        let side = (0..64).filter(|&i| self.side >> i & 1 == 1 && word(i)).fold(0u64, |m, i| m | 1 << i);
+        self.sh.side.set(if side.count_ones() >= 2 { side } else { 0 });
+        let full = 8 * (words + 1 + self.sh.cols() + crate::ops::hashjoin::layout::null_words(self.sh.cols()) + 2 * live.count_ones() as usize);
         self.sh.fp_live.set(live);
         (self.sh.words.set(words as u8), self.sh.rec.set(full as u32), self.sh.range.set(words == 1));
         if self.arms {
@@ -625,6 +633,7 @@ impl EndMech for BuildEnd<'_> {
         let mut nulls = env.zero;
         let mut wide = mcx::pg_vec![in env.mcx; env.zero; crate::ops::hashjoin::layout::null_words(self.sh.payload.len())];
         let mut kept = Vec::with_capacity(self.sh.payload.len()); // alloc: Program
+        let mut out = mcx::pg_vec![in env.mcx];
         let (mut rel, mut quiet, mut compact) = ([0u64; crate::ops::hashjoin::layout::REL_WORDS], [0u64; crate::ops::hashjoin::layout::REL_WORDS], None);
         for (i, &a) in self.sh.payload.iter().enumerate() {
             let own;
@@ -705,6 +714,10 @@ impl EndMech for BuildEnd<'_> {
                 compact = Some((w, nul));
                 continue;
             }
+            if self.sh.side_at(i).is_some() {
+                out.push_in((w, nul));
+                continue;
+            }
             lx.b.store(p, self.sh.pay_off(i), w);
             if let Some((j, lo, hi)) = fpw {
                 lx.b.store(p, self.sh.fp_off(j), lo);
@@ -721,6 +734,35 @@ impl EndMech for BuildEnd<'_> {
                     *w = lx.b.int_bin(IntBinOp::Or, *w, bit);
                 }
             }
+        }
+        if let (Some(c), Some(none)) = (self.sh.side_col(), out.iter().map(|o| o.1).reduce(|x, y| lx.b.int_bin(IntBinOp::And, x, y))) {
+            // join.side: a row with a value among these columns keeps them in an image of its own
+            let (l_img, l_on) = (lx.b.create_block(&[]), lx.b.create_block(&[Type::I64]));
+            lx.b.cond_br(none, (l_on, &[env.zero]), (l_img, &[]));
+            lx.b.switch_to(l_img);
+            let n = lx.b.iconst(Type::I64, crate::ops::hashjoin::side::bytes(out.len() as u32) as i64);
+            let Some(space) = lx.space.take() else { crate::refuse!(self.node, Reason::Bug { payload: "a build's record without its region's space" }) };
+            let at = space.alloc(lx.b, RetainHome::Record(LifeId(self.sh.build as u16)), n);
+            lx.space = Some(space);
+            let mut bits = env.zero;
+            for (j, &(w, nul)) in out.iter().enumerate() {
+                lx.b.store(at, 8 * (1 + j as i32), w);
+                let (z, s) = (lx.b.conv(ConvOp::Zext, Type::I64, nul), lx.b.iconst(Type::I64, j as i64));
+                let bit = lx.b.int_bin(IntBinOp::Shl, z, s);
+                bits = lx.b.int_bin(IntBinOp::Or, bits, bit);
+            }
+            lx.b.store(at, 0, bits);
+            let (at, end) = (lx.b.conv(ConvOp::PtrToInt, Type::I64, at), lx.b.load(Type::I64, r, END as i32));
+            let off = lx.b.int_bin(IntBinOp::Sub, at, ri);
+            let far = lx.b.int_bin(IntBinOp::Sub, end, off);
+            lx.b.br(l_on, &[far]);
+            lx.b.switch_to(l_on);
+            let far = lx.b.block_params(l_on)[0];
+            lx.b.store(p, self.sh.word_off(c), far);
+            let (z, s) = (lx.b.conv(ConvOp::Zext, Type::I64, none), lx.b.iconst(Type::I64, (crate::ops::hashjoin::layout::LINK_NULLS + c) as i64));
+            let bit = lx.b.int_bin(IntBinOp::Shl, z, s);
+            nulls = lx.b.int_bin(IntBinOp::Or, nulls, bit);
+            fires::fire("join.side"); // shapecheck fire signal (join.side): a build keeps its mostly NULL columns outside its records
         }
         // D2854: each arm of a build's Arms run (B4d) lowers this end; the shape keeps one form for all of them. An end
         // outside a run that is made again (a MERGE's spooled form, writesubplan_cte_drain) keeps its last making's form
@@ -829,15 +871,19 @@ impl BuildEnd<'_> {
             fires::fire("lower.join.semikeys"); // shapecheck fire signal (D4904): a SEMI / ANTI build stamped to keep one record per key
         }
         st8(b, r, WORDS, self.sh.words.get());
-        st8(b, r, PAY, self.sh.payload.len() as u8);
-        st8(b, r, crate::ops::hashjoin::layout::PAY_HI, (self.sh.payload.len() >> 8) as u8);
+        st8(b, r, PAY, self.sh.cols() as u8);
+        st8(b, r, crate::ops::hashjoin::layout::PAY_HI, (self.sh.cols() >> 8) as u8);
         if self.compact.get() && self.sh.vbits.get() != 1 {
             st8(b, r, VBITS, self.sh.vbits.get());
         }
         st8(b, r, FLAGS, if self.sh.range.get() { F_RANGE } else { 0 } | if self.range0.get() { F_RANGE0 } else { 0 } | if self.compact.get() { F_COMPACT } else { 0 } | if self.fp128 { F_FP128 } else { 0 } | if self.dedup() { F_DEDUP } else { 0 } | if self.keys() { F_KEYS } else { 0 });
         let (rec, full) = (b.iconst(Type::I32, if self.compact.get() { 8 } else { self.sh.rec.get() as i64 }), b.iconst(Type::I32, self.sh.rec.get() as i64));
         (b.store(r, REC as i32, rec), b.store(r, FULL as i32, full));
+        let mut at = 0;
         for (i, c) in self.sh.kept.borrow().iter().enumerate() {
+            if self.sh.side_at(i).is_some() {
+                continue;
+            }
             let d = match c.rep {
                 _ if !self.sh.is_rel(i) => 0,
                 Rep::VarlenaPtr => D_VARLENA,
@@ -846,7 +892,12 @@ impl BuildEnd<'_> {
                 _ => 0,
             };
             let v = b.iconst(Type::I16, d as i64);
-            b.store(r, crate::ops::hashjoin::layout::desc_at(i) as i32, v);
+            b.store(r, crate::ops::hashjoin::layout::desc_at(at) as i32, v);
+            at += 1;
+        }
+        if let Some(c) = self.sh.side_col() {
+            let v = b.iconst(Type::I16, crate::ops::hashjoin::side::bytes(self.sh.side.get().count_ones()) as i64);
+            b.store(r, crate::ops::hashjoin::layout::desc_at(c) as i32, v);
         }
     }
 }

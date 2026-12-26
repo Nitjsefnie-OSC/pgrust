@@ -1,13 +1,13 @@
 //! W1 of the parallel-writes ladder (scratchpad/night/parallel-writes-design.md
 //! §4): receiver-level multi-insert buffering for the table-rewrite
 //! DestReceivers (intorel/transientrel receive — CREATE TABLE AS, SELECT
-//! INTO, and the matview datafill). Incoming rows are copied into a
-//! receiver-owned slot pool and flushed through `table_multi_insert`
+//! INTO, and the matview datafill). Incoming rows are formed in a
+//! receiver-owned context and flushed through `heap_insert_many`
 //! (one multi-insert WAL record per filled page) instead of one
 //! `table_tuple_insert` per row.
 //!
-//! Donor shape: commands/copy from.rs (CopyMultiInsertBuffer): same slot
-//! pool, same flush thresholds, same abort discipline (buffered-but-unflushed
+//! Donor shape: commands/copy from.rs (CopyMultiInsertBuffer): same
+//! flush thresholds, same abort discipline (buffered-but-unflushed
 //! copies are simply dropped on the statement's Err path — the receiver's
 //! shutdown, which flushes, only runs on success, and the aborted xact kills
 //! the flushed ones).
@@ -77,12 +77,9 @@ pub fn write_buffer_begin<'mcx>(rel: &Relation<'mcx>) -> Option<WriteMultiInsert
     }
 }
 
-/// Buffer one incoming row (the receiver's receive_slot body). The source
-/// slot is copied — the executor owns and recycles it — so the buffered image
-/// lives in the pool slot until flush. Oversized rows bypass the buffer:
-/// flush the older rows first (heap order stays arrival order), then
-/// single-insert so `heap_insert` owns the toast walk for exactly the rows
-/// the per-tuple path would toast.
+/// Buffer one incoming row (the receiver's receive_slot body), formed in the buffer's own context: the executor owns and
+/// recycles the slot. Oversized rows bypass the buffer: flush the older rows first (heap order stays arrival order), then
+/// single-insert so `heap_insert` owns the toast walk for exactly the rows the per-tuple path would toast.
 pub fn write_buffer_receive<'mcx>(
     mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
@@ -92,30 +89,20 @@ pub fn write_buffer_receive<'mcx>(
     options: i32,
     mut bistate: Option<&mut BulkInsertStateData>,
 ) -> PgResult<()> {
-    if buf.nused == buf.slots.len() {
-        buf.slots.push(crate::table_slot_create(mcx, rel)?);
+    let mut formed = exectuples::exec_copy_slot_heap_tuple(slot, mcx, buf.images.mcx())?;
+    let row = formed.as_tuple_mut();
+    let len = row.t_len as usize;
+    if row.has_external() || len > ::heapam::dml::TOAST_TUPLE_THRESHOLD {
+        drop(formed);
+        write_buffer_flush(rel, buf, cid, options, bistate.as_deref_mut())?;
+        return write_single_receive(mcx, rel, &mut buf.own, slot, cid, options, bistate);
     }
-    let idx = buf.nused;
-    exectuples::exec_copy_slot(&mut buf.slots[idx], slot, mcx, mcx)?;
-    let (len, external) = {
-        let t = match &buf.slots[idx] {
-            SlotData::BufferHeap(b) => b.base.tuple.as_ref(),
-            SlotData::Heap(h) => h.tuple.as_ref(),
-            _ => None,
-        }
-        .expect("heap-rel pool slot holds a tuple after exec_copy_slot");
-        (t.t_len as usize, t.has_external())
-    };
-    if external || len > ::heapam::dml::TOAST_TUPLE_THRESHOLD {
-        write_buffer_flush(mcx, rel, buf, cid, options, bistate.as_deref_mut())?;
-        // idx's copy sits past the (now empty) buffered prefix; insert it
-        // directly from its pool slot. The next receive reuses slot 0.
-        return crate::table_tuple_insert(mcx, rel, &mut buf.slots[idx], cid, options, bistate);
-    }
-    buf.nused += 1;
+    // SAFETY: the image lies in `buf.images`, which only a flush resets, after the view has gone from `buf.tuples`.
+    buf.tuples.push(unsafe { ::types_tuple::HeapTupleData::from_raw_parts(row.header_ptr().cast_mut(), row.t_len, row.t_self, row.t_tableOid) });
+    core::mem::forget(formed); // its image is the context's
     buf.bytes += len;
-    if buf.nused >= MAX_BUFFERED_TUPLES || buf.bytes >= MAX_BUFFERED_BYTES {
-        write_buffer_flush(mcx, rel, buf, cid, options, bistate)?;
+    if buf.tuples.len() >= MAX_BUFFERED_TUPLES || buf.bytes >= MAX_BUFFERED_BYTES {
+        write_buffer_flush(rel, buf, cid, options, bistate)?;
     }
     Ok(())
 }
@@ -142,25 +129,22 @@ pub fn write_single_receive<'mcx>(
     Ok(())
 }
 
-/// Flush the buffered prefix through one `table_multi_insert` call. Also the
-/// receiver-shutdown tail flush (runs before `table_finish_bulk_insert`,
-/// success path only).
+/// The buffered rows into the heap, a page's at a time. Also the receiver-shutdown tail flush (runs before
+/// `table_finish_bulk_insert`, success path only).
 pub fn write_buffer_flush<'mcx>(
-    mcx: Mcx<'mcx>,
     rel: &Relation<'mcx>,
     buf: &mut WriteMultiInsertBuffer<'mcx>,
     cid: CommandId,
     options: i32,
     bistate: Option<&mut BulkInsertStateData>,
 ) -> PgResult<()> {
-    if buf.nused == 0 {
-        return Ok(());
+    if !buf.tuples.is_empty() {
+        // C divergence: C inserts these rows one at a time; extend as that path does.
+        let r = ::heapam::heap_insert_many(rel, &mut buf.tuples, cid, options | ::tableam_vocab::TABLE_INSERT_SINGLE_PAGE_EXTEND, bistate);
+        buf.tuples.clear();
+        r?;
     }
-    let mut refs: Vec<&mut SlotData<'mcx>> = buf.slots[..buf.nused].iter_mut().collect();
-    // C divergence: C inserts these rows one at a time; extend as that path does.
-    let options = options | ::tableam_vocab::TABLE_INSERT_SINGLE_PAGE_EXTEND;
-    crate::table_multi_insert(mcx, rel, &mut refs, cid, options, bistate)?;
-    buf.nused = 0;
+    buf.images.reset();
     buf.bytes = 0;
     Ok(())
 }

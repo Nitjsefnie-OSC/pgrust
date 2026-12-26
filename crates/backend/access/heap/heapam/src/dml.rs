@@ -714,14 +714,19 @@ pub fn heap_multi_insert<'mcx>(
 
 /// Tuples a row by row caller formed, each as `heap_insert` would store it and in their order, a page's at a time; their
 /// `t_self` receive the TIDs. None is to be toasted (`heap_wants_toast`: `heap_insert`'s).
-pub fn heap_insert_many(relation: &RelationData<'_>, tuples: &mut [HeapTupleData<'_>], cid: CommandId) -> PgResult<()> {
+pub fn heap_insert_many(
+    relation: &RelationData<'_>,
+    tuples: &mut [HeapTupleData<'_>],
+    cid: CommandId,
+    options: i32,
+    bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+) -> PgResult<()> {
     let xid = xact_seams::get_current_transaction_id::call()?;
     for t in tuples.iter_mut() {
         debug_assert!(!needs_toast(relation, t));
-        heap_prepare_insert(relation, t, xid, cid, 0)?;
+        heap_prepare_insert(relation, t, xid, cid, options)?;
     }
-    // a relation extended by many pages hands them out through the free space map, in any order
-    place_tuples(relation, tuples, crate::hio::HEAP_INSERT_SINGLE_PAGE_EXTEND, None)
+    place_tuples(relation, tuples, options, bistate)
 }
 
 /// Whether `heap_insert` would toast this tuple.

@@ -115,7 +115,8 @@ impl HeldRows {
         if tuples.is_empty() {
             return Ok(());
         }
-        let r = heapam::heap_insert_many(heap, &mut tuples, self.cid);
+        // a relation extended by many pages hands them out through the free space map, in any order
+        let r = heapam::heap_insert_many(heap, &mut tuples, self.cid, tableam_vocab::TABLE_INSERT_SINGLE_PAGE_EXTEND, None);
         for l in &self.entries {
             l.borrow_mut().place(tuples[..if r.is_ok() { tuples.len() } else { 0 }].iter().map(|t| t.t_self));
         }

@@ -1,0 +1,40 @@
+Parsed test spec with 1 sessions
+
+starting permutation: cube sum
+step cube: 
+ SELECT a, b, c, d, id % 2 AS e, id % 3 AS f, count(*), grouping(a, b, c, d, id % 2, id % 3) FROM mgs WHERE id < 400
+ GROUP BY CUBE (a, b, c, d, id % 2, id % 3) ORDER BY 8 DESC, 1, 2, 3, 4, 5, 6 LIMIT 20;
+
+a|b|c|d|e|f|count|grouping
+-+-+-+-+-+-+-----+--------
+ | | | | | |  399|      63
+ | | | | |0|  133|      62
+ | | | | |1|  133|      62
+ | | | | |2|  133|      62
+ | | | |0| |  199|      61
+ | | | |1| |  200|      61
+ | | | |0|0|   66|      60
+ | | | |0|1|   66|      60
+ | | | |0|2|   67|      60
+ | | | |1|0|   67|      60
+ | | | |1|1|   67|      60
+ | | | |1|2|   66|      60
+ | | |0| | |   30|      59
+ | | |1| | |   31|      59
+ | | |2| | |   31|      59
+ | | |3| | |   31|      59
+ | | |4| | |   31|      59
+ | | |5| | |   31|      59
+ | | |6| | |   31|      59
+ | | |7| | |   31|      59
+(20 rows)
+
+step sum: 
+ SELECT count(*), sum(n), sum(g) FROM (SELECT count(*) AS n, grouping(a, b, c, d, id % 2, id % 3) AS g FROM mgs WHERE id < 400
+ GROUP BY CUBE (a, b, c, d, id % 2, id % 3)) q;
+
+count|  sum|   sum
+-----+-----+------
+13303|25536|285533
+(1 row)
+

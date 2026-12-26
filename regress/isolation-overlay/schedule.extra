@@ -479,3 +479,4 @@ test: window-byte-partition
 test: epq-late-row
 test: delete-page-moved-row
 test: merge-source-null
+test: agg-many-grouping-sets

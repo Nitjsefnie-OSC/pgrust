@@ -347,26 +347,27 @@ pub fn run_section(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<'_>
             false
         }
     };
-    if ran.is_ok() && !cancelled && !cont && !batched && section.width >= 2 {
-        open.owners_in_place(merge);
-    }
-    let owned = if ran.is_ok() && !cancelled && !batched { open.owned_partitions(merge).map(|b| open.spill_bits().unwrap_or(b)) } else { None };
     // a few records (W workers x a handful of groups): the leader folds them, not two or three pool rounds (wake, lease, return, their stalls)
-    let few = || {
+    let few = ran.is_ok() && !cancelled && !batched && {
+        // its region commits nothing for owners of the workers', which would hold their floors to the slot's last reader
         !open.spilled() && !open.has_entry_runs() && {
             let mut ps: [gravity_driver::Partial<'_>; gravity_driver::SLOTS] = [const { gravity_driver::Partial { ordinal: 0, bytes: &[], rows_processed: 0 } }; gravity_driver::SLOTS];
             let n = open.partials(&mut ps);
             merge::held_bytes(&ps[..n]) <= leader_owns_bytes()
         }
     };
-    let leads = owned.is_some() && few();
+    if ran.is_ok() && !cancelled && !cont && !batched && section.width >= 2 && !few {
+        open.owners_in_place(merge);
+    }
+    let owned = if ran.is_ok() && !cancelled && !batched { open.owned_partitions(merge).map(|b| open.spill_bits().unwrap_or(b)) } else { None };
+    let leads = owned.is_some() && few;
     // KN-02 (B): the grant's owner cut missed the merge's floor over more records than the leader folds alone; the owners
     // sized from the real records, pinned past G within the pool's room as it is now, take the owner phase before one owner on
     // this thread does (`own_past_grant`; `None` = as before)
     // D3004: the owners are the grant's cut (an estimate's size), not regions sized from the real records
     let cut_owners = owned.is_some();
     let owned = match owned {
-        None if ran.is_ok() && !cancelled && !cont && !batched && section.width >= 2 && !few() => match open.own_past_grant(merge) {
+        None if ran.is_ok() && !cancelled && !cont && !batched && section.width >= 2 && !few => match open.own_past_grant(merge) {
             Ok(o) => o.inspect(|&pbits| {
                 if census_on() {
                     eprintln!("OWN pipeline={} width={} owners=past_grant owner_bytes={} pbits={}", section.pipeline, section.width, open.owner_bytes(), pbits);

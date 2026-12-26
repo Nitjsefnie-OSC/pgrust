@@ -738,9 +738,11 @@ impl Probe<'_> {
         let ri = b.conv(ConvOp::PtrToInt, Type::I64, r);
         let hdr = b.iconst(Type::I64, self.sh.base() as i64);
         let recs = b.int_bin(IntBinOp::Add, ri, hdr);
+        let first = b.iconst(Type::I64, self.sh.base() as i64 - self.sh.rec.get() as i64);
+        let rec0 = b.int_bin(IntBinOp::Add, ri, first);
         let n = b.load(Type::I64, r, N as i32);
         let planes = (self.dense() && crate::ops::hashjoin::strategies::dense_bits::may(&self.sh)).then(|| crate::ops::hashjoin::strategies::dense_bits::planes(b, dir, slots, &self.sh));
-        Hv { form, dir, bits, shift, lo, span, slots, recs, base: ri, n, planes }
+        Hv { form, dir, bits, shift, lo, span, slots, recs, base: ri, rec0, n, planes }
     }
 
     /// SEMI and ANTI: the walk ends at the first record that passes the join qual (R2).
@@ -1002,7 +1004,7 @@ impl StepMech for Probe<'_> {
         let link = b.load(Type::I64, rec, self.sh.link_off());
         let low = b.iconst(Type::I64, LOW as i64);
         let n1 = b.int_bin(IntBinOp::And, link, low);
-        let np = rec_at(b, env, &hv, n1, self.sh.rec.get());
+        let np = rec_at(b, &hv, n1, self.sh.rec.get());
         let nz = b.icmp(IntCond::Eq, n1, env.zero);
         let next_p = b.select(nz, env.zero, np);
         let eq = emit_image_eq_at(b, &img.words, rec, 0);

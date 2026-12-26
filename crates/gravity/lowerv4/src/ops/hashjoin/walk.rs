@@ -33,6 +33,8 @@ pub(crate) struct Hv {
     /// The records' address and the region's (`I64`).
     pub recs: Value,
     pub base: Value,
+    /// Where a record 0 would lie, the links' indexes starting at 1 (`rec_at`; `I64`).
+    pub rec0: Value,
     /// The records (`I64`).
     pub n: Value,
     /// `DBITS`'s value and NULL planes (dense_bits.rs `planes`), when the probe may meet that form.
@@ -99,7 +101,7 @@ impl Probe<'_> {
             0 => b.icmp(IntCond::Ne, i1, env.zero),
             _ => crate::ops::hashjoin::strategies::bloomtag::admits(b, head, h),
         };
-        let p = rec_at(b, env, hv, i1, self.sh.rec.get());
+        let p = rec_at(b, hv, i1, self.sh.rec.get());
         b.select(some, p, env.zero)
     }
 
@@ -349,9 +351,8 @@ pub(crate) fn head_at(b: &mut FunctionBuilder<'_>, hv: &Hv, h: Value) -> Value {
 }
 
 /// The address (`I64`) of record `i1 - 1`; garbage when `i1` is 0 (the caller selects it away).
-pub(crate) fn rec_at(b: &mut FunctionBuilder<'_>, env: &Env, hv: &Hv, i1: Value, rec: u32) -> Value {
-    let i0 = b.int_bin(IntBinOp::Sub, i1, env.one);
+pub(crate) fn rec_at(b: &mut FunctionBuilder<'_>, hv: &Hv, i1: Value, rec: u32) -> Value {
     let r = b.iconst(Type::I64, rec as i64);
-    let off = b.int_bin(IntBinOp::Mul, i0, r);
-    b.int_bin(IntBinOp::Add, hv.recs, off)
+    let off = b.int_bin(IntBinOp::Mul, i1, r);
+    b.int_bin(IntBinOp::Add, hv.rec0, off)
 }

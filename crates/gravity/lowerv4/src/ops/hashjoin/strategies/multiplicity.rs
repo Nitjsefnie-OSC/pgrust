@@ -98,7 +98,7 @@ pub(crate) fn weight(b: &mut FunctionBuilder<'_>, env: &mut Env, hv: &Hv, img: &
     let link = b.load(Type::I64, rec, sh.link_off());
     let low = b.iconst(Type::I64, LOW as i64);
     let n1 = b.int_bin(IntBinOp::And, link, low);
-    let np = rec_at(b, env, hv, n1, sh.rec.get());
+    let np = rec_at(b, hv, n1, sh.rec.get());
     let nz = b.icmp(IntCond::Eq, n1, env.zero);
     let next = b.select(nz, env.zero, np);
     b.br(l_walk, &[next]);

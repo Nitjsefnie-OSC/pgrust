@@ -144,7 +144,7 @@ impl Probe<'_> {
         let link = b.load(Type::I64, rec, self.sh.link_off());
         let low = b.iconst(Type::I64, LOW as i64);
         let n1 = b.int_bin(IntBinOp::And, link, low);
-        let np = rec_at(b, env, hv, n1, self.sh.rec.get());
+        let np = rec_at(b, hv, n1, self.sh.rec.get());
         let nz = b.icmp(IntCond::Eq, n1, env.zero);
         let next_p = b.select(nz, env.zero, np);
         let eq = emit_image_eq_at(b, &words, rec, 0);

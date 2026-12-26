@@ -362,12 +362,13 @@ impl ReorderBuffer {
             if let Some(update_stats) = self.update_stats {
                 update_stats(self);
             }
+            // Only here: a transaction with nothing written has no final_lsn, by which its files are removed.
+            self.txn_mut(txn).txn_flags |= RBTXN_IS_SERIALIZED;
         }
 
         debug_assert_eq!(spilled, nentries_mem);
         debug_assert!(self.txn(txn).changes.is_empty());
         self.txn_mut(txn).nentries_mem = 0;
-        self.txn_mut(txn).txn_flags |= RBTXN_IS_SERIALIZED;
 
         if fd_raw != -1 {
             fd::CloseTransientFile(fd_raw);

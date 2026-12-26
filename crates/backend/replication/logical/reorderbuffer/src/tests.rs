@@ -1285,6 +1285,32 @@ fn spill_iterates_subtxns_merged_by_lsn() {
     assert!(spill_files(slot).is_empty());
 }
 
+// PostgreSQL f758cd30: a subtransaction without changes was marked, had no final_lsn at cleanup and was not counted
+// when it later spilled some.
+#[test]
+fn spill_marks_only_txns_with_changes_written() {
+    let slot = "spill_empty_subtxn";
+    let mut rb = spill_rb(slot);
+    let (top_xid, sub_xid): (TransactionId, TransactionId) = (105, 106);
+
+    rb.queue_change(top_xid, 10, msg_change("t10"), false).unwrap();
+    rb.assign_child(top_xid, sub_xid, 20);
+    let top = rb.txn_by_xid(top_xid, false, 0, false).0.unwrap();
+    let sub = rb.txn_by_xid(sub_xid, false, 0, false).0.unwrap();
+    rb.serialize_txn(top).unwrap();
+    assert!(rb.txn(top).is_serialized());
+    assert!(!rb.txn(sub).is_serialized());
+    assert_eq!(rb.spillTxns, 1);
+
+    rb.queue_change(sub_xid, 30, msg_change("s30"), false).unwrap();
+    rb.serialize_txn(top).unwrap();
+    assert!(rb.txn(sub).is_serialized());
+    assert_eq!(rb.spillTxns, 2);
+
+    rb.cleanup_txn(top).unwrap();
+    assert!(spill_files(slot).is_empty());
+}
+
 #[test]
 fn spill_stats_count_a_txn_once_across_repeat_spills() {
     let slot = "spill_stats_once";

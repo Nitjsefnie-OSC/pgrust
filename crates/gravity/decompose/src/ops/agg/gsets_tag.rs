@@ -313,32 +313,39 @@ pub(super) fn decline<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>, s: &Sets<'_, 'p>)
 /// Where form T's columns sit in the row its group reads. The walk's columns are 1..=m (the input's, then the aggregates'
 /// inputs). With the empty set (`empty`): m + 1 `live` (true in the input's rows, NULL in the sentinel's). Then the tag
 /// at `tag_at`, then each column some set does not group (NULL there), at `key[j]`; a column every set groups keys as the
-/// walk's own column.
+/// walk's own column. By-value columns no set groups together, compared alike, lie at one place (`shared`: hours, days and
+/// weeks of one timestamp in sets of their own): the tag names the one a record holds, so the key has a word for all.
 struct Places {
     m: usize,
     base: usize,
     tag_at: i16,
     empty: Option<usize>,
     key: ArenaVec<i16>,
+    /// Whether column `j`'s place holds another column too, in the records of sets that do not group `j`.
+    shared: ArenaVec<bool>,
 }
 
 impl Places {
-    fn of(arena: gravity_program::ArenaRef, m: usize, s: &Sets<'_, '_>) -> Places {
-        let n = s.arms.len();
-        let empty = s.grouped.iter().position(|g| g.is_empty());
+    /// `alike(c, d)`: columns `c` and `d` are by-value of one type under one collation and equality operator.
+    fn of(arena: gravity_program::ArenaRef, m: usize, grouped: &[ArenaVec<i16>], all: &[i16], alike: impl Fn(i16, i16) -> bool) -> Places {
+        let empty = grouped.iter().position(|g| g.is_empty());
         let base = m + usize::from(empty.is_some());
         let tag_at = base as i16 + 1;
-        let mut key = ArenaVec::new_in(arena);
+        let mut key: ArenaVec<i16> = ArenaVec::new_in(arena);
         let mut next = tag_at + 1;
-        for &c in s.all.iter() {
-            if (0..n).all(|i| s.grouped[i].contains(&c)) {
+        for (j, &c) in all.iter().enumerate() {
+            if grouped.iter().all(|g| g.contains(&c)) {
                 key.push(c);
-            } else {
-                key.push(next);
-                next += 1;
+                continue;
             }
+            let apart = |d: i16| alike(c, d) && !grouped.iter().any(|g| g.contains(&c) && g.contains(&d));
+            let place = (tag_at + 1..next).find(|&p| (0..j).filter(|&i| key[i] == p).all(|i| apart(all[i])));
+            key.push(place.unwrap_or(next));
+            next += i16::from(place.is_none());
         }
-        Places { m, base, tag_at, empty, key }
+        let mut shared = ArenaVec::new_in(arena);
+        shared.extend(key.iter().map(|p| key.iter().filter(|&q| q == p).count() > 1));
+        Places { m, base, tag_at, empty, key, shared }
     }
 
     fn live_at(&self) -> i16 {
@@ -368,7 +375,12 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
     let s = if plan.is_some() { &permuted } else { s0 };
     let m = plan.as_ref().map_or(n, |p| p.m);
     let spool = Spool::steps_of(b, a, k, id)?;
-    let at = Places::of(b.arena, spool.width(), s);
+    let input = a.plan.lefttree.and_then(|c| c.as_plan()).map(|p| &p.targetlist);
+    let typed = |c: i16| {
+        let e = input.and_then(|l| l.iter().filter_map(|x| x.as_target_entry()).find(|te| te.resno == c)).map(|te| te.expr)?;
+        b.facts.type_row(nodes_core::expr_type(e)).filter(|t| t.byval).map(|_| (nodes_core::expr_type(e), nodes_core::expr_typmod(e), nodes_core::expr_collation(e), key_semantics(a, c)))
+    };
+    let at = Places::of(b.arena, spool.width(), s.grouped, s.all, |c, d| typed(c).is_some() && typed(c) == typed(d));
     let tag_var = Node::mk_var(mcx, OUTER_VAR, at.tag_at, types_core::INT4OID, -1, 0, 0).map_err(oom)?;
     let live = match at.empty {
         Some(_) => Some(Node::mk_var(mcx, OUTER_VAR, at.live_at(), types_core::BOOLOID, -1, 0, 0).map_err(oom)?),
@@ -384,7 +396,7 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
         check_grouping(&[tl, &a.plan.qual], k, id)?;
         let (tl, qual) = (spool.rewrite(b, tl, k, id)?, spool.rewrite(b, &a.plan.qual, k, id)?);
         let facts = b.facts;
-        let mut f = |x: Node<'p>| tag_node(mcx, facts, x, &s.grouped[i], s.all, &at.key, live, i > 0);
+        let mut f = |x: Node<'p>| tag_node(mcx, facts, x, &s.grouped[i], s.all, &at, live, i > 0);
         let tl = match nodes_core::mutate_list_dyn(mcx, tl, &mut f).map_err(oom)? {
             Some(new) => Node::mk_list(mcx, new).map_err(oom)?.as_list().expect("a list node"),
             None => tl,
@@ -416,7 +428,9 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
     let mut sh = Shape::new(b.arena);
     sh.recorded = true;
     sh.key(b, &child, at.tag_at, 0, k, id)?;
-    for (j, &c) in s.all.iter().enumerate() {
+    let mut places = 0;
+    for (j, &c) in s.all.iter().enumerate().filter(|&(j, _)| !at.key[..j].contains(&at.key[j])) {
+        places += 1;
         let (coll, op) = key_semantics(a, c);
         sh.key(b, &child, at.key[j], coll, k, id)?;
         sh.eq_op(b, op);
@@ -435,7 +449,7 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
     // its keys are the tag and the sets' columns alone; else every row fans out to every set after all
     let layout_why = if form != GroupForm::Hashed {
         Some(CASCADE_NO_LAYOUT_FORM)
-    } else if sh.keys.len() != 1 + s.all.len() {
+    } else if sh.keys.len() != 1 + places {
         Some(CASCADE_NO_LAYOUT_KEYS)
     } else if sh.aggs.iter().any(|d| d.slot == NONE || d.trans.abi().is_none()) {
         Some(CASCADE_NO_LAYOUT_HOSTED)
@@ -468,7 +482,7 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
     let groups = plan.as_ref().map_or(groups, |p| (groups / n as u64).saturating_mul(p.m as u64).max(1));
     let (mut emit, base_slot) = close(b, child, id, k, form, [None; 2], sh, ORDER_NONE, false, groups, numgroups, None)?;
     if let Some(p) = plan.as_ref() {
-        emit = cascade(b, emit, base_slot, p, s, numgroups, k, id)?;
+        emit = cascade(b, emit, base_slot, p, s, &at, numgroups, k, id)?;
     }
     crate::ops::filters(&mut emit, qual);
     crate::ops::project(&mut emit, tlist);
@@ -590,7 +604,7 @@ fn refan<'p>(mcx: mcx::Mcx<'p>, arena: gravity_program::ArenaRef, open: &mut Ope
 /// own (its grant, owner phase and spill), sized from its share of the planner's groups and grown to what it folds; the
 /// base's emit (`emit`) reads each after its own records.
 #[allow(clippy::too_many_arguments)]
-fn cascade<'p>(b: &mut Builder<'p, '_>, mut emit: Open<'p>, base_slot: u8, plan: &CascadePlan, s: &Sets<'_, 'p>, numgroups: u64, k: Kind, id: i32) -> Result<Open<'p>, Refusal> {
+fn cascade<'p>(b: &mut Builder<'p, '_>, mut emit: Open<'p>, base_slot: u8, plan: &CascadePlan, s: &Sets<'_, 'p>, at: &Places, numgroups: u64, k: Kind, id: i32) -> Result<Open<'p>, Refusal> {
     use crate::ops::shared::agg::{Cascade, CascadeParent};
     let (layout, base) = {
         let g = b.graph.groups.last().expect("the base group was just declared");
@@ -616,8 +630,12 @@ fn cascade<'p>(b: &mut Builder<'p, '_>, mut emit: Open<'p>, base_slot: u8, plan:
         }
         let Some(first) = parents.first().copied() else { return Err(Refusal::shape(k, id, "grouping sets: a cascaded set without a parent (D4620)")) };
         let mut nulls: ArenaVec<u16> = ArenaVec::new_in(b.arena);
-        for (j, _) in s.all.iter().enumerate().filter(|(_, c)| !s.grouped[t].contains(c)) {
-            nulls.push(j as u16 + 1);
+        // the key of each place none of whose columns the set groups; a parent groups no other of a place the set does
+        let first = |j: usize| !at.key[..j].contains(&at.key[j]);
+        for (i, j) in (0..s.all.len()).filter(|&j| first(j)).enumerate() {
+            if !(0..s.all.len()).any(|o| at.key[o] == at.key[j] && s.grouped[t].contains(&s.all[o])) {
+                nulls.push(i as u16 + 1);
+            }
         }
         let mut l = Open::new(b.arena, id, Source::Breaker { slot: first.slot }, Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite));
         for p in parents.iter() {
@@ -656,31 +674,28 @@ fn keys_of<'p>(b: &Builder<'p, '_>, cols: &'p NodeList<'p>, at: &Places, s: &Set
         l.lappend(mcx, Node::mk_target_entry(mcx, Node::mk_var(mcx, OUTER_VAR, at.live_at(), types_core::BOOLOID, -1, 0, 0)?, at.live_at(), None, false)?)?;
     }
     l.lappend(mcx, Node::mk_target_entry(mcx, tag, at.tag_at, None, false)?)?;
-    for (j, &c) in s.all.iter().enumerate() {
-        if at.key[j] == c {
-            continue; // every set groups it: the key is the walk's own column
-        }
-        let src = cols.iter().filter_map(|x| x.as_target_entry()).find(|te| te.resno == c).expect("a grouped column is an input column").expr;
-        let (typ, typmod, coll) = (nodes_core::expr_type(src), nodes_core::expr_typmod(src), nodes_core::expr_collation(src));
-        let var = Node::mk_var(mcx, OUTER_VAR, c, typ, typmod, coll, 0)?;
-        let null = null_of(b, src)?;
-        // the sets that group c (the shorter WHEN list; the other side is the default)
-        let grouping = (0..n).filter(|&i| s.grouped[i].contains(&c)).count();
-        let few = grouping * 2 <= n;
-        let (then, other) = if few { (var, null) } else { (null, var) };
+    // every set groups a column whose place is its own; a place is given out in order, each by its first column
+    for (j, &place) in at.key.iter().enumerate().filter(|&(j, &p)| p != s.all[j] && !at.key[..j].contains(&p)) {
         let mut whens = NodeList::with_capacity(mcx, n)?;
-        let mut named = (0..n).filter(|&i| s.grouped[i].contains(&c) == few);
-        if n < 32 && named.clone().nth(1).is_some() {
+        let mut typed = (0, 0);
+        for &c in s.all.iter().enumerate().skip(j).filter(|&(o, _)| at.key[o] == place).map(|(_, c)| c) {
+            let src = cols.iter().filter_map(|x| x.as_target_entry()).find(|te| te.resno == c).expect("a grouped column is an input column").expr;
+            typed = (nodes_core::expr_type(src), nodes_core::expr_collation(src));
+            let var = Node::mk_var(mcx, OUTER_VAR, c, typed.0, nodes_core::expr_typmod(src), typed.1, 0)?;
             // evaluated for every row of every set: one test of the sets' mask, not a comparison for each
-            let mask = named.fold(0u32, |m, i| m | 1 << i);
-            whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_in(mcx, tag, mask)?), result: Some(then), location: -1 })?)?;
-        } else {
-            for i in named.by_ref() {
-                whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_is(mcx, tag, i)?), result: Some(then), location: -1 })?)?;
+            let mut sets = (0..n).filter(|&i| s.grouped[i].contains(&c));
+            if n < 32 && sets.clone().nth(1).is_some() {
+                let mask = sets.fold(0u32, |m, i| m | 1 << i);
+                whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_in(mcx, tag, mask)?), result: Some(var), location: -1 })?)?;
+            } else {
+                for i in sets.by_ref() {
+                    whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_is(mcx, tag, i)?), result: Some(var), location: -1 })?)?;
+                }
             }
         }
-        let e = Node::mk(mcx, CaseExpr { casetype: typ, casecollid: coll, arg: None, args: whens, defresult: Some(other), location: -1 })?;
-        l.lappend(mcx, Node::mk_target_entry(mcx, e, at.key[j], None, false)?)?;
+        // no ELSE: NULL
+        let e = Node::mk(mcx, CaseExpr { casetype: typed.0, casecollid: typed.1, arg: None, args: whens, defresult: None, location: -1 })?;
+        l.lappend(mcx, Node::mk_target_entry(mcx, e, place, None, false)?)?;
     }
     Ok(Node::mk_list(mcx, l)?.as_list().expect("a list node"))
 }
@@ -710,7 +725,8 @@ fn int4_op<'p>(mcx: mcx::Mcx<'p>, (opno, opfuncid): Int4Op, opresulttype: u32, a
 }
 
 /// One list from the sets' lists (same length, entry by entry): an entry every set reads alike stays the first set's;
-/// one that differs reads `CASE WHEN tag = 0 THEN e0 WHEN tag = 1 THEN e1 .. ELSE e(n-1) END`. `None` when such an entry
+/// one that differs reads `CASE WHEN .. THEN e0 WHEN .. THEN e1 .. ELSE e(n-1) END`, a WHEN for every different expression
+/// over its sets' tags. `None` when such an entry
 /// calls a SubPlan (`SUBPLAN_BY_SET`). `tl`: the lists are target lists (the entries' expressions compared).
 fn merge<'p>(b: &Builder<'p, '_>, lists: &[&'p NodeList<'p>], tag: Node<'p>, tl: bool) -> types_error::PgResult<Option<&'p NodeList<'p>>> {
     let mcx = b.alloc.expect("checked by `decline`");
@@ -728,12 +744,22 @@ fn merge<'p>(b: &Builder<'p, '_>, lists: &[&'p NodeList<'p>], tag: Node<'p>, tl:
             return Ok(None);
         }
         let (typ, coll) = (nodes_core::expr_type(e0), nodes_core::expr_collation(e0));
-        let last = es.len() - 1;
-        let mut whens = NodeList::with_capacity(mcx, last)?;
-        for (i, &e) in es.iter().enumerate().take(last) {
-            whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_is(mcx, tag, i)?), result: Some(e), location: -1 })?)?;
+        // the first set of each different expression; the last set's expression is the default
+        let of = |i: usize| (0..=i).find(|&f| types_nodes::equal(es[f], es[i])).expect("itself");
+        let default = of(es.len() - 1);
+        let mut whens = NodeList::with_capacity(mcx, es.len() - 1)?;
+        for f in (0..es.len()).filter(|&f| of(f) == f && f != default) {
+            let sets = (f..es.len()).filter(|&i| of(i) == f);
+            if es.len() < 32 && sets.clone().nth(1).is_some() {
+                let mask = sets.fold(0u32, |m, i| m | 1 << i);
+                whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_in(mcx, tag, mask)?), result: Some(es[f]), location: -1 })?)?;
+                continue;
+            }
+            for i in sets {
+                whens.lappend(mcx, Node::mk(mcx, CaseWhen { expr: Some(tag_is(mcx, tag, i)?), result: Some(es[i]), location: -1 })?)?;
+            }
         }
-        let case = Node::mk(mcx, CaseExpr { casetype: typ, casecollid: coll, arg: None, args: whens, defresult: Some(es[last]), location: -1 })?;
+        let case = Node::mk(mcx, CaseExpr { casetype: typ, casecollid: coll, arg: None, args: whens, defresult: Some(es[es.len() - 1]), location: -1 })?;
         let new = match n0.as_target_entry().filter(|_| tl) {
             Some(te) => Node::mk(mcx, types_nodes::primnodes::TargetEntry { expr: case, ..*te })?,
             None => case,
@@ -751,12 +777,12 @@ fn merge<'p>(b: &Builder<'p, '_>, lists: &[&'p NodeList<'p>], tag: Node<'p>, tl:
 }
 
 /// A set's lists for form T (`arm_node`'s twin over the tagged keys): an `OUTER_VAR` read of a grouped column (outside
-/// the aggregates' arguments) reads its key column (`key`), NULL where the set does not group it; `GROUPING()` is the
-/// set's mask. `fresh` (every set after the first) copies the literals, as `arm_node` does, so no two CASE branches share
+/// the aggregates' arguments) reads its key column (`at.key`), NULL where the set does not group it (a literal one where
+/// another column shares the key); `GROUPING()` is the set's mask. `fresh` (every set after the first) copies the literals, as `arm_node` does, so no two CASE branches share
 /// a literal node. `live` (the empty set's sentinel, `sentinel`): an aggregate the sentinel row's NULLs do not skip reads
 /// `FILTER (WHERE live)`.
 #[allow(clippy::too_many_arguments)]
-fn tag_node<'p>(mcx: mcx::Mcx<'p>, facts: &dyn crate::catalog::Facts, x: Node<'p>, grouped: &[i16], all: &[i16], key: &[i16], live: Option<Node<'p>>, fresh: bool) -> types_error::PgResult<Option<Node<'p>>> {
+fn tag_node<'p>(mcx: mcx::Mcx<'p>, facts: &dyn crate::catalog::Facts, x: Node<'p>, grouped: &[i16], all: &[i16], at: &Places, live: Option<Node<'p>>, fresh: bool) -> types_error::PgResult<Option<Node<'p>>> {
     crate::walk::stack_check(); // D3748
     if let Some(ag) = x.as_aggref() {
         // its arguments read input rows; its direct arguments read no grouped column (`decline`)
@@ -778,15 +804,18 @@ fn tag_node<'p>(mcx: mcx::Mcx<'p>, facts: &dyn crate::catalog::Facts, x: Node<'p
     }
     if let Some(v) = x.as_var().filter(|v| v.varno == OUTER_VAR) {
         let Some(j) = all.iter().position(|&c| c == v.varattno) else { return Ok(None) };
-        if key[j] == v.varattno {
+        if at.key[j] == v.varattno {
             return Ok(None);
         }
-        return Node::mk_var(mcx, OUTER_VAR, key[j], v.vartype, v.vartypmod, v.varcollid, 0).map(Some);
+        if at.shared[j] && !grouped.contains(&v.varattno) {
+            return arm_node(mcx, facts, x, grouped, all, fresh); // a typed NULL
+        }
+        return Node::mk_var(mcx, OUTER_VAR, at.key[j], v.vartype, v.vartypmod, v.varcollid, 0).map(Some);
     }
     if x.as_grouping_func().is_some() || (fresh && x.as_const().is_some()) {
         return arm_node(mcx, facts, x, grouped, all, fresh);
     }
-    nodes_core::expression_tree_mutator_dyn(mcx, x, &mut |y| tag_node(mcx, facts, y, grouped, all, key, live, fresh))
+    nodes_core::expression_tree_mutator_dyn(mcx, x, &mut |y| tag_node(mcx, facts, y, grouped, all, at, live, fresh))
 }
 
 /// Whether aggregate `ag` would fold the empty set's sentinel row (all its columns NULL): nodeAgg skips a row only for a
@@ -799,4 +828,34 @@ fn counts_null_row(facts: &dyn crate::catalog::Facts, ag: &Aggref<'_>) -> bool {
         return true;
     }
     ag.args.iter().filter_map(|t| t.as_target_entry()).any(|te| te.expr.as_const().is_some_and(|c| !c.constisnull))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_no_set_groups_together_share_a_place() {
+        let arena = gravity_program::Arena::new(1 << 12);
+        let sets = |l: &[&[i16]]| {
+            let mut v: ArenaVec<ArenaVec<i16>> = ArenaVec::new_in(arena.handle());
+            for g in l {
+                let mut s = ArenaVec::new_in(arena.handle());
+                s.extend(g.iter().copied());
+                v.push(s);
+            }
+            v
+        };
+        let at = |l: &[&[i16]], all: &[i16], alike: fn(i16, i16) -> bool| Places::of(arena.handle(), 9, &sets(l), all, alike);
+        // hours (1), days (2) and weeks (3) by a model (4) and a project (5): the model in every set
+        let hours: &[&[i16]] = &[&[1, 4, 5], &[1, 4], &[2, 4, 5], &[2, 4], &[3, 4, 5], &[3, 4]];
+        let p = at(hours, &[1, 2, 3, 4, 5], |_, _| true);
+        assert_eq!((p.tag_at, &p.key[..], &p.shared[..]), (10, &[11, 11, 11, 4, 12][..], &[true, true, true, false, false][..]));
+        // the days of another type take a place of their own
+        let p = at(hours, &[1, 2, 3, 4, 5], |c, d| (c == 2) == (d == 2));
+        assert_eq!((&p.key[..], &p.shared[..]), (&[11, 12, 11, 4, 13][..], &[true, false, true, false, false][..]));
+        // a set with both keeps them apart, and a third column joins the one it never meets
+        let p = at(&[&[1, 2], &[1], &[2, 3]], &[1, 2, 3], |_, _| true);
+        assert_eq!((&p.key[..], &p.shared[..]), (&[11, 12, 11][..], &[true, false, true][..]));
+    }
 }

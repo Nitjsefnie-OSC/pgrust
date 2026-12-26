@@ -412,13 +412,32 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         self.branch(guard, id)
     }
 
+    /// `guarded` for a reader that asks the operands in order and takes the first that decides: where nothing can raise, `valid`
+    /// is `id`'s own, true past `guard` too.
+    fn asked(&mut self, guard: Value, id: NodeId) -> Result<Lowered, EmitError> {
+        if self.has_host(id) {
+            return self.branch(guard, id);
+        }
+        let l = self.node(id)?;
+        if self.quiet(l.err) {
+            return Ok(l);
+        }
+        let err = self.mask_if(guard, l.err);
+        Ok(Lowered { value: l.value, valid: self.and(l.valid, guard), err })
+    }
+
+    /// The raise word `err` is the constant 0.
+    fn quiet(&self, err: Value) -> bool {
+        matches!(self.b.const_of(err), Some((_, 0)))
+    }
+
     /// D3233 (`CaseSelect`): a CASE arm that computes anything in its own block where `guard` holds, as `guarded` runs one
-    /// that calls a host; a trivial arm is read and masked as before.
+    /// that calls a host; a trivial arm is read as it is (`asked`).
     fn arm(&mut self, guard: Value, id: NodeId) -> Result<Lowered, EmitError> {
         if CaseSelect::on() && !trivial(self.p, id) && !matches!(self.b.const_of(guard), Some(_)) {
             return self.branch(guard, id);
         }
-        self.guarded(guard, id)
+        self.asked(guard, id)
     }
 
     /// Node `id` evaluated in its own block only where `guard` holds: NULL and no raise elsewhere.
@@ -617,7 +636,7 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
                 let mut alive = self.t;
                 let mut arms = mcx::reserved_in(ks.count_kids(), self.row.scratch);
                 for k in ks {
-                    let a = self.guarded(alive, k)?;
+                    let a = self.asked(alive, k)?;
                     let nv = self.not(a.valid);
                     alive = self.and(alive, nv);
                     alive = self.go_fresh(alive, a.err); // D775: no arm past a raise (PG stops there)
@@ -1128,15 +1147,15 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         let mut err = self.zero;
         for &k in ks {
             let go = self.go_fresh(alive, err); // D775: no operand past a raise
-            let a = self.guarded(go, k)?;
+            let a = self.asked(go, k)?;
             let tv = self.truth(a.value);
             let hit = if or_chain { self.and(a.valid, tv) } else {
                 let ntv = self.not(tv);
                 self.and(a.valid, ntv)
             };
             let nv = self.not(a.valid);
-            let nl = self.and(alive, nv);
-            any_null = self.or(any_null, nl);
+            // past the operand that decided a NULL no longer counts: `valid` holds by `decided`
+            any_null = self.or(any_null, nv);
             decided = self.or(decided, hit);
             err = self.first(err, a.err);
             let nh = self.not(hit);
@@ -1156,10 +1175,10 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         let mut alive = self.go_fresh(self.t, test_err);
         let mut arms = mcx::reserved_in(whens.len() / 2, self.row.scratch);
         for pair in whens.chunks_exact(2) {
-            let cond = self.guarded(alive, pair[0])?;
+            let cond = self.asked(alive, pair[0])?;
             let tv = self.truth(cond.value);
-            let hit0 = self.and(cond.valid, tv);
-            let taken = self.and(alive, hit0);
+            let hit = self.and(cond.valid, tv);
+            let taken = self.and(alive, hit);
             // D775: a WHEN that raised takes no arm and ends the CASE (PG raises there); its raise is carried by the arm
             // selected where it holds (`taken` is false there, so the default's select carries it)
             let taken = self.go_fresh(taken, cond.err);
@@ -1167,7 +1186,9 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
             let nt = self.not(taken);
             alive = self.and(alive, nt);
             alive = self.go_fresh(alive, cond.err);
-            let arm = (taken, Lowered { err: self.first(cond.err, res.err), ..res });
+            // the first WHEN's select is the outermost: one that cannot raise need not know those before it
+            let by = if self.quiet(cond.err) { hit } else { taken };
+            let arm = (by, Lowered { err: self.first(cond.err, res.err), ..res });
             arms.push_in(arm);
         }
         let mut acc = match c.default {

@@ -340,7 +340,7 @@ fn make_reader<'g, 'p>(px: &mut Px<'g, 'p>, ik: usize, slot: u8) -> PgBox<'g, dy
         return union_reader(px, (ik, kf), cols, w_j, node);
     }
     if !pull {
-        let rec = Rec::find(px, kf, node, cols);
+        let rec = Rec::find(px, kf, node, cols).never(gx.never_null(kf, cols));
         // D1108's held form: the Material slot's index among the nest pipeline's consumed regions, whose run the fill's
         // merge stamped held when the fill raised
         let held = px.held_sort.contains(&kf).then(|| {
@@ -404,6 +404,7 @@ fn make_reader<'g, 'p>(px: &mut Px<'g, 'p>, ik: usize, slot: u8) -> PgBox<'g, dy
         shape(node, LOUD_CHILD);
     }
     let (rec, st) = Rec::declare(px, ik, kf, node, cols, if locked { 4 } else { 2 });
+    let rec = rec.never(gx.never_null(kf, cols));
     st_at.set(st);
     let cap = body.iter().filter(|_| locked).find_map(|o| match crate::frame::iface::demand(o) {
         Some(d) => if let Bound::Const(n) = d.count { Some(*n) } else { None },

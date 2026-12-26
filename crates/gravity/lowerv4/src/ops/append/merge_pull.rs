@@ -253,8 +253,19 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, m: &Merge<'_>, cols: &type
         bug(node, "a pull-form merge whose heap words are not contiguous");
     }
     let a0 = &arms[0];
-    let heap = Heap { h: hw[0], size, n: m.arms.len(), stride: per as i32, alive: a0.w_alive, pairs: mcx::to_vec_in(&a0.w_pairs[..], mcx), vals: mcx::to_vec_in(&a0.w_vals[..], mcx), nulls: mcx::to_vec_in(&a0.w_nulls[..], mcx) };
+    let heap = Heap { h: hw[0], size, n: m.arms.len(), stride: per as i32, alive: a0.w_alive, pairs: mcx::to_vec_in(&a0.w_pairs[..], mcx), vals: mcx::to_vec_in(&a0.w_vals[..], mcx), nulls: mcx::to_vec_in(&a0.w_nulls[..], mcx), never: arms_never(gx, m) };
     mcx::pg_box_dyn!(mcx, Pull { arms, keys: shape.keys, tfs, node, w_left, w_last, vars, heap, reopen } => dyn SourceMech + 'g)
+}
+
+/// Bit `c` for each merge column that is never NULL in any arm of `m`: each arm's own projection before its feed.
+fn arms_never(gx: &crate::graph::Gx<'_, '_>, m: &Merge<'_>) -> u64 {
+    let Some(stmt) = gx.graph.stmt else { return 0 };
+    m.arms.iter().fold(!0, |mask, &q| {
+        let ops = &gx.pipelines()[q].ops;
+        let feed = ops.iter().position(|op| matches!(op, Op::Append(AppendDesc::Feed { .. }))).unwrap_or(0);
+        let own = ops[..feed].iter().rev().find_map(|op| if let Op::Project(l) = op { Some(*l) } else { None });
+        mask & own.map_or(0, |l| gravity_decompose::facts::notnull::columns(stmt, gx.facts, l))
+    })
 }
 
 /// The merge row over datum words `vals` (`(word, null)` per column), as runs/sort.rs's emit gives it (a varlena's until
@@ -262,7 +273,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, m: &Merge<'_>, cols: &type
 fn word_row<'e>(tfs: &[TypeFacts], vals: PgVec<'e, (Value, Option<Value>)>, carry: Carry<'e>, next: Value, at: Value, mcx: Mcx<'e>) -> RowVals<'e> {
     let cells = tfs.iter().enumerate().map(|(c, tf)| {
         let life = CellLife { until: Until::Row, home: CellHome::FrameSlot };
-        Cell { rep: Rep::of_storage(tf.typlen, tf.byval), typid: tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null: Nullable::Maybe }
+        Cell { rep: Rep::of_storage(tf.typlen, tf.byval), typid: tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null: if vals[c].1.is_none() { Nullable::Never } else { Nullable::Maybe } }
     }).collect_in(mcx);
     RowVals { row: Row { cells }, cols: (0..tfs.len() as u16).map(Some).collect_in(mcx), vals, carry, next, at }
 }
@@ -321,11 +332,11 @@ impl Pull<'_> {
                 let Some(cr) = r.col(c as i16 + 1) else { bug(node, "a merge column past the arm's row") };
                 crate::rep::datum(&mut cx, cr, tf)
             }).collect_in(env.mcx);
-            let wr = word_row(tfs, vals.iter().map(|&(v, n)| (v, Some(n))).collect_in(env.mcx), Carry::new(env.zero, env.mcx), env.zero, env.zero, env.mcx);
+            let wr = word_row(tfs, vals.iter().enumerate().map(|(c, &(v, n))| (v, (!self.heap.never(c)).then_some(n))).collect_in(env.mcx), Carry::new(env.zero, env.mcx), env.zero, env.zero, env.mcx);
             let pairs = crate::rep::keylane::pairs(&mut cx, node, &wr, keys, tfs, env.mcx);
             env.memo = cx.memo;
             for (c, &(v, null)) in vals.iter().enumerate() {
-                let mut word = b.select(null, env.zero, v);
+                let mut word = if self.heap.never(c) { v } else { b.select(null, env.zero, v) };
                 if let Some(x) = self.vars.iter().position(|&y| y == c) {
                     word = match tfs[c].typlen {
                         len if len > 0 => crate::ops::append::merge_pull_copy::copy_fixed(b, env, arm.bufs[x], word, len as u32),
@@ -333,8 +344,10 @@ impl Pull<'_> {
                     };
                 }
                 env.store_word(b, arm.w_vals[c], word);
-                let nw = b.conv(ConvOp::Zext, Type::I64, null);
-                env.store_word(b, arm.w_nulls[c], nw);
+                if !self.heap.never(c) {
+                    let nw = b.conv(ConvOp::Zext, Type::I64, null);
+                    env.store_word(b, arm.w_nulls[c], nw);
+                }
             }
             for (i, w) in pairs.iter().flatten().enumerate() {
                 env.store_word(b, arm.w_pairs[i], *w);
@@ -496,7 +509,7 @@ impl SourceMech for Pull<'_> {
         let last1 = env.load_word(b, self.w_last);
         let best = b.int_bin(IntBinOp::Sub, last1, env.one);
         let held = self.heap.cols(b, env, best);
-        let vals = (0..n).map(|c| (held[c], Some(b.icmp(IntCond::Ne, held[n + c], env.zero)))).collect_in(mcx);
+        let vals = (0..n).map(|c| (held[c], (!self.heap.never(c)).then(|| b.icmp(IntCond::Ne, held[n + c], env.zero)))).collect_in(mcx);
         word_row(&self.tfs[..], vals, carry, next, j, mcx)
     }
 

@@ -10,7 +10,7 @@
 //! no cancel check), the open's build loops over the parents under a checked header. Registers nothing. Owner M3-MERGE.
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
-use mcx::{CollectIn, PgVec};
+use mcx::{CollectIn, GrowIn, PgVec};
 
 use crate::frame::env::Env;
 use crate::rep::keylane::Key;
@@ -27,6 +27,8 @@ pub(crate) struct Heap<'g> {
     pub pairs: PgVec<'g, i32>,
     pub vals: PgVec<'g, i32>,
     pub nulls: PgVec<'g, i32>,
+    /// The columns no arm holds a NULL in (merge_pull.rs `Pull::never`): their null words are never stored, and read 0.
+    pub never: u64,
 }
 
 /// The heap's depth over `n` arms: the most levels a sift_down from the root descends.
@@ -72,7 +74,22 @@ impl Heap<'_> {
     /// Arm `arm`'s held columns: `n` datum words then `n` null words.
     pub(crate) fn cols<'e>(&self, b: &mut FunctionBuilder<'_>, env: &Env<'e, '_>, arm: Value) -> PgVec<'e, Value> {
         let r = self.row(b, env, arm);
-        self.vals.iter().chain(self.nulls.iter()).map(|&o| b.load(Type::I64, r, o)).collect_in(env.mcx)
+        let mut out: PgVec<'e, Value> = self.vals.iter().map(|&o| b.load(Type::I64, r, o)).collect_in(env.mcx);
+        for c in 0..self.nulls.len() {
+            let null = self.null(b, env, r, c);
+            out.push_in(null);
+        }
+        out
+    }
+
+    /// Whether no arm's column `c` is NULL.
+    pub(crate) fn never(&self, c: usize) -> bool {
+        c < 64 && self.never >> c & 1 != 0
+    }
+
+    /// The null word of column `c` in the held row at `r`.
+    fn null(&self, b: &mut FunctionBuilder<'_>, env: &Env, r: Value, c: usize) -> Value {
+        if self.never(c) { env.zero } else { b.load(Type::I64, r, self.nulls[c]) }
     }
 
     /// Whether arm `x`'s held row orders strictly before arm `y`'s (merge_pull_cmp.rs `less`: the pairs, then a tail key's
@@ -86,7 +103,7 @@ impl Heap<'_> {
         for k in keys.iter().filter(|k| k.tail != 0) {
             let c = k.col as usize;
             vx[c] = b.load(Type::I64, rx, self.vals[c]);
-            nx[c] = b.load(Type::I64, rx, self.nulls[c]);
+            nx[c] = self.null(b, env, rx, c);
             vy[c] = b.load(Type::I64, ry, self.vals[c]);
         }
         crate::ops::append::merge_pull_cmp::less(b, env, keys, &px[..], &py[..], &vx[..], &nx[..], &vy[..], skip)

@@ -451,6 +451,8 @@ pub(crate) struct RunEmit {
     /// D2316: the reader of an Incremental Sort held at its rows (inc_held.rs): its rows end at those PostgreSQL's batches
     /// handed on, the held error raised past them.
     held: Option<crate::ops::sort::inc_held::Read>,
+    /// The run row's columns that are never NULL (`Gx::never_null`): their null bytes are not read.
+    never: u64,
 }
 
 /// D3190: the co-split's range table (its handle word's address), as the kernels' `sort_cosplit_*` read it.
@@ -509,7 +511,7 @@ fn make_emit<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn SourceMech 
     // D3336 (A1a): a parted window's fill reads its claim's K-cut part of the run as a co-split outer reads its range
     let rows = if held || cosplit.is_some() { None } else { crate::face::partfill::rows_form(px, k, producer, &shape) };
     let cut = rows.map(|(_, table)| (crate::face::partfill::object_word(px, k), table));
-    let mut emit = RunEmit { cosplit: cosplit.or(rows.map(|(at, _)| at)), cut, ..RunEmit::over(px, k, shape) };
+    let mut emit = RunEmit { cosplit: cosplit.or(rows.map(|(at, _)| at)), cut, never: px.gx.never_null(producer, cols), ..RunEmit::over(px, k, shape) };
     if held {
         emit.held = crate::ops::sort::inc_held::read(px, k, producer, emit.at.map(|(i, ..)| i));
     }
@@ -546,7 +548,7 @@ impl RunEmit {
             },
             _ => false,
         };
-        RunEmit { shape, at, w_mode, w_cursor, w_total, reader: Once::new(None), open_tbl: Once::new(None), shared, cosplit: None, cut: None, held: None }
+        RunEmit { shape, at, w_mode, w_cursor, w_total, reader: Once::new(None), open_tbl: Once::new(None), shared, cosplit: None, cut: None, held: None, never: 0 }
     }
 
     /// A pull-form merge's Sort arm (ops/append/merge_pull.rs through frame/iface/sort.rs `sort_cursor`): the run full sort
@@ -574,7 +576,7 @@ impl RunEmit {
         let (shape, _) = crate::ops::sort::exact_feed::shape(px, producer, &sd.keys, Some(sd.tlist), cols);
         let word = |px: &mut Px<'_, '_>, x: u8| px.frame_word(WordKey::Open { face: Face::Runs, k: words_k, j: u64::MAX, i: x }) as i32 * 8;
         let (w_mode, w_cursor, w_total) = (word(px, runs_word::READER_MODE), word(px, runs_word::READER_CURSOR), word(px, runs_word::READER_TOTAL));
-        RunEmit { shape, at: Some((i as u64, slot as u64, false)), w_mode, w_cursor, w_total, reader: Once::new(None), open_tbl: Once::new(None), shared: false, cosplit: None, cut: None, held: None }
+        RunEmit { shape, at: Some((i as u64, slot as u64, false)), w_mode, w_cursor, w_total, reader: Once::new(None), open_tbl: Once::new(None), shared: false, cosplit: None, cut: None, held: None, never: px.gx.never_null(producer, cols) }
     }
 
     /// INCSTREAM (inc_stream.rs): the reader's mode, cursor and total words.
@@ -732,15 +734,19 @@ impl crate::face::runs::RunReader for RunEmit {
             };
             // valid until the next row: the merge's stash holds one; a code word renders through its producer's site
             let life = CellLife { until: Until::Row, home: CellHome::FrameSlot };
+            let never = c < 64 && self.never >> c & 1 != 0;
+            let null = if never { Nullable::Never } else { Nullable::Maybe };
             let cell = match col.form {
-                Form::Code { producer, .. } => Cell::of_record(rep, col.tf.typid, NumTypmod::NONE, LifeId(producer), c as u16, Nullable::Maybe),
-                _ => Cell { rep, typid: col.tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null: Nullable::Maybe },
+                Form::Code { producer, .. } => Cell::of_record(rep, col.tf.typid, NumTypmod::NONE, LifeId(producer), c as u16, null),
+                _ => Cell { rep, typid: col.tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null },
             };
             row.row.cells.push_in(cell);
             let v = b.load(Type::I64, p, s.datums() + 8 * c as i32);
-            let nb = b.load_zext(Type::I8, p, s.nulls() + c as i32);
-            let null = b.icmp(IntCond::Ne, nb, env.zero);
-            row.vals.push_in((v, Some(null)));
+            let null = (!never).then(|| {
+                let nb = b.load_zext(Type::I8, p, s.nulls() + c as i32);
+                b.icmp(IntCond::Ne, nb, env.zero)
+            });
+            row.vals.push_in((v, null));
         }
         row
     }

@@ -203,5 +203,7 @@ mod t_poolcall_wide;
 mod t_window_unread_row;
 #[path = "../../lowerv4/tests/window_stream.rs"]
 mod t_window_stream;
+#[path = "../../lowerv4/tests/never_null.rs"]
+mod t_never_null;
 #[path = "../../lowerv4/tests/window_running.rs"]
 mod t_window_running;

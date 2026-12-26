@@ -1011,6 +1011,11 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
         fires::fire("cte.batch");
     }
     let (rec, keep, h, x) = object(px, q, p.node_id);
+    let all = px.gx.never_null(q, cols(px, q, p.node_id));
+    let rec = rec.never(match &keep {
+        None => all,
+        Some(keep) => keep.iter().enumerate().filter(|&(c, &a)| c < 64 && a <= 64 && all >> (a - 1) & 1 != 0).fold(0, |m, (c, _)| m | 1 << c),
+    });
     let keep = keep.map(|keep| (keep, cols(px, q, p.node_id).len()));
     let cursor = px.frame_word(WordKey::Open { face: Face::Source, k, j: u64::MAX, i: 0 }) as i32 * 8;
     let filled = px.protos.iter().any(|c| c.kind == ProtoKind::Cte && c.pipeline as usize == q && c.arg & gravity_program::protos::CTE_FILL_PARALLEL != 0);

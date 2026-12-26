@@ -942,6 +942,20 @@ impl<'g, 'p> Gx<'g, 'p> {
         out
     }
 
+    /// Bit `c` for each column of `cols`, the row pipeline `k` stores, that is never NULL in any stored row (decompose
+    /// `facts/notnull.rs`): `cols` its own last projection, and every arm of a streamed union (`run_arms`) storing beside it.
+    pub fn never_null(&self, k: usize, cols: &types_nodes::list::NodeList<'_>) -> u64 {
+        let ps = self.pipelines();
+        let own = |p: usize| ps[p].ops.iter().rev().find_map(|op| if let Op::Project(l) = op { Some(*l) } else { None });
+        let arms = self.run_arms(k);
+        let alone = arms.is_empty() && ps[k].ops.iter().any(|op| matches!(op, Op::Append(AppendDesc::Arm { n, .. }) if *n > 1));
+        let (Some(stmt), Some(l), false) = (self.graph.stmt, own(k), alone) else { return 0 };
+        if !core::ptr::eq(core::ptr::from_ref(l).cast::<()>(), core::ptr::from_ref(cols).cast::<()>()) {
+            return 0;
+        }
+        arms.iter().map(|&a| own(a)).chain([Some(l)]).fold(!0, |m, l| m & l.map_or(0, |l| gravity_decompose::facts::notnull::columns(stmt, self.facts, l)))
+    }
+
     /// D2115 (K18.x09): the other arms of the streamed union whose arm is pipeline `x`, whatever their end: the pipelines
     /// holding an `Arm` of the same arm count (the last `Arm` op: the outer union's) whose plan nodes from that marker on
     /// are `x`'s (decompose append.rs `push_union` gives every arm the Append's entry at its marker and the parent's nodes

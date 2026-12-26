@@ -37,6 +37,9 @@ pub(crate) struct Rec<'g> {
     /// 0), where a spooled drain puts its drained row at the sealed count (`store` unbumped) and `read` reads record `count`
     /// from (drain/spool.rs `DrainReader`): the merged cell takes no record (exec ops/material/raw.rs `op_merged`).
     put: Option<u16>,
+    /// The columns that are never NULL in any record (`Gx::never_null`, set by the reader that knows its fill): `read`
+    /// leaves their null bits alone.
+    never: u64,
 }
 
 impl<'g> Rec<'g> {
@@ -58,7 +61,7 @@ impl<'g> Rec<'g> {
         // the proto names every word (the handle, the count, the extras), so a recheck that reruns the
         // fill can lay its own empty spool over all of them (exec rerun/epq.rs `fresh_spools`)
         px.declare_proto(Proto::new(ProtoKind::Spool, k as u16).peer(fill as u16).words(h, 2 + extra).arg(bytes as u64));
-        (Rec { tfs, bytes, h, n: h + 1, node, owned: false, put: None }, h + 2)
+        (Rec { tfs, bytes, h, n: h + 1, node, owned: false, put: None, never: 0 }, h + 2)
     }
 
     /// D3040: this record's spool made OWNED (`m8::SPOOL_OWNED` on its proto): a parallel fill, each owner (its ctx's
@@ -94,6 +97,11 @@ impl<'g> Rec<'g> {
         self
     }
 
+    /// `never`: the record's columns no stored row holds a NULL in.
+    pub(crate) fn never(self, never: u64) -> Rec<'g> {
+        Rec { never, ..self }
+    }
+
     /// The record fill pipeline `fill`'s end declared (`declare`), for its reader.
     pub(crate) fn find(px: &Px<'g, '_>, fill: usize, node: i32, cols: &NodeList<'_>) -> Rec<'g> {
         let tfs = types(px, node, cols);
@@ -111,14 +119,14 @@ impl<'g> Rec<'g> {
         if p.arg & (m8::SPOOL_OWNED - 1) != bytes as u64 {
             crate::refuse!(node, Reason::Bug { payload: "a spool's reader types its columns otherwise than its fill" })
         }
-        Rec { bytes, tfs, h, n: h + 1, node, owned, put: None }
+        Rec { bytes, tfs, h, n: h + 1, node, owned, put: None, never: 0 }
     }
 
     /// setop.recursive's two tables (worklist setop P6): the record a spool declared at handle word `h` holds (its count
     /// word after it), found by the word, never by a peer: the recursive union swaps two spools' words each generation.
     pub(crate) fn by_words(px: &Px<'g, '_>, h: u16, node: i32, cols: &NodeList<'_>) -> Rec<'g> {
         let tfs = types(px, node, cols);
-        Rec { bytes: record_bytes(&tfs), tfs, h, n: h + 1, node, owned: false, put: None }
+        Rec { bytes: record_bytes(&tfs), tfs, h, n: h + 1, node, owned: false, put: None, never: 0 }
     }
 
     /// D3054: whether the spool is owned (`owned`): its count is the sealed one, read after the fill.
@@ -294,10 +302,11 @@ impl<'g> Rec<'g> {
             None => self.at(b, env, j),
         };
         let (nc, mcx) = (self.tfs.len() as i32, env.mcx);
-        let vals = get(b, mcx, &widths(&self.tfs, mcx), rec);
-        let cells = self.tfs.iter().enumerate().map(|(c, tf)| {
+        let vals = get(b, mcx, &widths(&self.tfs, mcx), rec, self.never);
+        let cells = self.tfs.iter().zip(vals.iter()).enumerate().map(|(c, (tf, v))| {
             let life = CellLife { until: Until::Row, home: CellHome::FrameSlot };
-            Cell { rep: Rep::of_storage(tf.typlen, tf.byval), typid: tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null: Nullable::Maybe }
+            let null = if v.1.is_none() { Nullable::Never } else { Nullable::Maybe };
+            Cell { rep: Rep::of_storage(tf.typlen, tf.byval), typid: tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null }
         }).collect_in(mcx);
         RowVals { row: Row { cells }, cols: (0..nc as u16).map(Some).collect_in(mcx), vals, carry, next, at: j }
     }
@@ -360,15 +369,19 @@ fn lay(b: &mut FunctionBuilder<'_>, mcx: mcx::Mcx<'_>, w: &[u8], rec: Value, wor
     }
 }
 
-/// What `lay` laid at `rec`: a narrow column as a scan reads it (`load_word`).
-fn get<'m>(b: &mut FunctionBuilder<'_>, mcx: mcx::Mcx<'m>, w: &[u8], rec: Value) -> PgVec<'m, (Value, Option<Value>)> {
+/// What `lay` laid at `rec`: a narrow column as a scan reads it (`load_word`); no null flag for the columns of `never`.
+fn get<'m>(b: &mut FunctionBuilder<'_>, mcx: mcx::Mcx<'m>, w: &[u8], rec: Value, never: u64) -> PgVec<'m, (Value, Option<Value>)> {
     let (at, nulls) = places(w, mcx);
     let zero = b.iconst(Type::I64, 0);
-    let mut bits = zero;
+    let (mut bits, mut of) = (zero, None);
     w.iter().enumerate().map(|(c, &n)| {
         let p = b.ptr_add(rec, zero, 1, at[c]);
         let v = crate::ops::scan::heap::load_word(b, p, n);
-        if c % 8 == 0 {
+        if c < 64 && never >> c & 1 != 0 {
+            return (v, None);
+        }
+        if of != Some(c / 8) {
+            of = Some(c / 8);
             bits = b.load_zext(Type::I8, rec, nulls + c as i32 / 8);
         }
         let bit = b.iconst(Type::I64, 1 << (c % 8));
@@ -424,7 +437,7 @@ mod tests {
         }).collect();
         let words: Vec<Value> = vals.iter().map(|&(v, _)| v).collect();
         lay(&mut b, mcx, &w, rec, &words, &vals);
-        for (c, (v, n)) in get(&mut b, mcx, &w, rec).into_iter().enumerate() {
+        for (c, (v, n)) in get(&mut b, mcx, &w, rec, 0).into_iter().enumerate() {
             b.store(dst, 16 * c as i32, v);
             let n = b.conv(ConvOp::Zext, Type::I64, n.unwrap());
             b.store(dst, 16 * c as i32 + 8, n);

@@ -690,6 +690,11 @@ fn cases() -> Vec<Case> {
     let hh: Vec<Vec<Word>> = (-8..8).map(|v| vec![i4(v), i4(v * 1000 + 1)]).chain([vec![n(), i4(1)]]).collect();
     let ii: Vec<Vec<Word>> = vec![vec![i4(7), i4(3)], vec![i4(-7), i4(2)], vec![i4(i32::MIN), i4(-1)], vec![i4(i32::MAX), i4(1)], vec![i4(5), i4(0)], vec![n(), i4(1)], vec![i4(1), n()], vec![n(), n()], vec![i4(0), i4(0)], vec![i4(100), i4(100)]];
     let ll: Vec<Vec<Word>> = [7, -7, 32767, -32768, 32768, -32769, i32::MAX as i64, i32::MIN as i64, i32::MAX as i64 + 1, i32::MIN as i64 - 1, i64::MAX, i64::MIN].iter().map(|&v| vec![i8w(v), i8w(1)]).chain([vec![n(), i8w(1)]]).collect();
+    let counts = [0, 1, 3, 15, 16, 31, 32, 33, 63, 64, -1, i32::MIN];
+    let shifted = |vals: &[Word]| -> Vec<Vec<Word>> { vals.iter().flat_map(|&v| counts.iter().map(move |&c| vec![v, i4(c)])).chain([vec![n(), i4(1)], vec![vals[0], n()]]).collect() };
+    let h2 = shifted(&[1, 7, -7, i16::MAX, i16::MIN, 0].map(i2));
+    let h4 = shifted(&[1, 7, -7, i32::MAX, i32::MIN, 0].map(i4));
+    let h8 = shifted(&[1, 7, -7, i64::MAX, i64::MIN, 0].map(i8w));
     let ss: Vec<Vec<Word>> = [7, -7, i16::MAX, i16::MIN, 0].iter().map(|&v| vec![i2(v), i2(1)]).chain([vec![n(), i2(1)]]).collect();
     let mut v = vec![
         tc("var", &[INT4OID, INT4OID], &ii, INT4OID, |m| scan_var(m, 2, INT4OID)),
@@ -726,7 +731,14 @@ fn cases() -> Vec<Case> {
         tc("int28 cast", &[INT2OID, INT2OID], &ss, INT8OID, |m| funcexpr(m, 754, INT8OID, 0, &[scan_var(m, 1, INT2OID)])),
         tc("i4tod cast", &[INT4OID, INT4OID], &ii, FLOAT8OID, |m| funcexpr(m, 316, FLOAT8OID, 0, &[scan_var(m, 1, INT4OID)])),
         tc("int48pl mixed", &[INT4OID, INT4OID], &ii, INT8OID, |m| opexpr(m, 1278, INT8OID, 0, &[scan_var(m, 1, INT4OID), int8(m, Some(i64::MAX - 3))])),
-        tc("int4shl (tier B shim)", &[INT4OID, INT4OID], &ii, INT4OID, |m| opexpr(m, 1902, INT4OID, 0, &[scan_var(m, 1, INT4OID), scan_var(m, 2, INT4OID)])),
+        // the shifts, open-coded: the count modulo the width of C's type, the sign kept
+        tc("int2shl", &[INT2OID, INT4OID], &h2, INT2OID, |m| opexpr(m, 1896, INT2OID, 0, &[scan_var(m, 1, INT2OID), scan_var(m, 2, INT4OID)])),
+        tc("int2shr", &[INT2OID, INT4OID], &h2, INT2OID, |m| opexpr(m, 1897, INT2OID, 0, &[scan_var(m, 1, INT2OID), scan_var(m, 2, INT4OID)])),
+        tc("int4shl", &[INT4OID, INT4OID], &h4, INT4OID, |m| opexpr(m, 1902, INT4OID, 0, &[scan_var(m, 1, INT4OID), scan_var(m, 2, INT4OID)])),
+        tc("int4shr", &[INT4OID, INT4OID], &h4, INT4OID, |m| opexpr(m, 1903, INT4OID, 0, &[scan_var(m, 1, INT4OID), scan_var(m, 2, INT4OID)])),
+        tc("int4shr const", &[INT4OID, INT4OID], &h4, INT4OID, |m| opexpr(m, 1903, INT4OID, 0, &[scan_var(m, 1, INT4OID), int4(m, Some(35))])),
+        tc("int8shl", &[INT8OID, INT4OID], &h8, INT8OID, |m| opexpr(m, 1908, INT8OID, 0, &[scan_var(m, 1, INT8OID), scan_var(m, 2, INT4OID)])),
+        tc("int8shr", &[INT8OID, INT4OID], &h8, INT8OID, |m| opexpr(m, 1909, INT8OID, 0, &[scan_var(m, 1, INT8OID), scan_var(m, 2, INT4OID)])),
         tc("hashint4 (tier B shim)", &[INT4OID, INT4OID], &ii, INT4OID, |m| funcexpr(m, 450, INT4OID, 0, &[scan_var(m, 1, INT4OID)])),
         // D2311: a hash's int4 word read by an open-coded consumer (the direct shim call; -8..8 reach negative hashes)
         tc("hashint4 < 0 (D2311)", &[INT4OID, INT4OID], &hh, BOOLOID, |m| opexpr(m, 66, BOOLOID, 0, &[funcexpr(m, 450, INT4OID, 0, &[scan_var(m, 1, INT4OID)]), int4(m, Some(0))])),

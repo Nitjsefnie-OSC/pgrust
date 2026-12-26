@@ -235,12 +235,19 @@ pub fn emit_image_eq(b: &mut FunctionBuilder<'_>, x: &ImageValues, y: &ImageValu
     if x.words.len() != y.words.len() {
         return b.bconst(false);
     }
-    let mut eq = b.bconst(true);
-    for (&p, &q) in x.words.iter().zip(&y.words) {
-        let e = b.icmp(IntCond::Eq, p, q);
-        eq = b.int_bin(IntBinOp::And, eq, e);
+    let mut words = x.words.iter().zip(&y.words);
+    let Some((&p, &q)) = words.next() else { return b.bconst(true) };
+    if x.words.len() == 1 {
+        return b.icmp(IntCond::Eq, p, q);
     }
-    eq
+    // the bits that differ in any word, tested once
+    let mut differ = b.int_bin(IntBinOp::Xor, p, q);
+    for (&p, &q) in words {
+        let d = b.int_bin(IntBinOp::Xor, p, q);
+        differ = b.int_bin(IntBinOp::Or, differ, d);
+    }
+    let zero = k(b, 0);
+    b.icmp(IntCond::Eq, differ, zero)
 }
 
 /// Equality of `x` with the image stored at `base + off` (its words at 8-byte steps), as [`emit_image_eq`].

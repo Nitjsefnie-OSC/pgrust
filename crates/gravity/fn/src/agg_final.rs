@@ -58,7 +58,7 @@ gravity_abi::host! {
         }
         let sum = i128_of(sum_lo, sum_hi);
         if let Ok(v) = i64::try_from(sum) {
-            return region_copy(r, adt_numeric::int64_to_numeric(v).as_bytes());
+            return region_copy(r, adt_numeric::int_image(v).as_bytes());
         }
         // Beyond i64: the exact quotient by 1 is the number itself at scale 0.
         match adt_numeric::int128_avg_div(sum, 1) {
@@ -78,6 +78,9 @@ gravity_abi::host! {
     pub fn num_sum(e: *mut ErrSlot, r: *mut Region, sum_lo: i64, sum_hi: i64, scale: i64) -> Ret {
         if sum_hi == SENT_HI {
             return special_ret(e, r, sum_lo);
+        }
+        if let Some(img) = adt_numeric::scaled_short(i128_of(sum_lo, sum_hi), scale as i32, scale as i32) {
+            return region_copy(r, img.as_bytes());
         }
         match adt_numeric::fixed_scale::fixed_scale_unpack_i128(i128_of(sum_lo, sum_hi), scale as i32) {
             Ok(img) => region_copy(r, img.as_bytes()),
@@ -236,7 +239,7 @@ gravity_abi::host! {
     }
 }
 
-pub use raw::{num_dyn_image, num_dyn_step, num_dyn_step_times, num_mantissa_within};
+pub use raw::{num_dyn_image, num_dyn_short, num_dyn_step, num_dyn_step_times, num_mantissa_within};
 use raw::datum_mantissa;
 
 gravity_abi::host! {

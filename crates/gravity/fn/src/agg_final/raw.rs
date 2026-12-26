@@ -194,6 +194,15 @@ unsafe fn add_term(s: &mut NumDyn, term: DynTerm, x: &[u8], alloc: impl FnOnce(u
     }
 }
 
+/// The sum `s` holds as an image in place; `None`: `num_dyn_image` makes it (a special, side values, not the short form).
+#[inline]
+pub fn num_dyn_short(s: &NumDyn) -> Option<adt_numeric::ShortImage> {
+    if s.special() || !s.side().is_null() {
+        return None;
+    }
+    adt_numeric::scaled_short(s.sum(), NUM_DYN_SCALE as i32, s.dscale() as i32)
+}
+
 /// The sum `s` holds, or with `avg` its quotient by the count (`numeric_avg`'s).
 /// # Safety
 /// The side values of `s` are live.

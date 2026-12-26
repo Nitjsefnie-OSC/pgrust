@@ -383,7 +383,7 @@ pub fn region_copy(r: *mut Region, image: &[u8]) -> Ret {
     match region.reserve(image.len()) {
         Some(p) => {
             // SAFETY: `p` has `image.len()` bytes reserved.
-            unsafe { core::ptr::copy_nonoverlapping(image.as_ptr(), p, image.len()) };
+            unsafe { mcx::copy_short(image.as_ptr(), p, image.len()) };
             ok(p as i64)
         }
         None => no_space(),

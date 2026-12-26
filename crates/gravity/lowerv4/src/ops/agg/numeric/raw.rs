@@ -125,16 +125,22 @@ pub(crate) mod dynsum {
         /// The state's sum, or with a count `n` its average, as an image in `r` or, past its room, in a pinned region.
         /// # Safety: `r` a live `Region`, the state's side values live.
         pub(crate) unsafe fn num_dyn_final(r: u64, lo: u64, hi: u64, tail: u64, n: u64, ctx: u64) -> u64 {
-            or_stash(gravity_fn::agg_final::num_dyn_image(&NumDyn { lo, hi, tail, n }, n != 0).map(|v| {
-                let v = v.as_bytes();
+            let keep = |v: &[u8]| {
                 let d = (*(r as *mut gravity_fn::Region)).reserve(v.len()).unwrap_or_else(|| gravity_abi::program::pin(ctx as *mut Ctx, v.len() as u64));
                 if d.is_null() {
                     gravity_kernels::host_abi::pin_refused(v.len());
                     return 0;
                 }
-                core::ptr::copy_nonoverlapping(v.as_ptr(), d, v.len());
+                mcx::copy_short(v.as_ptr(), d, v.len());
                 d as u64
-            }))
+            };
+            let s = NumDyn { lo, hi, tail, n };
+            if n == 0 {
+                if let Some(v) = gravity_fn::agg_final::num_dyn_short(&s) {
+                    return keep(v.as_bytes());
+                }
+            }
+            or_stash(gravity_fn::agg_final::num_dyn_image(&s, n != 0).map(|v| keep(v.as_bytes())))
         }
     }
 }

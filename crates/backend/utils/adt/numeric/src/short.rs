@@ -37,11 +37,14 @@ fn digits(mag: u128) -> ([NumericDigit; DIGITS], usize, usize) {
     let mut rest = mag;
     while rest > u64::MAX as u128 {
         let q = rest / E16;
-        let mut low = (rest - q * E16) as u64;
-        for _ in 0..4 {
-            at -= 1;
-            buf[at] = (low % NBASE as u64) as NumericDigit;
-            low /= NBASE as u64;
+        let low = (rest - q * E16) as u64;
+        at -= 4;
+        if low != 0 {
+            let (high, low) = (low / 100_000_000, low % 100_000_000);
+            for (i, two) in [high, low].into_iter().enumerate() {
+                buf[at + 2 * i] = (two / NBASE as u64) as NumericDigit;
+                buf[at + 2 * i + 1] = (two % NBASE as u64) as NumericDigit;
+            }
         }
         rest = q;
     }
@@ -144,6 +147,14 @@ pub fn scaled_image(val: i128, scale: i32, dscale: i32) -> Option<NumericImage> 
     let mag = val.unsigned_abs().checked_mul(POW10[pad as usize])?;
     let mut out = NumericImage::empty();
     put(&mut out, val < 0, mag, -(scale + pad) / DEC_DIGITS, dscale).then_some(out)
+}
+
+/// `scaled_image` in place; `None`: past the format, the 128 bits or the short form.
+#[inline]
+pub fn scaled_short(val: i128, scale: i32, dscale: i32) -> Option<ShortImage> {
+    let pad = -scale & (DEC_DIGITS - 1);
+    let mag = val.unsigned_abs().checked_mul(POW10[pad as usize])?;
+    image(val < 0, mag, -(scale + pad) / DEC_DIGITS, dscale)
 }
 
 /// `v` rounded half away from zero, if its whole part has four digits at most; `v` is finite.
@@ -338,6 +349,18 @@ mod tests {
             }
             r.dscale = dscale;
             assert!(scaled_image(v, scale, dscale) == Some(image(&r)), "{v} at {scale}");
+            assert!(scaled_short(v, scale, dscale).is_some_and(|s| s.as_bytes() == image(&r).as_bytes()), "{v} at {scale} in place");
+        }
+        for i in 0..100_000 {
+            let v = ((next() as u128) << 64 | next() as u128) as i128 >> (i % 127) as u32;
+            let v = if i % 3 == 0 { v / E16 as i128 * E16 as i128 } else { v };
+            let scale = (next() % 24) as i32;
+            let (whole, short) = (scaled_image(v, scale, scale), scaled_short(v, scale, scale));
+            assert_eq!(whole.as_ref().map(|w| w.as_bytes()), short.as_ref().map(|s| s.as_bytes()), "{v} at {scale}");
+            let mut r = NumericVar::new();
+            crate::var::int128_to_var(v, &mut r);
+            let ten = crate::numeric_in(&format!("1e-{scale}"), -1, None).unwrap().unwrap();
+            assert!(whole.is_none_or(|w| w == crate::numeric_mul_common(image(&r).num(), ten.num()).unwrap()), "{v} at {scale}");
         }
         let near = |v: i64| [v, -v, v - 1, 1 - v, v + 1];
         for v in (0..19).flat_map(|p| near(10i64.pow(p))).chain([0, 120_000_000, 100_010_000, i64::MAX, i64::MIN]).chain((0..10_000).map(|i| (next() >> (i % 64)) as i64)) {

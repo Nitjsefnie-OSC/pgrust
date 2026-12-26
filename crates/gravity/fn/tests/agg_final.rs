@@ -161,7 +161,8 @@ fn d4567_padded_finals_are_pg_numerics() {
 #[test]
 fn num_dyn_is_pg_s_sum_and_average() {
     use gravity_abi::breaker::NumDyn;
-    use gravity_fn::agg_final::{num_dyn_image, num_dyn_step, num_dyn_step_times};
+    use gravity_fn::agg_final::{num_dyn_image, num_dyn_short, num_dyn_step, num_dyn_step_times};
+    let mut short = 0;
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut next = |n: u64| {
         seed ^= seed << 13;
@@ -213,8 +214,13 @@ fn num_dyn_is_pg_s_sum_and_average() {
         let s = &states[0];
         assert_eq!(s.n, rows);
         assert_eq!(unsafe { num_dyn_image(s, false) }.unwrap().as_bytes(), sum, "round {round}");
+        if let Some(img) = num_dyn_short(s) {
+            assert_eq!(img.as_bytes(), sum, "round {round}: in place");
+            short += 1;
+        }
         assert_eq!(unsafe { num_dyn_image(s, true) }.unwrap().as_bytes(), adt_numeric::numeric_avg_div(num(&sum), rows as i64).unwrap().as_bytes(), "round {round}: avg");
     }
+    assert!(short > 500, "{short} sums in place");
 }
 
 fn num(image: &[u8]) -> adt_numeric::Num<'_> {

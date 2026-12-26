@@ -96,7 +96,7 @@ pub fn plan_cluster_use_sort<'mcx>(
         let p = run.root.path(seq_id).base();
         (p.disabled_nodes, p.total_cost)
     };
-    let (_sort_disabled, _sort_startup, sort_total) = cost_sort_shape(
+    let (sort_disabled, sort_startup, sort_total) = cost_sort_shape(
         seq_disabled,
         seq_total,
         tuples,
@@ -119,10 +119,12 @@ pub fn plan_cluster_use_sort<'mcx>(
         1.0,
         false,
     )?;
-    let index_total = match run.root.path(index_path_id) {
-        PathNode::IndexPath(ip) => ip.path.total_cost,
+    let index = match run.root.path(index_path_id) {
+        PathNode::IndexPath(ip) => &ip.path,
         other => panic!("create_index_path returned {other:?}"),
     };
 
-    Ok(sort_total < index_total)
+    // As compare_path_costs: disabled nodes first, so that enable_sort and enable_seqscan are honored.
+    Ok((sort_disabled, sort_total, sort_startup)
+        < (index.disabled_nodes, index.total_cost, index.startup_cost))
 }

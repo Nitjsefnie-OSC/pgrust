@@ -631,8 +631,8 @@ fn cascade<'p>(b: &mut Builder<'p, '_>, mut emit: Open<'p>, base_slot: u8, plan:
         let Some(first) = parents.first().copied() else { return Err(Refusal::shape(k, id, "grouping sets: a cascaded set without a parent (D4620)")) };
         let mut nulls: ArenaVec<u16> = ArenaVec::new_in(b.arena);
         // the key of each place none of whose columns the set groups; a parent groups no other of a place the set does
-        let first = |j: usize| !at.key[..j].contains(&at.key[j]);
-        for (i, j) in (0..s.all.len()).filter(|&j| first(j)).enumerate() {
+        let leads = |j: usize| !at.key[..j].contains(&at.key[j]);
+        for (i, j) in (0..s.all.len()).filter(|&j| leads(j)).enumerate() {
             if !(0..s.all.len()).any(|o| at.key[o] == at.key[j] && s.grouped[t].contains(&s.all[o])) {
                 nulls.push(i as u16 + 1);
             }

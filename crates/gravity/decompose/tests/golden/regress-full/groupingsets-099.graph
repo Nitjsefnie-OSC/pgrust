@@ -12,7 +12,7 @@ p0 node=3 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   project (1=outer.1, 2=outer.2)
   srf tlist [3:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:0, c23:0)]
   project (1=outer.1, 2=outer.2, 3=fn1067(c23:0, c23:0))
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=case(when op96(outer.3, c23:0) then outer.2) else c23:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=case(when op96(outer.3, c23:0) then outer.2))
   outs 1=w4:val 2=w4:val
   outs 1=w4:val 2=w4:val
   outs 1=w4:val 2=w4:val 3=w4:val
@@ -44,5 +44,5 @@ breaker slot=2 kind=Sort budget=Share spill=Runs producer=p2 layout=[I32,I32]->[
 group slot=0 producer=p0 node=2 form=Hashed hints=[] layout=[I32,I32,I32]->[Count@24] 32B
   key 0 word=0 resno=3 kind=I32 attno=0 type=23 expr=outer.3
   key 1 word=1 resno=1 kind=I32 attno=0 type=23 expr=outer.1
-  key 2 word=2 resno=4 kind=I32 attno=0 type=23 expr=case(when op96(outer.3, c23:0) then outer.2) else c23:null
+  key 2 word=2 resno=4 kind=I32 attno=0 type=23 expr=case(when op96(outer.3, c23:0) then outer.2)
 mapped: ValuesScan Sort Agg WindowAgg

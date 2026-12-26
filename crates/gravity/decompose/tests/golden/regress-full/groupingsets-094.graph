@@ -10,7 +10,7 @@ p0 node=0 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   srf tlist [4:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:1, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=fn1067(c23:1, c23:1))
   append arm 0/2
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op96(outer.4, c23:0) then outer.1) else c16:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op96(outer.4, c23:0) then outer.1))
   outs 1=w1:val 2=w4:val
   outs 1=w1:val 2=w4:val 3=w1:val
   outs 1=w1:val 2=w4:val 3=w1:val 4=w4:val
@@ -25,7 +25,7 @@ p1 node=1 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   srf tlist [4:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:0, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=fn1067(c23:0, c23:1))
   append arm 1/2
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op96(outer.4, c23:0) then outer.1) else c16:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op96(outer.4, c23:0) then outer.1))
   outs 1=w1:val 2=w1:val
   outs 1=w1:val 2=w4:val
   outs 1=w1:val 2=w4:val 3=w1:val
@@ -42,5 +42,5 @@ breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=
 breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=p1 layout=[I32,I32]->[Count@16] 24B
 group slot=0 producer=p1 node=0 form=Hashed hints=[] layout=[I32,I32]->[Count@16] 24B
   key 0 word=0 resno=4 kind=I32 attno=0 type=23 expr=outer.4
-  key 1 word=1 resno=5 kind=I32 attno=0 type=16 expr=case(when op96(outer.4, c23:0) then outer.1) else c16:null
+  key 1 word=1 resno=5 kind=I32 attno=0 type=16 expr=case(when op96(outer.4, c23:0) then outer.1)
 mapped: Result Agg

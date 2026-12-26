@@ -26,7 +26,7 @@ p2 node=1 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   srf tlist [4:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:1, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=fn1067(c23:1, c23:1))
   append arm 0/2
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op518(op1880(op1885(c23:5, outer.4), c23:1), c23:0) then outer.1) else c23:null, 6=case(when op518(op1880(op1885(c23:9, outer.4), c23:1), c23:0) then outer.2) else c23:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op518(op1880(op1885(c23:5, outer.4), c23:1), c23:0) then outer.1), 6=case(when op518(op1880(op1885(c23:9, outer.4), c23:1), c23:0) then outer.2))
   outs 1=w4:val 2=w4:val
   outs 1=w4:val 2=w4:val 3=w1:val
   outs 1=w4:val 2=w4:val 3=w1:val 4=w4:val
@@ -41,7 +41,7 @@ p3 node=3 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   srf tlist [4:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:0, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=fn1067(c23:0, c23:1))
   append arm 1/2
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op518(op1880(op1885(c23:5, outer.4), c23:1), c23:0) then outer.1) else c23:null, 6=case(when op518(op1880(op1885(c23:9, outer.4), c23:1), c23:0) then outer.2) else c23:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op518(op1880(op1885(c23:5, outer.4), c23:1), c23:0) then outer.1), 6=case(when op518(op1880(op1885(c23:9, outer.4), c23:1), c23:0) then outer.2))
   outs 1=w4:val 2=w4:val
   outs 1=w4:val 2=w4:val
   outs 1=w4:val 2=w4:val 3=w1:val
@@ -78,8 +78,8 @@ group slot=0 producer=p0 node=5 form=Plain hints=[] layout=[]->[Count@0] 8B
   empty_no_row pinned=()
 group slot=0 producer=p3 node=1 form=Hashed hints=[] layout=[I32,I32,I32]->[Count@24] 32B
   key 0 word=0 resno=4 kind=I32 attno=0 type=23 expr=outer.4
-  key 1 word=1 resno=5 kind=I32 attno=0 type=23 expr=case(when op518(op1880(op1885(c23:5, outer.4), c23:1), c23:0) then outer.1) else c23:null
-  key 2 word=2 resno=6 kind=I32 attno=0 type=23 expr=case(when op518(op1880(op1885(c23:9, outer.4), c23:1), c23:0) then outer.2) else c23:null
+  key 1 word=1 resno=5 kind=I32 attno=0 type=23 expr=case(when op518(op1880(op1885(c23:5, outer.4), c23:1), c23:0) then outer.1)
+  key 2 word=2 resno=6 kind=I32 attno=0 type=23 expr=case(when op518(op1880(op1885(c23:9, outer.4), c23:1), c23:0) then outer.2)
 init_plan id=2 pipeline=p1 link=Expr param=$exec1 raise-free
 param $exec0 owner=subplan1 type=23 rep=w4:val
 mapped: Result Sort Agg SubPlan

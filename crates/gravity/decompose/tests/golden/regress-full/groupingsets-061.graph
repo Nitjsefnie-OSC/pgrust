@@ -19,7 +19,7 @@ p0 node=2 serial site=-1 reason=NoDrivingSite end=breaker(slot=0 HashAgg)
   project (1=outer.1, 2=outer.2, 3=outer.3)
   srf tlist [4:SeriesInt { width: 4, step: false } fn1067 fn1067(c23:0, c23:1)]
   project (1=outer.1, 2=outer.2, 3=outer.3, 4=fn1067(c23:0, c23:1))
-  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op96(outer.4, c23:0) then outer.1) else c23:null, 6=case(when op96(outer.4, c23:1) then outer.2) else c23:null)
+  project (1=outer.1, 2=outer.2, 3=outer.3, 4=outer.4, 5=case(when op96(outer.4, c23:0) then outer.1), 6=case(when op96(outer.4, c23:1) then outer.2))
   outs 1=w4:val 2=w4:val 3=w4:val
   outs 1=w4:val 2=w4:val 3=w4:val
   outs 1=w4:val 2=w4:val 3=w4:val 4=w4:val
@@ -41,8 +41,8 @@ breaker slot=0 kind=HashAgg budget=Share spill=Partitioned { bits: 3 } producer=
 breaker slot=1 kind=Sort budget=Share spill=Runs producer=p1 layout=[I32,I32,I32]->[Count@24] 32B order=3+,1+,2+
 group slot=0 producer=p0 node=1 form=Hashed hints=[] layout=[I32,I32,I32]->[SumI64@24,Count@32,MaxI64@40]+valid 56B
   key 0 word=0 resno=4 kind=I32 attno=0 type=23 expr=outer.4
-  key 1 word=1 resno=5 kind=I32 attno=0 type=23 expr=case(when op96(outer.4, c23:0) then outer.1) else c23:null
-  key 2 word=2 resno=6 kind=I32 attno=0 type=23 expr=case(when op96(outer.4, c23:1) then outer.2) else c23:null
+  key 1 word=1 resno=5 kind=I32 attno=0 type=23 expr=case(when op96(outer.4, c23:0) then outer.1)
+  key 2 word=2 resno=6 kind=I32 attno=0 type=23 expr=case(when op96(outer.4, c23:1) then outer.2)
   agg aggno=0 fn=2108 reg=SumInt slot=0 count_slot=- final=Identity class=SumI64 trans=Abi(SumI64) mods=[] expr=agg2108(1=outer.3)
   agg aggno=1 fn=2803 reg=CountStar slot=1 count_slot=- final=Identity class=CountStar trans=Abi(Count) mods=[star] expr=agg2803*()
   agg aggno=2 fn=2116 reg=MaxInt slot=2 count_slot=- final=Identity class=Max(Int) trans=Abi(MaxI64) mods=[] expr=agg2116(1=outer.3)

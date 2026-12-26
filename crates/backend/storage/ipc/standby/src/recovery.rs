@@ -18,6 +18,7 @@ use types_error::{
 };
 use types_storage::lock::{AccessExclusiveLock, LOCKTAG};
 use types_storage::storage::ProcSignalReason;
+use types_storage::waiteventset::{WL_EXIT_ON_PM_DEATH, WL_LATCH_SET, WL_TIMEOUT};
 use types_storage::RelFileLocator;
 use ProcSignalReason::*;
 
@@ -38,6 +39,7 @@ const WAIT_EVENT_RECOVERY_CONFLICT_SNAPSHOT: u32 = PG_WAIT_IPC | 44;
 const WAIT_EVENT_RECOVERY_CONFLICT_TABLESPACE: u32 = PG_WAIT_IPC | 45;
 
 const STANDBY_INITIAL_WAIT_US: i64 = 1000;
+const BUFFERPIN_CONFLICT_RESEND_MS: i64 = 1000;
 
 // C volatile sig_atomic_t; timeout handlers may run off-thread (pgarch
 // precedent), hence process atomics.
@@ -443,7 +445,8 @@ pub fn ResolveRecoveryConflictWithBufferPin() -> PgResult<()> {
 
     let ltime = GetStandbyLimitTime();
 
-    if GetCurrentTimestamp() >= ltime && ltime != 0 {
+    let limit_expired = GetCurrentTimestamp() >= ltime && ltime != 0;
+    if limit_expired {
         SendRecoveryConflictWithBufferPin(PROCSIG_RECOVERY_CONFLICT_BUFFERPIN)?;
     } else {
         let mut timeouts =
@@ -463,7 +466,18 @@ pub fn ResolveRecoveryConflictWithBufferPin() -> PgResult<()> {
     }
 
     // Woken only by UnpinBuffer() or the timeouts above.
-    lmgr_proc::ProcWaitForSignal(WAIT_EVENT_BUFFER_PIN)?;
+    if limit_expired {
+        // Who pins the buffer after the signal was never told to cancel: the caller comes back here to send it again.
+        latch_seams::wait_latch_my_latch::call(
+            WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+            BUFFERPIN_CONFLICT_RESEND_MS,
+            WAIT_EVENT_BUFFER_PIN,
+        );
+        latch_seams::reset_latch_my_latch::call();
+        postgres_seams::check_for_interrupts::call()?;
+    } else {
+        lmgr_proc::ProcWaitForSignal(WAIT_EVENT_BUFFER_PIN)?;
+    }
 
     if GOT_STANDBY_DELAY_TIMEOUT.load(Relaxed) {
         SendRecoveryConflictWithBufferPin(PROCSIG_RECOVERY_CONFLICT_BUFFERPIN)?;

@@ -20689,6 +20689,7 @@ dependencies = [
  "init_small",
  "injection_point",
  "inval",
+ "latch_seams",
  "lmgr_proc",
  "lock",
  "lwlock",

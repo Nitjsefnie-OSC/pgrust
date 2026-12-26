@@ -19,6 +19,7 @@ lock = { path = "../../lmgr/lock" }
 lwlock = { path = "../../lmgr/lwlock" }
 pgstat_seams = { path = "../../../utils/activity/pgstat_seams" }
 mcx = { path = "../../../../_support/mcx" }
+latch_seams = { path = "../latch_seams" }
 postgres_seams = { path = "../../../tcop/postgres_seams" }
 procarray = { path = "../procarray" }
 ps_status = { path = "../../../utils/misc/ps_status" }

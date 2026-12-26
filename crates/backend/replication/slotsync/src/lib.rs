@@ -824,7 +824,7 @@ fn validate_remote_info(conn: &mut PgConn) -> PgResult<()> {
     if res.status != ExecStatus::TuplesOk {
         return ereport(ERROR)
             .errmsg(format!(
-                "could not fetch primary slot name \"{primary_slot_name}\" info from the primary server: {}",
+                "could not fetch information on primary slot (name \"{primary_slot_name}\") from the primary server: {}",
                 res.err
             ))
             .errhint("Check if \"primary_slot_name\" is configured correctly.")
@@ -1029,7 +1029,7 @@ fn slotsync_reread_config() -> PgResult<()> {
         debug_assert!(!is_slotsync_worker);
         return ereport(ERROR)
             .errcode(ERRCODE_INVALID_PARAMETER_VALUE)
-            .errmsg("replication slot synchronization will stop because of a parameter change")
+            .errmsg("aborting replication slot synchronization because of a parameter change")
             .finish(loc("slotsync_reread_config"));
     }
 

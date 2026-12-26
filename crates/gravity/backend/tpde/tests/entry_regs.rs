@@ -1,6 +1,7 @@
 //! Values that stay in registers (x86-64): what every edge into a block leaves alike is kept behind the merge
 //! (`tpde_compiler`'s `entry_regs`), an eviction takes a value the block does not read (`reads_ahead`), and an operand that
-//! lies in the frame is read there where nothing reads it again (`in_frame`).
+//! lies in the frame is read there where nothing reads it again (`in_frame`). Phis handed from block to block share a
+//! frame slot (`FnView::pick_phi_slots`).
 #![cfg(target_arch = "x86_64")]
 
 use gravity_ir::text::parse_program;
@@ -8,6 +9,11 @@ use gravity_ir::*;
 
 /// The reloads in the block `block` of `f`, after its answer over `p[k] = 3^k` was checked.
 fn reloads(text: &str, block: u32, want: i64) -> usize {
+    events(text, 1, |b| b == Some(block), want)
+}
+
+/// The allocator's events of kind `kind` (`REGALLOC_KINDS`) in the blocks `of`, the answer checked.
+fn events(text: &str, kind: usize, of: impl Fn(Option<u32>) -> bool, want: i64) -> usize {
     let p = parse_program(text, &|_| None).unwrap_or_else(|e| panic!("{e}\n{text}"));
     let ctx = mcx::MemoryContext::new("entry_regs");
     let c = gravity_tpde::compile_recording(ctx.mcx(), &p).unwrap();
@@ -15,7 +21,7 @@ fn reloads(text: &str, block: u32, want: i64) -> usize {
     let mut out = 0i64;
     let f: extern "C" fn(*const i64, *mut i64) -> i64 = unsafe { std::mem::transmute(c.entry(Func(0))) };
     assert_eq!(f(cells.as_ptr(), &mut out), want);
-    c.regalloc().iter().filter(|e| e.block == Some(block) && gravity_tpde::regalloc_kind(e.event) == 1).count()
+    c.regalloc().iter().filter(|e| of(e.block) && gravity_tpde::regalloc_kind(e.event) == kind).count()
 }
 
 #[test]
@@ -80,4 +86,30 @@ fn a_branch_uses_the_flags_of_the_and_before_it() {
     assert_eq!((f(6, 3), f(4, 3)), (2, 3));
     let code = unsafe { std::slice::from_raw_parts(c.entry(Func(0)) as *const u8, c.size(Func(0))) };
     assert!(!code.windows(2).any(|w| (0x48..0x50).contains(&w[0]) && w[1] == 0x85), "{code:x?}");
+}
+
+/// A state of eight values goes through two nested loops as parameters, one of them changed in the inner loop: what is only
+/// handed on is neither loaded nor stored.
+#[test]
+fn a_state_handed_from_loop_to_loop_keeps_its_slots() {
+    const N: usize = 8;
+    let list = |x: &str| (0..N).map(|k| format!(" {x}{k}")).collect::<String>();
+    let params = |x: &str| (0..N).map(|k| format!(" ({x}{k} i64)")).collect::<String>();
+    let mut s = String::from("(program (fn f ((p ptr) (q ptr)) (i64) (block entry ((p ptr) (q ptr)) (z (const i64 0)) (one (const i64 1)) (n (const i64 5))\n");
+    for k in 0..N {
+        s.push_str(&format!("(a{k} (load i64 p {}))\n", 8 * k));
+    }
+    s.push_str(&format!("(br outer z{}))\n", list("a")));
+    s.push_str(&format!("(block outer ((i i64){}) (br inner z{}))\n", params("s"), list("s")));
+    let changed = list("t").replacen(" t0", " t0x", 1);
+    s.push_str(&format!("(block inner ((j i64){}) (t0x (iadd t0 one)) (j1 (iadd j one)) (c (icmp slt j1 n)) (condbr c (inner j1{changed}) (last{changed})))\n", params("t")));
+    s.push_str(&format!("(block last ({}) (i1 (iadd i one)) (d (icmp slt i1 n)) (condbr d (outer i1{}) (end)))\n(block end () (r0 (iadd u0 u0))\n", params("u"), list("u")));
+    for k in 1..N {
+        s.push_str(&format!("(r{k} (iadd r{} u{k}))\n", k - 1));
+    }
+    s.push_str(&format!("(return r{}))))\n", N - 1));
+    let want = (0..N as u32).map(|k| 3i64.pow(k)).sum::<i64>() + 1 + 2 * 25;
+    // loads and stores of the edges out of the loops' blocks: the changed value's alone
+    let moved = events(&s, 3, |b| b != Some(0), want) + events(&s, 4, |b| b != Some(0), want);
+    assert!(moved <= 3, "{moved}");
 }

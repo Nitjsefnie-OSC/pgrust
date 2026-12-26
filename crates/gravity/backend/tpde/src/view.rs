@@ -198,6 +198,9 @@ pub struct FnView<'s> {
     /// Per value: the phi it may be computed into (`CompilerAdaptor::phi_reuse`),
     /// or `u32::MAX`.
     pub phi_reuse: PgVec<'s, u32>,
+    /// Per value: the frame slot a phi shares with the phis it is moved to and from (`pick_phi_slots`), or `u32::MAX`; empty
+    /// where the target does not share.
+    pub phi_slot: PgVec<'s, u32>,
     /// `icmp eq/ne a, sext(trunc(a))` producing a value: the width the
     /// compare sign-extends `a` from (`cmp x, w, sxtw`); the conversions
     /// are fused away and the instruction's operands are `[a]`.
@@ -562,6 +565,7 @@ impl<'s> FnView<'s> {
             nowrap: PgVec::new_in(mcx),
             const_fused: PgVec::new_in(mcx),
             phi_reuse: v(),
+            phi_slot: v(),
             icmp_self_ext: VMap::new_in(mcx),
             shifted: VMap::new_in(mcx),
             trunc_sbfx: VMap::new_in(mcx),
@@ -593,7 +597,7 @@ impl<'s> FnView<'s> {
     /// function (or the next compile, through `crate::Scratch`) reuses
     /// the allocations.
     pub fn clear(&mut self) {
-        let FnView { mcx: _, pass_ns: _, direct_uses, uses, def_inst, blocks, insts, splits, operands, ops_begin, ops_end, results, phis, num_values, num_slots, entry, has_calls, fused, term_fuse, term_const, force_fixed, no_fixed, block_freq, loops, preds, block_calls, rename, weight, const_of, nowrap, const_fused, phi_reuse, icmp_self_ext, shifted, trunc_sbfx, no_canon, ptr_add_override, load_override, store_override, icmp_flags, load_zext, store_pair, store_zero_wide, select_cmp, address, fusions: _, sink } = self;
+        let FnView { mcx: _, pass_ns: _, direct_uses, uses, def_inst, blocks, insts, splits, operands, ops_begin, ops_end, results, phis, num_values, num_slots, entry, has_calls, fused, term_fuse, term_const, force_fixed, no_fixed, block_freq, loops, preds, block_calls, rename, weight, const_of, nowrap, const_fused, phi_reuse, phi_slot, icmp_self_ext, shifted, trunc_sbfx, no_canon, ptr_add_override, load_override, store_override, icmp_flags, load_zext, store_pair, store_zero_wide, select_cmp, address, fusions: _, sink } = self;
         direct_uses.clear();
         uses.clear();
         def_inst.clear();
@@ -624,6 +628,7 @@ impl<'s> FnView<'s> {
         nowrap.clear();
         const_fused.clear();
         phi_reuse.clear();
+        phi_slot.clear();
         icmp_self_ext.clear();
         shifted.clear();
         trunc_sbfx.clear();
@@ -904,6 +909,9 @@ impl<'s> FnView<'s> {
         view.compute_weights(func);
         marks[18] = pass_end();
         view.pick_phi_reuse(func);
+        if rules.share_phi_slots() {
+            view.pick_phi_slots(func);
+        }
         marks[19] = pass_end();
         for i in 0..19 {
             view.pass_ns[i] = marks[i + 1] - marks[i];
@@ -1120,6 +1128,164 @@ impl<'s> FnView<'s> {
             }
         }
         self.def_inst = def_inst;
+    }
+
+    /// Which phis share a frame slot (`phi_slot`): a state passed through every block of a loop nest as parameters is a chain
+    /// of phis, each only handed on to the next, and with a slot of its own each costs a load and a store an edge. Joined
+    /// are the two ends of an edge, the hottest edges first, whose webs never hold two values at once. A phi is written on
+    /// the edges into its block alone, so two webs clash only there: with what lives into the block, with the block's other
+    /// phis, and with the phis the same edge still has to read.
+    fn pick_phi_slots(&mut self, func: &Function) {
+        const NONE: u32 = u32::MAX;
+        let m = self.mcx;
+        let nb = self.blocks.len();
+        let rep = |v: u32| self.rename.get(v as usize).copied().unwrap_or(v);
+        let is_phi = |v: u32| self.phis.get(v as usize).is_some_and(|p| p.is_some());
+        let size = |v: u32| match func.values[v as usize] {
+            Type::F32 => 4u32,
+            t if t.is_vector() => 16,
+            _ => 8,
+        };
+        // the edges between two phis, and the phis they name
+        let mut index = filled_in(m, NONE, self.phis.len());
+        let mut names: PgVec<u32> = PgVec::new_in(m);
+        let mut edges: PgVec<(f32, u32, u32)> = PgVec::new_in(m);
+        let freq = |b: u32| match self.blocks[b as usize].orig {
+            Some(o) => self.block_freq[o as usize],
+            None => match self.insts[self.blocks[b as usize].inst_begin as usize] {
+                VInst::SplitBr { split } => self.block_freq[self.splits[split as usize].from as usize],
+                _ => 1.0,
+            },
+        };
+        for b in 0..nb {
+            for p in &self.blocks[b].phis {
+                let Some(phi) = &self.phis[p.index()] else { continue };
+                let to = rep(p.0);
+                for &(pred, v) in &phi.incoming {
+                    let from = rep(v.0);
+                    if from != to && is_phi(from) && is_phi(to) && size(from) == size(to) {
+                        for x in [from, to] {
+                            if index[x as usize] == NONE {
+                                index[x as usize] = names.len() as u32;
+                                names.push_in(x);
+                            }
+                        }
+                        edges.push_in((freq(pred), index[from as usize], index[to as usize]));
+                    }
+                }
+            }
+        }
+        let n = names.len();
+        let w = n.div_ceil(64);
+        // shortcut: a function past these sizes keeps a slot a phi, raise them if one shows up in a profile
+        if edges.is_empty() || n > 4096 || nb * w > 1 << 21 {
+            return;
+        }
+        let at = |v: u32| index.get(rep(v) as usize).copied().filter(|&i| i != NONE);
+        let set = |row: &mut [u64], i: u32| row[i as usize / 64] |= 1 << (i % 64);
+        // what lives into each block; a phi passed on an edge is read at the end of the edge's source
+        let mut reads = filled_in(m, 0u64, nb * w);
+        let mut writes = filled_in(m, 0u64, nb * w);
+        for b in 0..nb {
+            let block = &self.blocks[b];
+            for i in (block.inst_begin..block.inst_end).filter(|&i| !self.fused[i as usize]) {
+                for &v in self.inst_operands(i) {
+                    if let Some(i) = at(v) {
+                        set(&mut reads[b * w..(b + 1) * w], i);
+                    }
+                }
+            }
+            for p in &block.phis {
+                if let Some(i) = at(p.0) {
+                    set(&mut writes[b * w..(b + 1) * w], i);
+                }
+                for &(pred, v) in self.phis[p.index()].iter().flat_map(|phi| &phi.incoming) {
+                    if let Some(i) = at(v.0) {
+                        set(&mut reads[pred as usize * w..(pred as usize + 1) * w], i);
+                    }
+                }
+            }
+        }
+        let mut live = filled_in(m, 0u64, nb * w);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..nb).rev() {
+                for k in 0..w {
+                    let out = self.blocks[b].succs.iter().fold(reads[b * w + k], |x, &s| x | live[s as usize * w + k]);
+                    let into = out & !writes[b * w + k];
+                    changed |= into != live[b * w + k];
+                    live[b * w + k] = into;
+                }
+            }
+        }
+        let mut clash = filled_in(m, 0u64, n * w);
+        let ones = |row: &[u64], f: &mut dyn FnMut(u32)| {
+            for (k, &x) in row.iter().enumerate() {
+                let mut x = x;
+                while x != 0 {
+                    f(k as u32 * 64 + x.trailing_zeros());
+                    x &= x - 1;
+                }
+            }
+        };
+        for b in 0..nb {
+            let written = &writes[b * w..(b + 1) * w];
+            if written.iter().all(|&x| x == 0) {
+                continue;
+            }
+            ones(written, &mut |p| {
+                for k in 0..w {
+                    clash[p as usize * w + k] |= written[k] | live[b * w + k];
+                }
+            });
+            ones(&live[b * w..(b + 1) * w], &mut |q| {
+                for k in 0..w {
+                    clash[q as usize * w + k] |= written[k];
+                }
+            });
+            for p in &self.blocks[b].phis {
+                let Some(to) = at(p.0) else { continue };
+                for &(pred, v) in self.phis[p.index()].iter().flat_map(|phi| &phi.incoming) {
+                    for q in self.blocks[b].phis.iter().filter(|q| *q != p) {
+                        // `q`'s value on the same edge must still be there when `p` has been written
+                        let Some(&(_, u)) = self.phis[q.index()].iter().flat_map(|phi| &phi.incoming).find(|e| e.0 == pred) else { continue };
+                        if let Some(from) = at(u.0).filter(|_| rep(u.0) != rep(v.0)) {
+                            set(&mut clash[to as usize * w..(to as usize + 1) * w], from);
+                            set(&mut clash[from as usize * w..(from as usize + 1) * w], to);
+                        }
+                    }
+                }
+            }
+        }
+        // webs: `root` as a union-find, `members` and `clash` by root
+        let mut root: PgVec<u32> = PgVec::new_in(m);
+        let mut members = filled_in(m, 0u64, n * w);
+        for i in 0..n as u32 {
+            root.push_in(i);
+            set(&mut members[i as usize * w..(i as usize + 1) * w], i);
+        }
+        edges.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        for &(_, from, to) in &edges {
+            let (a, b) = (find_rep(&mut root, from as usize), find_rep(&mut root, to as usize));
+            if a == b || (0..w).any(|k| members[a * w + k] & clash[b * w + k] != 0) {
+                continue;
+            }
+            root[b] = a as u32;
+            for k in 0..w {
+                let (x, y) = (members[b * w + k], clash[b * w + k]);
+                members[a * w + k] |= x;
+                clash[a * w + k] |= y;
+            }
+        }
+        let mut slot = filled_in(m, NONE, self.phis.len());
+        for i in 0..n {
+            let r = find_rep(&mut root, i);
+            if members[r * w..(r + 1) * w].iter().map(|x| x.count_ones()).sum::<u32>() > 1 {
+                slot[names[i] as usize] = r as u32;
+            }
+        }
+        self.phi_slot = slot;
     }
 
     /// Phi forwarding: a block `J` whose terminator is an unconditional
@@ -3800,6 +3966,10 @@ pub trait ImmRules {
     }
     /// An `iand` with the low 32 bits' mask is a 32-bit move.
     fn mask32(&self) -> bool {
+        false
+    }
+    /// Phis that are never live together share a frame slot (`FnView::pick_phi_slots`).
+    fn share_phi_slots(&self) -> bool {
         false
     }
     /// A constant passed to a phi is materialized at the edge

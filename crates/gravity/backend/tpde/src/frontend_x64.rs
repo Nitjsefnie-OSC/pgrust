@@ -109,6 +109,9 @@ impl crate::view::ImmRules for X64Imm {
     fn select_zero(&self) -> bool {
         false
     }
+    fn share_phi_slots(&self) -> bool {
+        true
+    }
     fn phi_const(&self) -> bool {
         true
     }

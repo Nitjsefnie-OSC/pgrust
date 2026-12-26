@@ -35,6 +35,10 @@ pub trait BranchMachine<const N: usize>: GuardMachine<N> {
         let _ = target;
         Ok(())
     }
+    /// A frame slot for the phi `local`, the one it shares if it does (`CompilerAdaptor::phi_slot`).
+    fn allocate_phi_slot(&self, local: ValLocalIdx, part: u32) -> PgResult<()> {
+        self.allocate_spill_part(local, part)
+    }
     /// Phi coalescing at the edge is on (`CompilerTarget::PHI_COALESCING`).
     fn coalesces_phis(&self) -> bool {
         false
@@ -598,7 +602,7 @@ fn move_to_phi<M: BranchMachine<N>, const N: usize>(
         } else {
             let source = scratch.alloc_from_bank(bank)?;
             machine.materialize_constant(&[bits], bank, size, source)?;
-            machine.allocate_spill_part(local, 0)?;
+            machine.allocate_phi_slot(local, 0)?;
             let offset = machine.with_part(local, 0, |ap| ap.frame_off());
             machine.spill_reg(source, offset, size)?;
             machine.regalloc_event(RegallocEvent::PhiStore);
@@ -629,13 +633,18 @@ fn move_to_phi<M: BranchMachine<N>, const N: usize>(
                 machine.regalloc_event(RegallocEvent::PhiReload);
             }
         } else {
+            machine.allocate_phi_slot(local, part)?;
+            let offset = machine.with_part(local, part, |ap| ap.frame_off());
+            if value.has_assignment() && value.with_assignment(|ap| !ap.variable_ref() && ap.assignment().frame_off() != 0 && ap.stack_valid() && ap.frame_off() == offset) {
+                // the two share the slot
+                machine.with_part(local, part, |ap| ap.set_stack_valid());
+                continue;
+            }
             if source.invalid() {
                 source = scratch.alloc_from_bank(value.bank())?;
                 value.reload_into_specific_fixed(source, 0)?;
                 machine.regalloc_event(RegallocEvent::PhiReload);
             }
-            machine.allocate_spill_part(local, part)?;
-            let offset = machine.with_part(local, part, |ap| ap.frame_off());
             machine.spill_reg(source, offset, size)?;
             machine.regalloc_event(RegallocEvent::PhiStore);
             machine.with_part(local, part, |ap| ap.set_stack_valid());

@@ -873,6 +873,13 @@ pub fn finish_xact_command() -> PgResult<()> {
     disable_statement_timeout()?;
 
     if xact_started() {
+        // A pipeline may have opened an implicit block, which outside the extended protocol nothing else ends: its
+        // work would be lost.
+        if !crate::doing_extended_query_message()
+            && (xact::MyXactFlags() & types_core::xact::XACT_FLAGS_PIPELINING) != 0
+        {
+            xact::EndImplicitTransactionBlock();
+        }
         xact::CommitTransactionCommand()?;
         set_xact_started(false);
     }

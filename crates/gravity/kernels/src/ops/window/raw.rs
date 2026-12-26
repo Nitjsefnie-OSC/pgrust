@@ -4,7 +4,7 @@
 use gravity_abi::status::ERROR;
 use gravity_abi::Ctx;
 
-use super::entries::{OP_ARGERR, OP_ASK, OP_OFFSETS, OP_OPEN, OP_PARAMS, OP_PUT, OP_READS, OP_REC, OP_ROW, OP_ROWS, OP_RUNFAIL, OP_SAMEPART, WIN_MAGIC};
+use super::entries::{OP_ARGERR, OP_ASK, OP_OFFSETS, OP_OPEN, OP_PARAMS, OP_PUT, OP_PUT_WITHIN, OP_READS, OP_REC, OP_ROW, OP_ROWS, OP_RUNFAIL, PUT_OTHER, WIN_MAGIC};
 use crate::contract::Host;
 
 /// The first field of the window object a handle word points at.
@@ -100,7 +100,7 @@ crate::contract::host! {
 
     /// D3336 (win.partruns): `m10_win_put` into a window read by claims: the record goes to the object whose turn it is
     /// (table word `n + 1`), the turn passing to the next object (after the last, the first) when the record starts
-    /// another partition than that object's last row (`OP_SAMEPART`), so every partition is stored whole in one object,
+    /// another partition than that object's last row (`OP_PUT_WITHIN`), so every partition is stored whole in one object,
     /// in the fill's order. One serial fill moves the turn (the fill's pipeline is the leader's). 0, else a status below
     /// zero.
     #[guard(ERROR)]
@@ -141,14 +141,12 @@ unsafe fn put_part(ctx: *mut Ctx, tbl: *mut u64, rec: *const u64) -> i64 {
     let turn = tbl.add(1 + n as usize);
     let mut i = *turn % n;
     if n > 1 {
-        let same = call(ctx, *tbl.add(1 + i as usize), OP_SAMEPART, rec as u64, 0, "m10_win_put_part");
-        if same < 0 {
-            return same;
+        let st = call(ctx, *tbl.add(1 + i as usize), OP_PUT_WITHIN, rec as u64, 0, "m10_win_put_part");
+        if st != PUT_OTHER {
+            return st;
         }
-        if same == 0 {
-            i = (i + 1) % n;
-            *turn = i;
-        }
+        i = (i + 1) % n;
+        *turn = i;
     }
     call(ctx, *tbl.add(1 + i as usize), OP_PUT, rec as u64, 0, "m10_win_put_part")
 }

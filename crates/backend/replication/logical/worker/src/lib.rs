@@ -1101,6 +1101,22 @@ pub(crate) fn initialize_logrep_worker(
             return Ok(None);
         }
     }
+    // This worker is connected as the owner it was launched for. It would not notice the change later, having read
+    // the new owner here. A parallel apply worker is stopped by its leader, which restarts.
+    if !w.is_parallel_apply() && sub.owner != w.userid {
+        let _ = elog::elog(
+            LOG,
+            format!(
+                "logical replication worker for subscription \"{}\" will restart because the subscription owner changed during startup",
+                sub.name
+            ),
+        );
+        if !w.is_tablesync() {
+            launcher::ApplyLauncherForgetWorkerStartTime(w.subid);
+        }
+        xact::CommitTransactionCommand()?;
+        return Ok(None);
+    }
     let subname = sub.name.clone();
     let synccommit = sub.synccommit.clone();
     MY_SUBSCRIPTION.with(|s| *s.borrow_mut() = Some(sub));

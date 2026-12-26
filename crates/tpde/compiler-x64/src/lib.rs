@@ -27,7 +27,7 @@ use tpde_compiler::{
     target::{CompilerOutput, TargetMachine},
     CompilerAdaptor,
 };
-use tpde_core::Reg;
+use tpde_core::{analyzer::BlockIndex, Reg};
 use tpde_fadec::{EncodeError, Output};
 use tpde_util::tpde_assert;
 use tpde_util::SmallVectorGuard;
@@ -96,6 +96,9 @@ pub struct X64State {
     pub var_arg_stack_off: u32,
     pub max_callee_stack_arg_size: u32,
     pub preserve_flags: bool,
+    /// The flags are those of `test r, r` for this register, as long as code goes on in this block at this offset
+    /// (`emission::note_flags`).
+    pub flags: Option<(Reg, BlockIndex, usize)>,
     pub sym_tls_get_addr: SymRef,
 }
 
@@ -113,6 +116,7 @@ impl X64State {
             var_arg_stack_off: 0,
             max_callee_stack_arg_size: 0,
             preserve_flags: false,
+            flags: None,
             sym_tls_get_addr: SymRef::default(),
         }
     }

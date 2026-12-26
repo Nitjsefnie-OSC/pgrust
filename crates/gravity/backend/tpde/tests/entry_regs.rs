@@ -68,3 +68,16 @@ fn a_value_read_once_more_is_read_in_the_frame() {
     let (text, want) = far_and_near();
     assert_eq!(reloads(&text, 1, want), 0);
 }
+
+/// `and` sets the flags its branch asks for: no `test r, r` behind it.
+#[test]
+fn a_branch_uses_the_flags_of_the_and_before_it() {
+    let text = "(program (fn f ((a i64) (b i64)) (i64) (block entry ((a i64) (b i64)) (z (const i64 0)) (x (iand a b)) (c (icmp ne x z)) (condbr c (yes) (no)))\n(block yes () (return x)) (block no () (return b))))";
+    let p = parse_program(text, &|_| None).unwrap_or_else(|e| panic!("{e}"));
+    let ctx = mcx::MemoryContext::new("entry_regs");
+    let c = gravity_tpde::compile(ctx.mcx(), &p).unwrap();
+    let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(c.entry(Func(0))) };
+    assert_eq!((f(6, 3), f(4, 3)), (2, 3));
+    let code = unsafe { std::slice::from_raw_parts(c.entry(Func(0)) as *const u8, c.size(Func(0))) };
+    assert!(!code.windows(2).any(|w| (0x48..0x50).contains(&w[0]) && w[1] == 0x85), "{code:x?}");
+}

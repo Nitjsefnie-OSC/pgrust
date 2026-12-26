@@ -1753,6 +1753,11 @@ impl<'s> FnView<'s> {
                     boolish[r.index()] = true;
                     None
                 }
+                // one bit of a word is one already
+                Op::IntBin { op: IntBinOp::And, a, b } if is_one(a) || is_one(b) => {
+                    boolish[r.index()] = true;
+                    None
+                }
                 _ => None,
             };
             let Some(src) = src else { continue };
@@ -1782,6 +1787,30 @@ impl<'s> FnView<'s> {
             let (Some(r), Op::IntBin { op, a, b }) = (inst.result, &inst.op) else {
                 continue;
             };
+            // a mask of a value whose own mask, or widening, keeps every bit it asks for reads what that one read
+            if let (IntBinOp::And, Some((t, bits))) = (op, self.const_of[b.index()]) {
+                let k = const_canon(t, bits);
+                let from = match not_of[a.index()] {
+                    u32::MAX => None,
+                    d => match self.insts[d as usize] {
+                        VInst::Op { block, idx } if !self.fused[d as usize] => Some(&func.blocks[block as usize].insts[idx as usize].op),
+                        _ => None,
+                    }
+                    .and_then(|op| match *op {
+                        Op::IntBin { op: IntBinOp::And, a: x, b: m } => self.const_of[m.index()].filter(|&(t, bits)| const_canon(t, bits) & k == k).map(|_| x),
+                        Op::Conv { op: ConvOp::Zext, a: x, .. } if func.values[x.index()].is_int() && k >= 0 && k >> (8 * func.values[x.index()].bytes()).min(63) == 0 => Some(x),
+                        _ => None,
+                    })
+                    .filter(|x| self.const_of[x.index()].is_none()),
+                };
+                if let Some(x) = from.filter(|_| self.direct_uses[a.index()] == 1) {
+                    let d = not_of[a.index()];
+                    rename[a.index()] = rename[x.index()];
+                    self.fused[d as usize] = true;
+                    self.clear_operands(d);
+                    self.results[d as usize] = u32::MAX;
+                }
+            }
             let zero = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 0);
             let one = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 1);
             // `not (not y)`: a Bool `xor _, true` of a Bool `xor y, true` is `y`

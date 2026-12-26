@@ -731,6 +731,7 @@ impl Probe<'_> {
         };
         let (dir, slots) = (at(b, DIR), at(b, SLOTS));
         let bits = b.load_zext(Type::I32, r, BITS as i32);
+        let shift = gravity_expr::emit::hash::emit_home_shift(b, bits);
         let (lo, hi) = (b.load(Type::I64, r, LO as i32), b.load(Type::I64, r, HI as i32));
         let d = b.int_bin(IntBinOp::Sub, hi, lo);
         let span = b.int_bin(IntBinOp::Add, d, env.one);
@@ -739,7 +740,7 @@ impl Probe<'_> {
         let recs = b.int_bin(IntBinOp::Add, ri, hdr);
         let n = b.load(Type::I64, r, N as i32);
         let planes = (self.dense() && crate::ops::hashjoin::strategies::dense_bits::may(&self.sh)).then(|| crate::ops::hashjoin::strategies::dense_bits::planes(b, dir, slots, &self.sh));
-        Hv { form, dir, bits, lo, span, slots, recs, base: ri, n, planes }
+        Hv { form, dir, bits, shift, lo, span, slots, recs, base: ri, n, planes }
     }
 
     /// SEMI and ANTI: the walk ends at the first record that passes the join qual (R2).

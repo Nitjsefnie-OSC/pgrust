@@ -28,7 +28,7 @@ use tpde_compiler::{
 use tpde_compiler_x64::{
     calls,
     emission::{self, gp, xmm},
-    emit, encoding_error, regs, Jump, X64CompilerState, X64Frontend, CPU_POPCNT, CPU_SSE4_1, CPU_SSE4_2,
+    emit, encoding_error, regs, Jump, X64CompilerState, X64Frontend, CPU_BMI2, CPU_POPCNT, CPU_SSE4_1, CPU_SSE4_2,
 };
 use tpde_core::{
     compiler::{ValRefSpecial, ValueParts},
@@ -697,7 +697,7 @@ where
             }
             if let Some(k) = k {
                 unary(machine, g(a), result.unwrap(), |m, rd, rn| {
-                    insn!(m, fe64_CMP64ri, gp(rn), k as i32)?;
+                    cmp_imm_at(m, At::Reg(rn), k as i32, matches!(cond, IntCond::Eq | IntCond::Ne))?;
                     set_cc(m, icond(cond), rd)
                 })?;
                 return Ok(true);
@@ -1299,6 +1299,36 @@ where
                 mov_gp(m, cx, rm)?;
                 mov_gp(m, rd, rn)?;
                 insn!(m, fe64_ROL64rr, gp(rd), gp(cx))
+            })
+        }
+        IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr if w >= 32 && has_feat(machine, CPU_BMI2) => {
+            // any register holds the count, and the result has one of its own
+            if let Some(x) = if a == b { None } else { in_frame(machine, a)? } {
+                let _a = machine.value_ref(a)?;
+                return unary(machine, b, result, |m, rd, rm| {
+                    let (d, c) = (gp(rd), gp(rm));
+                    match (op, w) {
+                        (IntBinOp::Shl, 64) => insn!(m, fe64_SHLX64rmr, d, x, c)?,
+                        (IntBinOp::Ushr, 64) => insn!(m, fe64_SHRX64rmr, d, x, c)?,
+                        (_, 64) => insn!(m, fe64_SARX64rmr, d, x, c)?,
+                        (IntBinOp::Shl, _) => insn!(m, fe64_SHLX32rmr, d, x, c)?,
+                        (IntBinOp::Ushr, _) => insn!(m, fe64_SHRX32rmr, d, x, c)?,
+                        _ => insn!(m, fe64_SARX32rmr, d, x, c)?,
+                    }
+                    canon(m, rd, cty)
+                });
+            }
+            binary(machine, a, b, result, |m, rd, rn, rm| {
+                let (d, n, c) = (gp(rd), gp(rn), gp(rm));
+                match (op, w) {
+                    (IntBinOp::Shl, 64) => insn!(m, fe64_SHLX64rrr, d, n, c)?,
+                    (IntBinOp::Ushr, 64) => insn!(m, fe64_SHRX64rrr, d, n, c)?,
+                    (_, 64) => insn!(m, fe64_SARX64rrr, d, n, c)?,
+                    (IntBinOp::Shl, _) => insn!(m, fe64_SHLX32rrr, d, n, c)?,
+                    (IntBinOp::Ushr, _) => insn!(m, fe64_SHRX32rrr, d, n, c)?,
+                    _ => insn!(m, fe64_SARX32rrr, d, n, c)?,
+                }
+                canon(m, rd, cty)
             })
         }
         IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr => {

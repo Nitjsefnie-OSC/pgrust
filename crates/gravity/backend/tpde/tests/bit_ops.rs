@@ -75,6 +75,16 @@ fn two_choices_by_one_flag_test_it_once() {
 }
 
 #[test]
+fn a_flag_kept_as_a_value_still_stands_for_the_choice_behind_it() {
+    for x in [6i64, 7] {
+        let (got, code) = run("(x (load i64 p 0)) (z (const i64 0)) (a (load i64 p 8)) (b (load i64 p 16)) (one (const i64 1)) (y (iand x one)) (c (icmp eq y z)) (w (zext i64 c)) (d (icmp ne y z)) (v (select d b a)) (s (iadd v w)) (r (iadd s y)) (return r)", &[x, 10, 20]);
+        assert_eq!(got, if x & 1 == 0 { 11 } else { 21 });
+        let tests = code.windows(3).filter(|w| (0x48..0x50).contains(&w[0]) && w[1] == 0x85 && w[2] >= 0xc0).count();
+        assert_eq!(tests, 0, "`setcc` leaves the flags: {code:x?}");
+    }
+}
+
+#[test]
 fn a_constant_goes_to_a_values_place_in_the_frame_at_once() {
     // twenty values joined from two ways, more than there are registers: one way loads them, the other names constants
     let n = 20;

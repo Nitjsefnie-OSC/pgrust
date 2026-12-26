@@ -696,11 +696,13 @@ where
     M::Target: X64CompilerState,
 {
     let flags = jump_to_cond(cc);
-    let dst = gp(dst);
-    if zero_extend {
-        insn!(machine, fe64_MOV32ri, dst, 0)?;
-    }
-    emit(machine, |output| fe64_SETcc8r(output, flags, dst))
+    keep_flags(machine, Some(dst), || {
+        let dst = gp(dst);
+        if zero_extend {
+            insn!(machine, fe64_MOV32ri, dst, 0)?;
+        }
+        emit(machine, |output| fe64_SETcc8r(output, flags, dst))
+    })
 }
 
 pub fn generate_raw_mask<'m, A: CompilerAdaptor, M: TargetMachine<'m, A, 2>>(

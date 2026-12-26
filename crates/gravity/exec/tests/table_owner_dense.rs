@@ -916,7 +916,7 @@ fn a_table_that_fills_at_the_estimate_is_refolded_once_without_renoting_the_pref
 
 /// `IMAGE_MIX`'s inverse mod 2^64: a two-word key image's hash is a bijection in its last word, so a crafted argument
 /// routes the pair where the test says.
-const MIX_INV: u64 = 65d9_50fc_00c6_14f5;
+const MIX_INV: u64 = 0x65d9_50fc_00c6_14f5;
 
 /// The argument `x` for which `KeyHash::of(&[k, x])` is `h` (`KeyHash::of` run backwards over its last word).
 fn craft_x(k: i64, h: u64) -> i64 {

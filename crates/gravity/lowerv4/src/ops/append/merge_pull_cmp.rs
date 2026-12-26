@@ -24,6 +24,14 @@ pub(crate) fn less(b: &mut FunctionBuilder<'_>, env: &mut Env, keys: &[Key], pai
     let h = b.declare_host_once("pull_key_cmp", &[Type::I64, Type::I64, Type::I64], Some(Type::I64), crate::ops::append::raw::pull_key_cmp as *const () as usize, HostFlags { may_error: true, ..HostFlags::default() });
     let hh = b.declare_host_once("pull_key_hosted", &[Type::Ptr, Type::I64, Type::I64, Type::I64], Some(Type::I64), gravity_kernels::contract::entry3::<crate::ops::append::raw::PullKeyHosted> as *const () as usize, HostFlags { may_error: true, ..HostFlags::default() });
     let (mut less, mut eq) = (b.bconst(false), b.bconst(true));
+    if keys.iter().all(|k| k.tail == 0) {
+        // the words alone: from the last to the first, each deciding unless it ties
+        for (w, p) in pairs.iter().zip(bp).rev() {
+            let (lt, e) = (b.icmp(IntCond::Ult, *w, *p), b.icmp(IntCond::Eq, *w, *p));
+            less = b.select(e, less, lt);
+        }
+        return less;
+    }
     for (i, key) in keys.iter().enumerate() {
         let mut lt_i = b.bconst(false);
         let mut eq_i = b.bconst(true);

@@ -98,23 +98,27 @@ impl Heap<'_> {
         let l_done = b.create_block(&[Type::I64]);
         let (two, f) = (b.iconst(Type::I64, 2), b.bconst(false));
         let mut pos = pos0;
-        for _ in 0..depth(self.n) {
+        for level in 0..depth(self.n) {
             let l2 = b.int_bin(IntBinOp::Mul, pos, two);
             let l = b.int_bin(IntBinOp::Add, l2, env.one);
             let has_l = b.icmp(IntCond::Slt, l, size);
             let l_body = b.create_block(&[]);
             b.cond_br(has_l, (l_body, &[]), (l_done, &[pos]));
             b.switch_to(l_body);
-            let r = b.int_bin(IntBinOp::Add, l, env.one);
-            let has_r = b.icmp(IntCond::Slt, r, size);
-            let ri = b.select(has_r, r, l);
-            let (hl, hr) = (self.at(b, env, l), self.at(b, env, ri));
-            let t = b.bconst(true);
-            let no_r = b.int_bin(IntBinOp::Xor, has_r, t);
-            let rf = self.first(b, env, keys, hr, hl, no_r);
-            let rfirst = b.int_bin(IntBinOp::And, has_r, rf);
-            let swap = b.select(rfirst, r, l);
-            let hs = b.select(rfirst, hr, hl);
+            // a node `level` steps down lies at 2^level - 1 or after it: past the heap's middle none has a right child
+            let (swap, hs) = if 2 << level < self.n {
+                let r = b.int_bin(IntBinOp::Add, l, env.one);
+                let has_r = b.icmp(IntCond::Slt, r, size);
+                let ri = b.select(has_r, r, l);
+                let (hl, hr) = (self.at(b, env, l), self.at(b, env, ri));
+                let t = b.bconst(true);
+                let no_r = b.int_bin(IntBinOp::Xor, has_r, t);
+                let rf = self.first(b, env, keys, hr, hl, no_r);
+                let rfirst = b.int_bin(IntBinOp::And, has_r, rf);
+                (b.select(rfirst, r, l), b.select(rfirst, hr, hl))
+            } else {
+                (l, self.at(b, env, l))
+            };
             let mv = self.first(b, env, keys, hs, node, f);
             let l_move = b.create_block(&[]);
             b.cond_br(mv, (l_move, &[]), (l_done, &[pos]));

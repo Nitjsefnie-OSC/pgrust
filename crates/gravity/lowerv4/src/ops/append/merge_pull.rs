@@ -142,7 +142,7 @@ struct Arm<'g> {
     held: Option<u64>,
 }
 
-/// The reader's source: the arms, the merge row's shape, and the out row's words (`w_left`: the window's rows the frame
+/// The reader's source: the arms, the merge row's shape, and the window's words (`w_left`: the window's rows the frame
 /// has not finished, 0 or 1: a stop before the row re-emits it; `w_last`: the arm that emitted the last window plus one,
 /// the one arm to read, the heap's top; 0 after an open: every arm that `need`s a row, then the heap built).
 pub(crate) struct Pull<'g> {
@@ -152,8 +152,6 @@ pub(crate) struct Pull<'g> {
     node: i32,
     w_left: i32,
     w_last: i32,
-    w_out: PgVec<'g, i32>,
-    w_outn: PgVec<'g, i32>,
     /// The varlena and fixed-image columns, whose held words are copies (V4R-305).
     vars: PgVec<'g, usize>,
     /// PostgreSQL's binary heap over the arms (merge_pull_heap.rs).
@@ -178,9 +176,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, m: &Merge<'_>, cols: &type
     let word = |px: &mut Px<'_, '_>, j: usize, i: usize| px.frame_word(WordKey::Open { face: Face::Runs, k, j: crate::frame::px::key_j(usize::MAX - 1 - j), i: i as u8 }) as i32 * 8;
     let n = shape.cols.len();
     let w_left = word(px, 0, 0);
-    let w_out = (0..n).map(|c| word(px, 0, 1 + c)).collect_in(mcx);
-    let w_outn = (0..n).map(|c| word(px, 0, 1 + n + c)).collect_in(mcx);
-    let w_last = word(px, 0, 1 + 2 * n);
+    let w_last = word(px, 0, 1);
     let prune = crate::ops::append::merge::prune_of(gx, k);
     // a reader no rerun restarts decides its pruning at every re-open (D2013's road), its arms then carry no skip bit
     let reopen = prune.and_then(|pr| crate::ops::append::prune::reopen(px, k, pr, m.arms.len()));
@@ -258,7 +254,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, m: &Merge<'_>, cols: &type
     }
     let a0 = &arms[0];
     let heap = Heap { h: hw[0], size, n: m.arms.len(), stride: per as i32, alive: a0.w_alive, pairs: mcx::to_vec_in(&a0.w_pairs[..], mcx), vals: mcx::to_vec_in(&a0.w_vals[..], mcx), nulls: mcx::to_vec_in(&a0.w_nulls[..], mcx) };
-    mcx::pg_box_dyn!(mcx, Pull { arms, keys: shape.keys, tfs, node, w_left, w_last, w_out, w_outn, vars, heap, reopen } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(mcx, Pull { arms, keys: shape.keys, tfs, node, w_left, w_last, vars, heap, reopen } => dyn SourceMech + 'g)
 }
 
 /// The merge row over datum words `vals` (`(word, null)` per column), as runs/sort.rs's emit gives it (a varlena's until
@@ -482,16 +478,10 @@ impl SourceMech for Pull<'_> {
         self.heap.settle(b, env, &self.keys);
         b.br(l_top, &[]);
         b.switch_to(l_top);
-        let n = self.tfs.len();
         let best = self.heap.top(b, env);
         let (none, l_emit) = (b.icmp(IntCond::Slt, best, env.zero), b.create_block(&[]));
         b.cond_br(none, (l_eof, &[env.zero]), (l_emit, &[]));
         b.switch_to(l_emit);
-        let bv = self.heap.cols(b, env, best);
-        for c in 0..n {
-            env.store_word(b, self.w_out[c], bv[c]);
-            env.store_word(b, self.w_outn[c], bv[n + c]);
-        }
         let best1 = b.int_bin(IntBinOp::Add, best, env.one);
         env.store_word(b, self.w_last, best1);
         b.br(l_win, &[env.zero]);
@@ -500,14 +490,13 @@ impl SourceMech for Pull<'_> {
         Win { cursor, end: env.one, facts: WinConds::default() }
     }
 
-    /// The window's row: the out words.
+    /// The window's row: its arm's held words, which stand until the next window reads the arm.
     fn row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
-        let mcx = env.mcx;
-        let vals = (0..self.tfs.len()).map(|c| {
-            let v = env.load_word(b, self.w_out[c]);
-            let nw = env.load_word(b, self.w_outn[c]);
-            (v, Some(b.icmp(IntCond::Ne, nw, env.zero)))
-        }).collect_in(mcx);
+        let (mcx, n) = (env.mcx, self.tfs.len());
+        let last1 = env.load_word(b, self.w_last);
+        let best = b.int_bin(IntBinOp::Sub, last1, env.one);
+        let held = self.heap.cols(b, env, best);
+        let vals = (0..n).map(|c| (held[c], Some(b.icmp(IntCond::Ne, held[n + c], env.zero)))).collect_in(mcx);
         word_row(&self.tfs[..], vals, carry, next, j, mcx)
     }
 

@@ -104,9 +104,8 @@ impl<'mcx> NodeWalker<'mcx> for ContainMutable {
                 }
                 expression_tree_walker(node, self)
             }
-            // C clauses.c:416: a non-Const path is mutable; a null path const
-            // is immutable with no subnode recursion; else jspIsMutable over
-            // the PASSING variables' expression types.
+            // C clauses.c:416: a non-Const path is mutable; a non-null one asks
+            // jspIsMutable over the PASSING variables' expression types.
             NodeTag::T_JsonExpr => {
                 let je = node.as_json_expr().unwrap();
                 let path = je.path_spec.expect("JsonExpr.path_spec");
@@ -115,7 +114,7 @@ impl<'mcx> NodeWalker<'mcx> for ContainMutable {
                 };
                 debug_assert_eq!(cnst.consttype, 4072, "path_spec is a jsonpath Const");
                 if cnst.constisnull {
-                    return Ok(false);
+                    return expression_tree_walker(node, self);
                 }
                 let mut vars: Vec<(&[u8], Oid)> = ::mcx::std_vec_with_capacity("optimizer", je.passing_names.len())?;
                 for (name, value) in je.passing_names.iter().zip(je.passing_values.iter()) {

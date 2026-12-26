@@ -738,7 +738,8 @@ pub fn process_pm_child_exit() -> PgResult<()> {
             }
 
             // upstream affdb2dd5c67 (18.4): Fix orphaned processes when startup process fails during PM_STARTUP
-            if !status0 {
+            // A SIGQUIT that came too late to change the exit status still means a crash to restart after.
+            if !status0 || with_pm(|pm| pm.startup_status == StartupStatusEnum::Signaled) {
                 if with_pm(|pm| pm.startup_status == StartupStatusEnum::Signaled) {
                     with_pm(|pm| pm.startup_status = StartupStatusEnum::NotRunning);
                     if with_pm(|pm| pm.pm_state == PMState::PM_STARTUP) {

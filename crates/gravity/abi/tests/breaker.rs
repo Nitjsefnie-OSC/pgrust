@@ -1015,7 +1015,7 @@ mod phase1 {
         let c = unsafe { T1::img_cache(t, pin) };
         assert!(!c.is_null(), "armed");
         assert_eq!(pinned.borrow().len(), 1);
-        assert_eq!(pinned.borrow()[0].len(), 2 * T1_DEDUPE_ENTRIES, "a fixed cache, all entries empty");
+        assert_eq!(pinned.borrow()[0].len(), 2 + 2 * T1_DEDUPE_ENTRIES, "a fixed cache, all entries empty");
         assert!(pinned.borrow()[0].iter().all(|&w| w == 0));
         // a miss names the entry to fill; the copy noted there answers the same bytes, never other bytes of its length
         let same = |img: &'static [u8]| move |q: *const u8| unsafe { core::slice::from_raw_parts(q, img.len()) } == img;
@@ -1052,6 +1052,52 @@ mod phase1 {
         }
         assert!(unsafe { (*t2).evictions } >= 4 * T1_DEDUPE_ARM);
         assert!(unsafe { T1::img_cache(t2, pin) }.is_null(), "evictions at half full never arm");
+    }
+
+    /// A table that bypasses arms its dedupe by its records alone; one whose texts do not repeat drops it for good, one
+    /// whose texts do keeps it.
+    #[test]
+    fn a_bypassing_table_shares_its_texts_while_they_repeat() {
+        use gravity_abi::breaker::{T1_BYPASS, T1_SHARE_MIN, T1_SHARE_TRIAL};
+        let l = RecordLayout::new_nn(&[KeyKind::I64], &[SlotKind::Count]);
+        let limit = 1 << 20;
+        for repeats in [false, true] {
+            let mut pinned: Vec<Vec<u64>> = Vec::new();
+            let mut buf = region(limit);
+            let t = unsafe { T1::at(buf.as_mut_ptr() as *mut u8, &l, 3, 64 << 10, limit as u32) } as *mut T1;
+            let mut cache = |t: *mut T1| {
+                unsafe {
+                    T1::img_cache(t, |bytes| {
+                        pinned.push(vec![7u64; bytes as usize / 8]);
+                        pinned.last_mut().unwrap().as_mut_ptr() as *mut u8
+                    })
+                }
+            };
+            unsafe { (*t).buffered = T1_SHARE_MIN };
+            assert!(cache(t).is_null(), "a table that folds does not arm by its records");
+            unsafe { ((*t).flags, (*t).buffered) = ((*t).flags | T1_BYPASS, T1_SHARE_MIN - 1) };
+            assert!(cache(t).is_null(), "one record short");
+            unsafe { (*t).buffered = T1_SHARE_MIN };
+            let texts: Vec<[u8; 8]> = (0..T1_SHARE_TRIAL).map(|i| (if repeats { i % 1000 } else { i }).to_le_bytes()).collect();
+            let mut copied = 0;
+            for x in &texts {
+                let c = cache(t);
+                assert!(!c.is_null(), "armed until the trial's end");
+                let h = T1::img_hash(0, x);
+                match unsafe { T1::img_find(c, h, 8, |q| core::slice::from_raw_parts(q, 8) == x) } {
+                    Ok(q) => assert_eq!(unsafe { core::slice::from_raw_parts(q, 8) }, x),
+                    Err(e) => {
+                        copied += 1;
+                        unsafe { T1::img_note(c, e, x.as_ptr(), 8) };
+                    }
+                }
+            }
+            assert_eq!(cache(t).is_null(), !repeats);
+            assert!(if repeats { copied < 1200 } else { copied == T1_SHARE_TRIAL });
+            unsafe { T1::dedupe_flushed(t) };
+            assert_eq!(cache(t).is_null(), !repeats, "a flush does not try again");
+            assert_eq!(pinned.len(), 1);
+        }
     }
 }
 

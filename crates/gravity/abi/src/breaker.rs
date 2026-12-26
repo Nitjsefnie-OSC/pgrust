@@ -2765,6 +2765,18 @@ pub const T1_DEDUPE_ENTRIES: usize = 2048;
 /// D3312: the sparse evictions within one flush's fill that arm the dedupe: an eighth of the default table's slots. A table
 /// whose keys only outrun its slots evicts once it is full and counts none; a refill after a flush counts a few dozen.
 pub const T1_DEDUPE_ARM: u64 = 512;
+/// The records a table that bypasses (`T1_BYPASS`) holds before its dedupe arms: it appends a record a row, each with a copy
+/// of its key's text, though the rows of a group repeat it until the owner phase folds them. Fewer copies are not worth
+/// the cache's pages.
+pub const T1_SHARE_MIN: u64 = 8192;
+/// The copies after which a bypassing table's cache is judged: it goes (`DEDUPE_OFF`) where fewer than one image was
+/// found for eight copied.
+pub const T1_SHARE_TRIAL: u64 = 8192;
+/// The dedupe word of a table whose texts do not repeat (odd, as a count is; no address has the top bit).
+const DEDUPE_OFF: u64 = 1 << 63 | 1;
+/// The words behind a dedupe cache's pairs: the images found, the images copied.
+const DEDUPE_FOUND: usize = 2 * T1_DEDUPE_ENTRIES;
+const DEDUPE_COPIED: usize = DEDUPE_FOUND + 1;
 /// D3312: a phase-1 table's side words before its pool: its copy-slot word (`T1::img_slots`), the image bytes its last
 /// reclaim kept (`T1::img_kept`), then the dedupe word (`T1_DEDUPE_WORD`, the last).
 pub const T1_SIDE_BYTES: usize = 16 + T1_DEDUPE_WORD;
@@ -3546,7 +3558,7 @@ impl T1 {
     pub unsafe fn dedupe_clear(this: *mut T1) {
         let v = *T1::dedupe_word(this);
         if v != 0 && v & 1 == 0 {
-            core::ptr::write_bytes(v as usize as *mut u8, 0, 2 * 8 * T1_DEDUPE_ENTRIES);
+            core::ptr::write_bytes(v as usize as *mut u64, 0, 2 * T1_DEDUPE_ENTRIES);
         }
     }
 
@@ -3556,26 +3568,36 @@ impl T1 {
     /// arena, pinned to the statement's end: 6.75 M copies, 64 MiB past a 1 MB work_mem for 300 groups. Once its sparse
     /// evictions since its last flush reach `T1_DEDUPE_ARM`, the cache is pinned (`pin(bytes)`, the arena's own pins, so it
     /// lives as long as the images it names) and a copy of bytes already in the arena takes that image instead. A refused
-    /// pin leaves the copies as they were and counts again.
+    /// pin leaves the copies as they were and counts again. A table that bypasses arms it by its records alone
+    /// (`T1_SHARE_MIN`), and drops it for good where its texts do not repeat.
     /// # Safety
     /// `this` is a live table laid out by `at_reserved`; `pin` returns null or that many writable bytes.
     pub unsafe fn img_cache(this: *mut T1, pin: impl FnOnce(u64) -> *mut u8) -> *mut u64 {
         let w = T1::dedupe_word(this);
         let v = *w;
+        let bypass = (*this).flags & T1_BYPASS != 0;
         if v != 0 && v & 1 == 0 {
-            return v as usize as *mut u64;
+            let c = v as usize as *mut u64;
+            if *c.add(DEDUPE_COPIED) >= T1_SHARE_TRIAL && bypass {
+                if 8 * *c.add(DEDUPE_FOUND) < *c.add(DEDUPE_COPIED) {
+                    *w = DEDUPE_OFF;
+                    return core::ptr::null_mut();
+                }
+                (*c.add(DEDUPE_FOUND), *c.add(DEDUPE_COPIED)) = (0, 0);
+            }
+            return c;
         }
-        if v >> 1 < T1_DEDUPE_ARM {
+        if v >= DEDUPE_OFF || v >> 1 < T1_DEDUPE_ARM && !(bypass && (*this).buffered >= T1_SHARE_MIN) {
             return core::ptr::null_mut();
         }
-        let p = pin((2 * 8 * T1_DEDUPE_ENTRIES) as u64);
+        let p = pin(8 * (DEDUPE_COPIED + 1) as u64) as *mut u64;
         if p.is_null() {
-            *w = 0;
+            *w = if bypass { DEDUPE_OFF } else { 0 };
             return core::ptr::null_mut();
         }
-        core::ptr::write_bytes(p, 0, 2 * 8 * T1_DEDUPE_ENTRIES);
+        core::ptr::write_bytes(p, 0, DEDUPE_COPIED + 1);
         *w = p as u64;
-        p as *mut u64
+        p
     }
 
     /// D3312: a flush starts the sparse evictions' count again (an armed cache stays: its images stay pinned).
@@ -3584,7 +3606,7 @@ impl T1 {
     #[inline(always)]
     pub unsafe fn dedupe_flushed(this: *mut T1) {
         let w = T1::dedupe_word(this);
-        if *w & 1 != 0 {
+        if *w & 1 != 0 && *w < DEDUPE_OFF {
             *w = 0;
         }
     }
@@ -3614,6 +3636,7 @@ impl T1 {
         for e in [set, set + 1] {
             let (a, n) = (*cache.add(2 * e), *cache.add(2 * e + 1));
             if a != 0 && n == len as u64 && same(a as usize as *const u8) {
+                *cache.add(DEDUPE_FOUND) += 1;
                 return Ok(a as usize as *mut u8);
             }
         }
@@ -3625,6 +3648,7 @@ impl T1 {
     /// As `img_find`; `at` holds `len` bytes pinned as long as the cache.
     #[inline]
     pub unsafe fn img_note(cache: *mut u64, e: usize, at: *const u8, len: usize) {
+        *cache.add(DEDUPE_COPIED) += 1;
         (*cache.add(2 * e), *cache.add(2 * e + 1)) = (at as usize as u64, len as u64);
     }
 
@@ -3942,7 +3966,7 @@ impl T1 {
         // dedupe (`img_cache`); a fuller table's evictions are its keys outrunning its slots and count nothing
         if 4 * (*this).len < (*this).cap {
             let w = T1::dedupe_word(this);
-            if *w & 1 != 0 || *w == 0 {
+            if (*w & 1 != 0 || *w == 0) && *w < DEDUPE_OFF {
                 *w = (*w | 1) + 2;
             }
         }

@@ -480,6 +480,15 @@ mod d1392_tests {
         assert_eq!(unsafe { core::slice::from_raw_parts(c1 as *const u8, 8) }, unsafe { core::slice::from_raw_parts(mail.as_ptr() as *const u8, 8) });
         assert_eq!(unsafe { core::slice::from_raw_parts(f1 as *const u8, 16) }, &uuid);
         assert_eq!(state, [unsafe { T1::img_words(t) } as u64, t as u64, IMG_BY_REF], "the state's words stay the reference");
+        // a table that bypasses shares its copies by its records alone
+        let mut region = vec![0u64; (1 << 20) / 8]; // alloc: Cold
+        // SAFETY: as above; the record count and the flag are the live table's own.
+        let t = unsafe { T1::at(region.as_mut_ptr() as *mut u8, &l, 3, 64 << 10, 1 << 20) } as *mut T1;
+        let mut state = [unsafe { T1::img_words(t) } as u64, t as u64, IMG_BY_REF];
+        unsafe { ((*t).flags, (*t).buffered) = ((*t).flags | gravity_abi::breaker::T1_BYPASS, gravity_abi::breaker::T1_SHARE_MIN) };
+        let m = var(&mut state, &mail);
+        assert_eq!(var(&mut state, &mail), m, "a repeated text is copied once");
+        assert_ne!(var(&mut state, &ship), m, "another one anew");
     }
 
     /// D1392 (a): a claim's state words that name the table's by reference (`[T1 words, 0, IMG_BY_REF]`) are resolved: the

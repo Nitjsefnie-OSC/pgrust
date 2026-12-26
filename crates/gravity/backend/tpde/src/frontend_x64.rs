@@ -313,7 +313,11 @@ where
 {
     match a {
         At::Reg(a) if k == 0 && zero_only && emission::flags_hold(machine, a) => Ok(()),
-        At::Reg(a) if k == 0 && zero_only => insn!(machine, fe64_TEST64rr, gp(a), gp(a)),
+        At::Reg(a) if k == 0 && zero_only => {
+            insn!(machine, fe64_TEST64rr, gp(a), gp(a))?;
+            emission::note_flags(machine, a);
+            Ok(())
+        }
         At::Reg(a) => insn!(machine, fe64_CMP64ri, gp(a), k),
         At::Frame(a) => insn!(machine, fe64_CMP64mi, a, k),
     }

@@ -19,6 +19,7 @@ use crate::frame::row::{Carry, RowVals};
 use crate::graph::Gx;
 use crate::admit::refusal::{Reason, ShapeWhy};
 use crate::ops::mergejoin::strategies::ksort::{MERGE_KSORT, MERGE_WIDEEMIT};
+use crate::ops::agg::same_key::SAME_KEY;
 use crate::table::emit_runs::EMIT_PARMERGE;
 use crate::rep::keylane::{ivl, Key};
 
@@ -106,6 +107,8 @@ crate::hook_variants! {
         KeyLane = Strategy(SORT_KEYLANE),
         /// D3336: a sorted wide emit's claim runs merged by key range at the section end, a part per claim thread.
         ParMerge = Strategy(EMIT_PARMERGE),
+        /// A grouped row with the keys of the row before it steps that row's record.
+        SameKey = Strategy(SAME_KEY),
     }
 }
 

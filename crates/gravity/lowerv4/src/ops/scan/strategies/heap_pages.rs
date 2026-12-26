@@ -413,13 +413,18 @@ fn low(b: &mut FunctionBuilder<'_>, v: Value, k: usize) -> Value {
     b.int_bin(IntBinOp::And, v, m)
 }
 
+/// How many of `bits`' first `k` attributes (`k` at least 1) are present.
+fn present(b: &mut FunctionBuilder<'_>, bits: Value, k: usize) -> Value {
+    let m = low(b, bits, k);
+    if k == 1 { m } else { b.int_un(IntUnOp::Popcnt, m) }
+}
+
 /// `off` past the present ones of `bits`' first `k` attributes, `len` bytes each.
 fn past(b: &mut FunctionBuilder<'_>, off: Value, bits: Value, k: usize, len: i64) -> Value {
     if k == 0 {
         return off;
     }
-    let m = low(b, bits, k);
-    let n = if k == 1 { m } else { b.int_un(IntUnOp::Popcnt, m) };
+    let n = present(b, bits, k);
     let by = match len {
         1 => n,
         l if l.count_ones() == 1 => {
@@ -520,10 +525,21 @@ fn null_cells(b: &mut FunctionBuilder<'_>, (zero, one): (Value, Value), (tup, ho
             let up = as_value(b, up);
             off = b.select(any, up, off);
         }
+        let run = b.ptr_add(data, off, 1, 0);
         for x in a..end {
             let Some(notnull) = read(x) else { continue };
-            let at = past(b, off, bits, x - a, len);
-            let mut p = b.ptr_add(data, at, 1, 0);
+            let mut p = match (x - a, len) {
+                (0, _) => run,
+                // the address scales the count
+                (k, 1 | 2 | 4 | 8) => {
+                    let n = present(b, bits, k);
+                    b.ptr_add(run, n, len as u8, 0)
+                }
+                (k, _) => {
+                    let at = past(b, off, bits, k, len);
+                    b.ptr_add(data, at, 1, 0)
+                }
+            };
             let mut null = None;
             if !notnull {
                 // an absent one reads the tuple's header, a valid address

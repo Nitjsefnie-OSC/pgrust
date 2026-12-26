@@ -8,7 +8,7 @@ use ::types_error::{PgError, PgResult};
 use crate::array::LtreeArray;
 use crate::crc::ltree_crc32_sz;
 use crate::op;
-use crate::repr::{intalign, read_u32, set_varsize, varsize, Ltree, Lquery, VARHDRSZ};
+use crate::repr::{intalign, read_u32, set_varsize, varsize, Ltree, Lquery, LQL_COUNT, VARHDRSZ};
 
 
 const BITBYTE: usize = 8;
@@ -517,8 +517,11 @@ fn gist_qe(key: &LtgKey, query: &[u8], siglen: usize) -> bool {
     }
     let sign = &key.sign;
     for curq in Lquery::new(query).levels() {
-        // if (curq->numvar && LQL_CANLOOKSIGN(curq))
-        if curq.numvar() != 0 && flg_canlooksign((curq.flag() & 0xff) as u8) {
+        // A level that can match zero times need not appear in the signature.
+        if curq.numvar() != 0
+            && flg_canlooksign((curq.flag() & 0xff) as u8)
+            && !(curq.flag() & LQL_COUNT != 0 && curq.low() == 0)
+        {
             let mut isexist = false;
             for v in curq.variants() {
                 if getbit(sign, hashval(v.val, siglen)) {
@@ -1035,5 +1038,26 @@ fn canonical_varlena(image: &[u8]) -> PgResult<Vec<u8>> {
             Ok(out)
         }
         _ => ::mcx::std_vec_from_slice("ltree", image),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // PostgreSQL 2e7befd3: a level that can match zero times is not required of an internal key's signature.
+    #[test]
+    fn signature_is_not_asked_for_levels_that_can_match_zero_times() {
+        ::pg_locale::set_default_locale_c_for_tests();
+        let siglen = LTREE_SIGLEN_DEFAULT as usize;
+        let mut sign = vec![0u8; siglen];
+        for label in ["a", "b"] {
+            setbit(&mut sign, hashval(ltree_crc32_sz(label.as_bytes()) as i32, siglen));
+        }
+        let key = LtgKey { flag: 0, lnode: Vec::new(), rnode: Vec::new(), sign };
+        for (query, found) in [("a.zz{0,1}.b", true), ("a.zz{,1}.b", true), ("a.zz{1,2}.b", false), ("a.zz.b", false)] {
+            let q = crate::io::parse_lquery(query.as_bytes()).unwrap();
+            assert_eq!(gist_qe(&key, &q, siglen), found, "{query}");
+        }
     }
 }

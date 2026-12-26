@@ -683,7 +683,7 @@ pub(crate) fn WalSndLoop(
                 last_flush = now;
             }
 
-            WalSndWait(wake_events, sleeptime, WAIT_EVENT_WAL_SENDER_MAIN)?;
+            WalSndWait(wake_events, sleeptime, WAIT_EVENT_WAL_SENDER_MAIN, InvalidXLogRecPtr)?;
         }
     }
     Ok(())
@@ -752,8 +752,15 @@ pub(crate) fn WalSndCheckTimeOut() {
     }
 }
 
-// static void WalSndWait(uint32 socket_events, long timeout, uint32 wait_event).
-pub(crate) fn WalSndWait(socket_events: u32, timeout: c_long, wait_event: u32) -> PgResult<()> {
+// static void WalSndWait(uint32 socket_events, long timeout, uint32 wait_event, XLogRecPtr target_lsn).
+// target_lsn: the WAL position that WAIT_EVENT_WAL_SENDER_WAIT_WAL and WAIT_EVENT_WAIT_FOR_STANDBY_CONFIRMATION wait
+// for, unused by the others.
+pub(crate) fn WalSndWait(
+    socket_events: u32,
+    timeout: c_long,
+    wait_event: u32,
+    target_lsn: XLogRecPtr,
+) -> PgResult<()> {
     // ModifyWaitEvent(FeBeWaitSet, FeBeWaitSetSocketPos, socket_events, NULL).
     pqcomm::pq_modify_fe_be_wait_set_socket(socket_events)?;
 
@@ -792,6 +799,22 @@ pub(crate) fn WalSndWait(socket_events: u32, timeout: c_long, wait_event: u32) -
             condition_variable::ConditionVariableCancelSleep();
             return Ok(());
         }
+    }
+
+    // The same for what WalSndWaitForWal tested: WAL flushed or replayed, or confirmed by the standbys.
+    let reached = match wait_event {
+        // Level 0: need_to_wait_for_standbys has given the warnings.
+        crate::WAIT_EVENT_WAIT_FOR_STANDBY_CONFIRMATION => {
+            slot::StandbySlotsHaveCaughtup(target_lsn, types_error::ErrorLevel(0))?
+        }
+        crate::logical_stream::WAIT_EVENT_WAL_SENDER_WAIT_WAL => {
+            crate::logical_stream::decodable_up_to() >= target_lsn
+        }
+        _ => false,
+    };
+    if reached {
+        condition_variable::ConditionVariableCancelSleep();
+        return Ok(());
     }
 
     let events = pqcomm::pq_wait_event_set_wait_fe_be(timeout as i64, wait_event)?;

@@ -32,7 +32,7 @@ use crate::WalSndState;
 // wait_event_names.txt Client section order: ...(5)=SSL_OPEN_SERVER,
 // (6)=WAIT_FOR_STANDBY_CONFIRMATION, (7)=WAL_SENDER_WAIT_FOR_WAL,
 // (8)=WAL_SENDER_WRITE_DATA.
-const WAIT_EVENT_WAL_SENDER_WAIT_WAL: u32 = 0x0600_0000 | 7;
+pub(crate) const WAIT_EVENT_WAL_SENDER_WAIT_WAL: u32 = 0x0600_0000 | 7;
 const WAIT_EVENT_WAL_SENDER_WRITE_DATA: u32 = 0x0600_0000 | 8;
 
 fn get_ts() -> TimestampTz {
@@ -343,6 +343,15 @@ fn need_to_wait_for_wal(target_lsn: XLogRecPtr, flushed_lsn: XLogRecPtr) -> PgRe
     need_to_wait_for_standbys(flushed_lsn)
 }
 
+/// How far WAL can be decoded: flushed on a primary, replayed on a standby.
+pub(crate) fn decodable_up_to() -> XLogRecPtr {
+    if !transam_xlog::RecoveryInProgress() {
+        transam_xlog::GetFlushRecPtr(None)
+    } else {
+        xlogrecovery_seams::get_xlog_replay_rec_ptr::call().0
+    }
+}
+
 fn WalSndWaitForWal(loc_: XLogRecPtr) -> PgResult<XLogRecPtr> {
     // C's `wait_event` is declared outside the loop and persists across
     // iterations: it gates whether RecentFlushPtr is recomputed (below).
@@ -399,12 +408,7 @@ fn WalSndWaitForWal(loc_: XLogRecPtr) -> PgResult<XLogRecPtr> {
         // REPLAYED, so the wait target is the replay pointer, not the (local,
         // stale-in-recovery) flush pointer.
         if wait_event != crate::WAIT_EVENT_WAIT_FOR_STANDBY_CONFIRMATION {
-            let recent_flush = if !transam_xlog::RecoveryInProgress() {
-                transam_xlog::GetFlushRecPtr(None)
-            } else {
-                xlogrecovery_seams::get_xlog_replay_rec_ptr::call().0
-            };
-            RECENT_FLUSH_PTR.with(|c| c.set(recent_flush));
+            RECENT_FLUSH_PTR.with(|c| c.set(decodable_up_to()));
         }
         let recent_flush = RECENT_FLUSH_PTR.with(Cell::get);
 
@@ -492,7 +496,12 @@ fn WalSndWaitForWal(loc_: XLogRecPtr) -> PgResult<XLogRecPtr> {
             last_flush = now;
         }
 
-        WalSndWait(wake_events, sleeptime, wait_event)?;
+        let target = if wait_event == crate::WAIT_EVENT_WAIT_FOR_STANDBY_CONFIRMATION {
+            recent_flush
+        } else {
+            loc_
+        };
+        WalSndWait(wake_events, sleeptime, wait_event, target)?;
     }
 
     // Reactivate the latch so WalSndLoop knows to continue.
@@ -573,6 +582,7 @@ fn ProcessPendingWrites() -> PgResult<()> {
             WL_SOCKET_WRITEABLE | WL_SOCKET_READABLE,
             sleeptime,
             WAIT_EVENT_WAL_SENDER_WRITE_DATA,
+            InvalidXLogRecPtr,
         )?;
 
         reset_my_latch();

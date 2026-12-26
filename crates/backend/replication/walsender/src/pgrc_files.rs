@@ -272,7 +272,7 @@ pub(crate) fn before_send(start: XLogRecPtr, end: XLogRecPtr, rqst: XLogRecPtr) 
 /// Nothing could be sent (clamped at the start point): wait for the standby's reply or new WAL.
 pub(crate) fn wait_for_reply() -> PgResult<()> {
     let sleep = WalSndComputeSleeptime(get_ts()).min(100);
-    WalSndWait(WL_SOCKET_READABLE, sleep, WAIT_EVENT_WAL_SENDER_MAIN)
+    WalSndWait(WL_SOCKET_READABLE, sleep, WAIT_EVENT_WAL_SENDER_MAIN, 0)
 }
 
 fn send_file(spool: &Spool, lsn: XLogRecPtr, len: u64) -> PgResult<()> {
@@ -331,7 +331,7 @@ fn drain() -> PgResult<()> {
         WalSndCheckTimeOut();
         WalSndKeepaliveIfNecessary()?;
         let sleep = WalSndComputeSleeptime(get_ts());
-        WalSndWait(WL_SOCKET_WRITEABLE | WL_SOCKET_READABLE, sleep, WAIT_EVENT_WAL_SENDER_WRITE_DATA)?;
+        WalSndWait(WL_SOCKET_WRITEABLE | WL_SOCKET_READABLE, sleep, WAIT_EVENT_WAL_SENDER_WRITE_DATA, 0)?;
         reset_my_latch();
         postgres_seams::check_for_interrupts::call()?;
     }

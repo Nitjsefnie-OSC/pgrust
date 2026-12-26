@@ -46,16 +46,21 @@ fn siphash128_matches_the_reference_vectors() {
     }
 }
 
+/// Held by a test that installs the seed, which is the process's: one of them looks at it unset first.
+static SEEDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_seed_installs_once_and_the_table_carries_the_seeded_fingerprints() {
     let d = VecDict::of(&["", "a", "b", "hello", "http://example.com/some/url?q=1"]);
     let mut buf = Buf::new(4096);
     let mut r = buf.region();
+    let alone = SEEDING.lock().unwrap_or_else(|p| p.into_inner());
     if seed().is_none() {
         assert_eq!(fp128(b""), None);
         assert_eq!(Fp128::build(&d, &mut r, &mut |v| Ok(v)).err(), Some(BuildError::NoSeed));
     }
     install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+    drop(alone);
     assert!(!install(1, 2), "the first seed stays");
     let t = Fp128::build(&d, &mut r, &mut |v| Ok(v)).unwrap();
     for (i, e) in d.entries.iter().enumerate() {
@@ -74,7 +79,9 @@ fn the_seed_installs_once_and_the_table_carries_the_seeded_fingerprints() {
 /// table (`Fp128::build_canon`) holds each entry's, the same with or without the part's Fp128 table to derive from.
 #[test]
 fn the_canonical_image_is_the_bytes_up_to_15_else_the_fingerprint_under_one_bit() {
+    let alone = SEEDING.lock().unwrap_or_else(|p| p.into_inner());
     install(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+    drop(alone);
     let k = keys().unwrap();
     assert_eq!(canon_inline(b""), [0, 0], "the empty string");
     assert_eq!(canon_inline(b"ab"), [0x6261, 2 << 56]);

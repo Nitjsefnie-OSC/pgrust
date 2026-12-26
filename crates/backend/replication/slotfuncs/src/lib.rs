@@ -12,7 +12,7 @@ use init_small::globals as g;
 use slot::{ReplicationSlot, RS_PERSISTENT, RS_TEMPORARY};
 use types_core::{XLogRecPtr, XLogSegNo};
 use types_error::{
-    ErrorLocation, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ErrorLocation, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNDEFINED_OBJECT, ERROR,
 };
 use xlogreader::LocalPageRead;
@@ -360,6 +360,13 @@ pub(crate) fn copy_replication_slot(
     logical_slot: bool,
     overrides: CopySlotOverrides<'_>,
 ) -> PgResult<()> {
+    if src_name == dst_name {
+        return ereport(ERROR)
+            .errcode(ERRCODE_INVALID_PARAMETER_VALUE)
+            .errmsg(format!("cannot copy replication slot \"{src_name}\" to itself"))
+            .finish(loc("copy_replication_slot"));
+    }
+
     lwlock::LWLockAcquire(
         lwlock::main_lock(types_storage::storage::REPLICATION_SLOT_CONTROL_LOCK),
         lwlock::LW_SHARED,
@@ -389,9 +396,9 @@ pub(crate) fn copy_replication_slot(
 
     if src_islogical != logical_slot {
         let msg = if src_islogical {
-            format!("cannot copy physical replication slot \"{src_name}\" as a logical replication slot")
-        } else {
             format!("cannot copy logical replication slot \"{src_name}\" as a physical replication slot")
+        } else {
+            format!("cannot copy physical replication slot \"{src_name}\" as a logical replication slot")
         };
         return ereport(ERROR)
             .errcode(ERRCODE_FEATURE_NOT_SUPPORTED)
@@ -432,7 +439,9 @@ pub(crate) fn copy_replication_slot(
 
     let second = src.with_mutex(|| snapshot(src));
     let copy_islogical = second.database != types_core::InvalidOid;
-    if second.restart_lsn < src_restart_lsn
+    // A drop leaves the data of the entry in place.
+    if !second.in_use
+        || second.restart_lsn < src_restart_lsn
         || src_islogical != copy_islogical
         || second.name != src_name
     {
@@ -489,6 +498,7 @@ pub(crate) fn copy_replication_slot(
 // Spinlock-guarded snapshot of the fields copy_replication_slot needs (C
 // copies the whole ReplicationSlot struct under the mutex instead).
 struct SlotSnapshot {
+    in_use: bool,
     name: String,
     plugin: String,
     database: types_core::Oid,
@@ -505,6 +515,7 @@ struct SlotSnapshot {
 fn snapshot(s: &ReplicationSlot) -> SlotSnapshot {
     let d = unsafe { s.data.get() };
     SlotSnapshot {
+        in_use: unsafe { s.in_use.get() },
         name: String::from_utf8_lossy(d.name.name_str()).into_owned(),
         plugin: String::from_utf8_lossy(d.plugin.name_str()).into_owned(),
         database: d.database,

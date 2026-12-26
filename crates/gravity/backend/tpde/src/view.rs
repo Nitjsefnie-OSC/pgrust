@@ -215,6 +215,8 @@ pub struct FnView<'s> {
     /// Narrow integer results (`add`/`sub`/`mul`/`and`/`or`/`xor`/`shl`)
     /// whose every use is a store's value (`fuse_narrow_moves`): the
     /// frontends skip the canonicalisation (a store reads the low bytes).
+    /// And an `ushr` of an I64 by a constant whose every use is a mask of
+    /// bits the shift brought down: what stands above them is not read.
     pub no_canon: PgVec<'s, bool>,
     /// `ptr_add` instructions rewritten by `fuse_addresses`: the index
     /// value, scale and offset the frontend uses instead of the op's.
@@ -2653,16 +2655,31 @@ impl<'s> FnView<'s> {
         // Uses of each value as a store's value operand, no wider than the value: the store of a sign extension that was
         // renamed to it (`sext_copy`) reads the extended bits.
         let mut store_uses = filled_in(self.mcx, 0u32, total);
+        // Uses of each value under a constant mask, and the bits those masks read.
+        let mut masked = filled_in(self.mcx, (0u32, 0u64), total);
+        let constant = |this: &Self, v: Value| this.const_of[v.index()].map(|(t, bits)| const_canon(t, bits));
         for ii in 0..self.insts.len() {
             if self.fused[ii] {
                 continue;
             }
             let VInst::Op { block, idx } = self.insts[ii] else { continue };
-            if let Op::Store { value, .. } = func.blocks[block as usize].insts[idx as usize].op {
-                let root = self.rename[value.index()] as usize;
-                if root < nv && func.values[value.index()].bytes() <= func.values[root].bytes() {
-                    store_uses[root] += 1;
+            match func.blocks[block as usize].insts[idx as usize].op {
+                Op::Store { value, .. } => {
+                    let root = self.rename[value.index()] as usize;
+                    if root < nv && func.values[value.index()].bytes() <= func.values[root].bytes() {
+                        store_uses[root] += 1;
+                    }
                 }
+                Op::IntBin { op: IntBinOp::And, a, b } => {
+                    for (v, k) in [(a, constant(self, b)), (b, constant(self, a))] {
+                        if let Some(k) = k {
+                            let (n, bits) = &mut masked[self.rename[v.index()] as usize];
+                            *n += 1;
+                            *bits |= k as u64;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         for ii in 0..self.insts.len() {
@@ -2678,6 +2695,11 @@ impl<'s> FnView<'s> {
                     // A narrow result read only by stores: its low bytes are
                     // the same with or without the sign extension.
                     if matches!(func.values[r], Type::I8 | Type::I16 | Type::I32) && self.rename[r] as usize == r && uses[r] != 0 && store_uses[r] == uses[r] {
+                        self.no_canon[ii] = true;
+                    }
+                }
+                Op::IntBin { op: IntBinOp::Ushr, b, .. } if func.values[r] == Type::I64 && uses[r] != 0 && masked[r].0 == uses[r] => {
+                    if constant(self, b).is_some_and(|k| (1..64).contains(&k) && masked[r].1 >> (64 - k) == 0) {
                         self.no_canon[ii] = true;
                     }
                 }

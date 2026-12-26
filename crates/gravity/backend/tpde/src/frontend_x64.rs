@@ -616,13 +616,25 @@ where
             // is a no-op, so pass that as the canon type.
             // Nor does one only stores read (`FnView::no_canon`), and a Bool's logic on 0/1 stays 0/1.
             let view = &machine.adaptor().view;
-            let whole = view.nowrap.get(result.unwrap().0 as usize).copied().unwrap_or(false) || view.no_canon.get(inst.0 as usize).copied().unwrap_or(false) || ty == Type::Bool;
+            let low = view.no_canon.get(inst.0 as usize).copied().unwrap_or(false);
+            let whole = view.nowrap.get(result.unwrap().0 as usize).copied().unwrap_or(false) || low || ty == Type::Bool;
             let cty = if whole { Type::I64 } else { ty };
             if let Some((k, cv)) = folded_imm_operand(machine, op) {
                 let w = bits(ty);
                 // The register operand is whichever side is not the folded
                 // constant (a commutative op may have it on the left).
                 let src = if cv == b { a } else { b };
+                // a shift whose upper bits no use reads is a rotation, which needs no copy
+                let rotates = low && bop == IntBinOp::Ushr && w == 64 && has_feat(machine, CPU_BMI2);
+                if let Some(x) = if rotates { in_frame(machine, g(src))? } else { None } {
+                    let _x = machine.value_ref(g(src))?;
+                    let r_ref = machine.result_ref(result.unwrap())?;
+                    let mut rp = r_ref.part(0);
+                    let rd = rp.alloc_reg()?;
+                    insn!(machine, fe64_RORX64rmi, gp(rd), x, k as i8)?;
+                    rp.set_modified();
+                    return Ok(true);
+                }
                 unary(machine, g(src), result.unwrap(), |m, rd, rn| {
                     let d = gp(rd);
                     // one instruction where the result has a register of its own, or the operation names both
@@ -632,6 +644,7 @@ where
                             insn!(m, fe64_IMUL64rri, d, gp(rn), k as i32)?;
                             return canon(m, rd, cty);
                         }
+                        (IntBinOp::Ushr, _) if rotates && rd != rn => return insn!(m, fe64_RORX64rri, d, gp(rn), k as i8),
                         (IntBinOp::And, _) if k == u32::MAX as i64 => return insn!(m, fe64_MOV32rr, d, gp(rn)),
                         (IntBinOp::Add | IntBinOp::Sub, Some(disp)) if rd != rn => {
                             let a = mem(rn, disp as i32)?;

@@ -155,6 +155,7 @@ pub use crate::ops::ctescan::wholefill::CTE_WHOLEFILL;
 pub use crate::face::partfill::WIN_PARTFILL;
 pub use crate::ops::window::running::WIN_RUNNING;
 pub use crate::ops::agg::numeric::num_dyn::NUM_SIDE;
+pub use crate::ops::agg::same_key::SAME_KEY;
 pub use crate::ops::agg::trans::value_list::VALUE_LIST;
 pub use crate::ops::hashjoin::strategies::dedup::JOIN_DEDUP;
 pub use crate::rep::varlena::substr_ascii::TEXT_SUBSTR_ASCII;
@@ -206,6 +207,7 @@ pub const STRATEGIES: &[Strategy] = &[
     WIN_RUNNING,
     NUM_SIDE,
     VALUE_LIST,
+    SAME_KEY,
 ];
 
 /// Declares strategies beside their mechanism: `NAME = bit, "dotted.name", Premise;`, each with its doc; the bit is the

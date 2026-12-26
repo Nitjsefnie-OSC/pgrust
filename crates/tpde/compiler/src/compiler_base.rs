@@ -54,11 +54,17 @@ pub trait CompilerAdaptor:
         let _ = value;
         None
     }
-    /// The frame slot (a number) the phi `local` shares with other phis, none of which is live when another is; each is
-    /// written only by the moves of the edges into its block. Default: none.
+    /// The frame slot (a number) `local` shares with others, none of which is live when another is: phis, each written only
+    /// by the moves of the edges into its block, and values read only in their block, on whose one edge out one of the phis
+    /// takes them. Default: none.
     fn phi_slot(&self, local: ValLocalIdx) -> Option<u32> {
         let _ = local;
         None
+    }
+    /// Whether `local` has a `phi_slot` and is no phi itself: any store of it goes there.
+    fn made_for_phi(&self, local: ValLocalIdx) -> bool {
+        let _ = local;
+        false
     }
     /// The values `block`'s instructions read from `inst` on, in order, each given to `read` until it says stop: what an
     /// eviction asks for the value needed last (`FunctionSession::select_reg`). Bounded; default: nothing is known.
@@ -1126,7 +1132,12 @@ impl<
             if self.adaptor.local_const(local).is_some() {
                 return Ok(self.with_part(local, part, |ap| ap.set_stack_valid()));
             }
-            self.allocate_spill_part(local, part)?;
+            // a phi keeps out of the shared slot here: its register may outlive its last read
+            if self.adaptor.made_for_phi(local) {
+                BranchMachine::allocate_phi_slot(self, local, part)?;
+            } else {
+                self.allocate_spill_part(local, part)?;
+            }
             let (reg, offset, size) = self.with_part(local, part, |ap| {
                 (ap.get_reg(), ap.frame_off(), ap.part_size())
             });

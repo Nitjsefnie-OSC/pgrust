@@ -198,8 +198,8 @@ pub struct FnView<'s> {
     /// Per value: the phi it may be computed into (`CompilerAdaptor::phi_reuse`),
     /// or `u32::MAX`.
     pub phi_reuse: PgVec<'s, u32>,
-    /// Per value: the frame slot a phi shares with the phis it is moved to and from (`pick_phi_slots`), or `u32::MAX`; empty
-    /// where the target does not share.
+    /// Per value: the frame slot a phi shares with the phis it is moved to and from (`pick_phi_slots`) and with the values
+    /// made for it (`pick_source_slots`), or `u32::MAX`; empty where the target does not share.
     pub phi_slot: PgVec<'s, u32>,
     /// `icmp eq/ne a, sext(trunc(a))` producing a value: the width the
     /// compare sign-extends `a` from (`cmp x, w, sxtw`); the conversions
@@ -911,6 +911,7 @@ impl<'s> FnView<'s> {
         view.pick_phi_reuse(func);
         if rules.share_phi_slots() {
             view.pick_phi_slots(func);
+            view.pick_source_slots(func);
         }
         marks[19] = pass_end();
         for i in 0..19 {
@@ -1296,6 +1297,86 @@ impl<'s> FnView<'s> {
             }
         }
         self.phi_slot = slot;
+    }
+
+    /// Which values take the slot of the phi they are made for (`phi_slot`): with a slot of its own, a value evicted before
+    /// the edge costs a store, a load and a second store. Joined is a result read only in its block `X`, passed on `X`'s one
+    /// edge to a phi `p`: it is written at any time from its definition to the edge, so nothing that lies in `p`'s slot may
+    /// be read in that time, by an instruction or by another phi of the edge. What lives past the edge does not lie there:
+    /// `p` is written on it.
+    fn pick_source_slots(&mut self, func: &Function) {
+        const NONE: u32 = u32::MAX;
+        let m = self.mcx;
+        let (uses, def_inst) = (self.uses_snapshot(), self.defs_snapshot(true));
+        let nv = self.num_values as usize;
+        let mut slot = core::mem::replace(&mut self.phi_slot, PgVec::new_in(m));
+        slot.resize_in(self.phis.len(), NONE);
+        let mut slots = nv as u32;
+        let size = |v: u32| match func.values[v as usize] {
+            Type::F32 => 4u32,
+            t if t.is_vector() => 16,
+            _ => 8,
+        };
+        let rep = |v: u32| self.rename.get(v as usize).copied().unwrap_or(v);
+        // per value: its reads in the block at hand, and the last instruction there that reads what lies in the slot
+        let mut reads = filled_in(m, 0u32, nv);
+        let mut last: PgVec<(u32, u32)> = PgVec::new_in(m);
+        let mut cands: PgVec<(u32, u32, u32)> = PgVec::new_in(m);
+        for b in 0..self.blocks.len() {
+            let block = &self.blocks[b];
+            let [to] = block.succs[..] else { continue };
+            let passed = |p: &Value| {
+                let phi = self.phis[p.index()].as_ref()?;
+                let mut on = phi.incoming.iter().filter(|x| x.0 == b as u32);
+                Some((rep(p.0), rep(on.next()?.1.0))).filter(|_| on.next().is_none())
+            };
+            cands.clear();
+            for (p, v) in self.blocks[to as usize].phis.iter().filter_map(passed) {
+                let made = def_inst.get(v as usize).is_some_and(|d| (block.inst_begin..block.inst_end).contains(d));
+                if made && self.phis[v as usize].is_none() && self.const_of[v as usize].is_none() && size(v) == size(p) {
+                    cands.push_in((p, v, def_inst[v as usize]));
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            for &(p, _, _) in &cands {
+                if slot[p as usize] == NONE {
+                    slot[p as usize] = slots;
+                    slots += 1;
+                }
+            }
+            last.resize_in(slots as usize, (NONE, 0));
+            for i in (block.inst_begin..block.inst_end).filter(|&i| !self.fused[i as usize]) {
+                for v in self.inst_operands(i).iter().map(|&v| rep(v) as usize).filter(|&v| v < nv) {
+                    reads[v] += 1;
+                    if slot[v] != NONE {
+                        last[slot[v] as usize] = (b as u32, i);
+                    }
+                }
+            }
+            for (_, v) in self.blocks[to as usize].phis.iter().filter_map(passed).filter(|x| (x.1 as usize) < nv) {
+                reads[v as usize] += 1;
+            }
+            for k in 0..cands.len() {
+                let (p, v, d) = cands[k];
+                let s = slot[p as usize];
+                let at_edge = || self.blocks[to as usize].phis.iter().filter_map(passed).any(|(_, x)| x != v && slot.get(x as usize) == Some(&s));
+                if reads[v as usize] == uses[v as usize] && slot[v as usize] == NONE && (last[s as usize].0 != b as u32 || last[s as usize].1 <= d) && !at_edge() {
+                    slot[v as usize] = s;
+                }
+            }
+            for i in block.inst_begin..block.inst_end {
+                for v in self.inst_operands(i).iter().map(|&v| rep(v) as usize).filter(|&v| v < nv) {
+                    reads[v] = 0;
+                }
+            }
+            for (_, v) in self.blocks[to as usize].phis.iter().filter_map(passed).filter(|x| (x.1 as usize) < nv) {
+                reads[v as usize] = 0;
+            }
+        }
+        self.phi_slot = slot;
+        (self.uses, self.def_inst) = (uses, def_inst);
     }
 
     /// Phi forwarding: a block `J` whose terminator is an unconditional

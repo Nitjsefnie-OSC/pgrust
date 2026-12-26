@@ -60,6 +60,9 @@ pub const STORE_WINDOW_ROWS_MAX: u32 = 256;
 /// PostgreSQL's, not measured: nodeIncrementalSort.c DEFAULT_MIN_GROUP_SIZE, the rows an unbounded Incremental Sort loads
 /// before it looks for its batch's prefix group close. It moves no answer (a batch past the room takes the fallback).
 pub const INC_CURSOR_BATCH_FIRST: i64 = 32;
+/// The most rows a streamed Incremental Sort's window reader asks its producer for (`Pull::Window`): it reads every row, so
+/// a batch past what the caches hold gains nothing and keeps memory the stream is there to spare.
+pub const INC_WINDOW_BATCH_MAX: i64 = 4096;
 /// decompose ops/append.rs copies(): the arms from which a top with no presorted key streams into its union rather than keep
 /// the Materialize form (no R-KEEP regression of the small union tops). MEASURED: the two forms' costs
 /// per execution, box 32 (c8g, quiet):

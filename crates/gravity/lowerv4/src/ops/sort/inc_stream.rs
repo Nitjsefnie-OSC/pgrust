@@ -36,12 +36,20 @@
 //! DEFAULT_MIN_GROUP_SIZE rows, then to the prefix group's close), each batch twice the last up to half the run's room;
 //! its producer stops at the row that opens the next group, taken off the run, so once the reader handed on every closed
 //! row it empties the run (`RunEmit::recycle`) before it pulls again: a cursor read whole never fills the run unless one
-//! batch does, and then falls back as above. A helper file (no rows). Owner lockrows.
+//! batch does, and then falls back as above.
+//!
+//! The third form (`Pull::Window`): a window over another window whose sort differs behind the PARTITION BY (`row_number()`
+//! by a column up and down). The producer reads a full sort's run, its ops filters, projections and running windows; the
+//! reader's first other op is a running window. Read as a breaker, the second sort held every row beside the first one's
+//! run, which its producer still reads; streamed as a cursor's is, it holds a batch of partitions, as PostgreSQL's does.
+//! The reader takes every row, so its batches stop growing at `BATCH_MAX`. A row that opens a group is delivered to the
+//! producer's window again after the stop, which computes it from the words it kept (ops/window/running.rs).
+//! A helper file (no rows). Owner lockrows.
 use gravity_decompose::ops::shared::sort::SortForm;
 use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
-use gravity_program::cost::INC_CURSOR_BATCH_FIRST as CURSOR_BATCH;
+use gravity_program::cost::{INC_CURSOR_BATCH_FIRST as CURSOR_BATCH, INC_WINDOW_BATCH_MAX as BATCH_MAX};
 use gravity_program::protos::{Proto, ProtoKind};
 use gravity_program::{Parallel, Pipeline, Reason as Why};
 use mcx::{Mcx, PgBox};
@@ -89,16 +97,18 @@ pub(crate) fn words(px: &mut Px<'_, '_>, k: usize, pull: Pull) -> Words {
     let mut word = |i: u8| px.frame_word(WordKey::Open { face: Face::Runs, k, j: u64::MAX, i }) as i32 * 8;
     let (closed, done, spill) = (word(runs_word::INC_CLOSED), word(runs_word::INC_DONE), word(runs_word::INC_SPILL));
     let (budget, base, handed) = (word(runs_word::INC_WANT), word(runs_word::INC_BASE), word(runs_word::INC_HANDED));
-    let cursor = pull == Pull::Cursor;
+    let cursor = !matches!(pull, Pull::Lock(_));
     let (start, batch) = if cursor { (word(runs_word::INC_START), word(runs_word::INC_ASKED)) } else { (0, 0) };
     Words { closed, done, spill, budget, base, handed, cursor, start, batch }
 }
 
-/// How the reader pulls (`form`): a lock's LIMIT count + offset, every pull's budget; or a cursor's batches.
+/// How the reader pulls (`form`): a lock's LIMIT count + offset, every pull's budget; or a cursor's batches; or a window's,
+/// a cursor's up to `BATCH_MAX`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pull {
     Lock(i64),
     Cursor,
+    Window,
 }
 
 /// Producer `k` streams into its one reader: `(r, pull)`, the reader and how it pulls (see the file's head; the shape's
@@ -108,10 +118,14 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
     let ps = gx.pipelines();
     let p = &ps[k];
     let (Op::Sort(sd), before) = p.ops.split_last()? else { return None };
-    if !matches!(sd.form, SortForm::Runs) || sd.presorted == 0 || !before.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))) {
+    // the producer of a window's stream reads a full sort's run
+    let run = matches!(p.source, Source::Breaker { slot } if gx.life_of(k, slot).is_some_and(|l| {
+        matches!(ps.get(l.0 as usize).and_then(|x| x.ops.last()), Some(Op::Sort(s)) if s.presorted == 0 && matches!(s.form, SortForm::Runs))
+    }));
+    if !matches!(sd.form, SortForm::Runs) || sd.presorted == 0 || !before.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_)) || run && matches!(o, Op::Running(_))) {
         return None;
     }
-    if !matches!(p.source, Source::Index { .. } | Source::Range { .. }) || p.desc.finish || p.desc.is_eligible() {
+    if !(run || matches!(p.source, Source::Index { .. } | Source::Range { .. })) || p.desc.finish || p.desc.is_eligible() {
         return None;
     }
     if !crate::effects::ops_raise_free(gx, before) || crate::effects::visible::calls_visible(gx, k).is_some() {
@@ -133,6 +147,10 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
         return None;
     }
     let pull = match lock_bound(px, r) {
+        _ if run => match window_reader(gx, r) {
+            true => Pull::Window,
+            false => return None,
+        },
         Some(n) => Pull::Lock(n),
         None if cursor_reader(px, r) => Pull::Cursor,
         None => return None,
@@ -140,10 +158,28 @@ pub(crate) fn form(px: &Px<'_, '_>, k: usize) -> Option<(usize, Pull)> {
     let rerun = |x: usize| gx.graph.reruns.iter().any(|s| s.pipelines.contains(&(x as u16)));
     let init = |x: usize| gx.graph.init_plans.iter().any(|i| i.pipeline as usize == x);
     let cte = gx.cte_write(r); // `r` is a CTE's plan (its InitPlan's link is the CTE's)
-    if rerun(k) || rerun(r) || init(k) || (init(r) && !cte) || (!cte && gx.end_kind(r) != EndKind::Sink) {
+    if rerun(k) || rerun(r) || init(k) || (init(r) && !cte) {
+        return None;
+    }
+    // a window's reader has no lock whose recheck reruns it; its end takes its rows whatever it is
+    if pull != Pull::Window && !cte && gx.end_kind(r) != EndKind::Sink {
         return None;
     }
     Some((r, pull))
+}
+
+/// Reader `r` of a window's stream: a running window over the run as it comes, then filters, projections and windows of the
+/// kind up to its end, which may be a sort; on one thread, for a statement read to its end.
+fn window_reader(gx: &crate::graph::Gx<'_, '_>, r: usize) -> bool {
+    let p = &gx.pipelines()[r];
+    let ops = match p.ops.split_last() {
+        Some((Op::Sort(_), ops)) => ops,
+        _ => &p.ops[..],
+    };
+    !gx.graph.partial
+        && !p.desc.is_eligible()
+        && matches!(ops.iter().find(|o| !matches!(o, Op::Filter(_) | Op::Project(_))), Some(Op::Running(_)))
+        && ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Running(_)))
 }
 
 /// C1 part 2: reader `r` is the statement's root pipeline under a partial reader (decompose `PipelineGraph::partial`, a
@@ -291,7 +327,7 @@ impl<'g> StreamEmit<'g> {
     fn full(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
         match self.pull {
             Pull::Lock(n) => b.iconst(Type::I64, n),
-            Pull::Cursor => {
+            Pull::Cursor | Pull::Window => {
                 let (last, first) = (env.load_word(b, self.w.batch), b.iconst(Type::I64, CURSOR_BATCH));
                 let short = b.icmp(IntCond::Slt, last, first);
                 b.select(short, first, last)
@@ -326,6 +362,10 @@ impl<'g> StreamEmit<'g> {
         let (last, first) = (env.load_word(b, self.w.batch), b.iconst(Type::I64, CURSOR_BATCH));
         let twice = b.int_bin(IntBinOp::Add, last, last);
         let half = b.int_bin(IntBinOp::Ushr, room, env.one);
+        let half = match self.pull {
+            Pull::Window => { let most = b.iconst(Type::I64, BATCH_MAX); let past = b.icmp(IntCond::Sgt, half, most); b.select(past, most, half) }
+            _ => half,
+        };
         let cap = { let big = b.icmp(IntCond::Sgt, half, first); b.select(big, half, first) };
         let grown = { let under = b.icmp(IntCond::Slt, twice, cap); b.select(under, twice, cap) };
         let fresh = b.icmp(IntCond::Slt, last, first);
@@ -397,7 +437,7 @@ impl<'g> SourceMech for StreamEmit<'g> {
                 let short = b.icmp(IntCond::Slt, left, env.one);
                 b.select(short, env.one, left)
             }
-            Pull::Cursor => self.full(b, env),
+            Pull::Cursor | Pull::Window => self.full(b, env),
         };
         let mem = b.iconst(Type::I64, gravity_kernels::host_abi::SORT_MODE_MEM);
         for word in [self.w.spill, self.w.closed, w_cursor, w_total] {
@@ -434,7 +474,7 @@ impl<'g> SourceMech for StreamEmit<'g> {
                 let full = b.iconst(Type::I64, n);
                 b.cond_br(ended, (l_eof, &[env.zero]), (l_pull, &[full]));
             }
-            Pull::Cursor => {
+            Pull::Cursor | Pull::Window => {
                 let l_cursor = b.create_block(&[]);
                 b.cond_br(ended, (l_eof, &[env.zero]), (l_cursor, &[]));
                 self.cursor_pull(b, env, l_cursor, l_pull, l_eof);

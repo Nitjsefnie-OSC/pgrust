@@ -1095,13 +1095,13 @@ fn perform_base_backup<'mcx>(
                 let want = sink.buffer_length().min((wal_segsz as i64 - len) as usize);
                 let cnt = {
                     let buf = sink.buffer_slice_mut(want);
-                    basebackup_read_file(fd, buf, len, &pathbuf, true)?
+                    basebackup_read_file(fd, buf, len, &pathbuf)?
                 };
                 if cnt == 0 {
                     break;
                 }
                 transam_xlog::CheckXLogRemoved(segno, tli)?;
-                bbsink_archive_contents(sink, state, cnt as usize)?;
+                bbsink_archive_contents(sink, state, cnt)?;
                 len += cnt as i64;
                 if len == wal_segsz as i64 {
                     break;
@@ -1692,8 +1692,8 @@ fn sendDir_spc(
 // buffer, verifying page checksums (with the one-shot torn-write retry) when
 // requested. `blkno` is the *absolute* block number of the first block in
 // the read (caller adds segno * RELSEG_SIZE). Returns the byte count read;
-// on a mid-verify concurrent truncation the count is clamped to the blocks
-// already processed.
+// on a mid-verify concurrent truncation the count is clamped to what was
+// still there. A block read in part, at the end of the file, is not verified.
 #[allow(clippy::too_many_arguments)]
 fn read_file_data_into_buffer(
     sink: &mut Bbsink<'_>,
@@ -1705,26 +1705,28 @@ fn read_file_data_into_buffer(
     blkno: u32,
     verify_checksum: bool,
     checksum_failures: &mut i32,
-) -> PgResult<isize> {
+) -> PgResult<usize> {
     const BLCKSZ: usize = types_core::BLCKSZ;
 
-    // Try to read some more data.
-    let want = sink.buffer_length().min(length);
+    // Checksums can only be verified on whole blocks, so read those.
+    let mut want = sink.buffer_length().min(length);
+    if verify_checksum && want > BLCKSZ {
+        want -= want % BLCKSZ;
+    }
     let mut cnt = {
         let buf = sink.buffer_slice_mut(want);
-        basebackup_read_file(fd, buf, offset, readfilename, true)?
+        basebackup_read_file(fd, buf, offset, readfilename)?
     };
 
-    // Can't verify checksums if read length is not a multiple of BLCKSZ.
-    if !verify_checksum || cnt <= 0 || (cnt as usize % BLCKSZ) != 0 {
+    if !verify_checksum {
         return Ok(cnt);
     }
 
-    // Verify checksum for each block.
-    let nblocks = cnt as usize / BLCKSZ;
+    // Verify checksum for each whole block.
+    let nblocks = cnt / BLCKSZ;
     for i in 0..nblocks {
         let expected = {
-            let buf = sink.buffer_slice(cnt as usize);
+            let buf = sink.buffer_slice(cnt);
             verify_page_checksum(
                 &buf[i * BLCKSZ..(i + 1) * BLCKSZ],
                 state.startptr,
@@ -1734,25 +1736,23 @@ fn read_file_data_into_buffer(
         let Some(_) = expected else { continue };
 
         // Retry the block once: a torn concurrent write may finish
-        // and update the page LSN so we then skip it. A short re-read
-        // (other than EOF) is an error here (partial_read_ok = false).
+        // and update the page LSN so we then skip it.
         let reread_cnt = {
-            let buf = sink.buffer_slice_mut(cnt as usize);
+            let buf = sink.buffer_slice_mut(cnt);
             basebackup_read_file(
                 fd,
                 &mut buf[i * BLCKSZ..(i + 1) * BLCKSZ],
                 offset + (i * BLCKSZ) as i64,
                 readfilename,
-                false,
             )?
         };
-        if reread_cnt == 0 {
-            // Concurrent truncation: keep only the processed blocks.
-            cnt = (BLCKSZ * i) as isize;
+        if reread_cnt != BLCKSZ {
+            // Concurrent truncation: keep the processed blocks and what is left of this one.
+            cnt = BLCKSZ * i + reread_cnt;
             break;
         }
         let (expected, actual) = {
-            let buf = sink.buffer_slice(cnt as usize);
+            let buf = sink.buffer_slice(cnt);
             let page = &buf[i * BLCKSZ..(i + 1) * BLCKSZ];
             (
                 verify_page_checksum(page, state.startptr, blkno + i as u32),
@@ -1788,39 +1788,34 @@ const WAIT_EVENT_BASEBACKUP_READ: u32 = 0x0A00_0000 + 3;
 
 /// basebackup_read_file (basebackup.c:2113): read `buf.len()` bytes at
 /// `offset`, setting WAIT_EVENT_BASEBACKUP_READ around the pread and
-/// reporting any error. If `partial_read_ok` is false, a read that returns
-/// fewer bytes than requested is an error too. Returns the byte count.
-fn basebackup_read_file(
-    fd: i32,
-    buf: &mut [u8],
-    offset: i64,
-    filename: &str,
-    partial_read_ok: bool,
-) -> PgResult<isize> {
-    let nbytes = buf.len();
+/// reporting any error. A short read goes on: fewer bytes come back only at
+/// the end of the file, which callers take for a concurrent truncation.
+fn basebackup_read_file(fd: i32, buf: &mut [u8], offset: i64, filename: &str) -> PgResult<usize> {
+    let mut transferred = 0;
+    while transferred < buf.len() {
+        waitevent_seams::pgstat_report_wait_start::call(WAIT_EVENT_BASEBACKUP_READ);
+        let rc = fd::pg_pread(fd, &mut buf[transferred..], offset + transferred as i64);
+        let errnum = fd::get_errno();
+        waitevent_seams::pgstat_report_wait_end::call();
 
-    waitevent_seams::pgstat_report_wait_start::call(WAIT_EVENT_BASEBACKUP_READ);
-    let rc = fd::pg_pread(fd, buf, offset);
-    let errnum = fd::get_errno();
-    waitevent_seams::pgstat_report_wait_end::call();
-
-    if rc < 0 {
-        ereport(ERROR)
-            .errcode(elog::errno::sqlstate_for_file_access(errnum))
-            .errmsg(format!(
-                "could not read file \"{filename}\": {}",
-                elog::errno::strerror(errnum)
-            ))
-            .finish(loc("basebackup_read_file"))?;
+        if rc < 0 {
+            if errnum == libc::EINTR {
+                continue;
+            }
+            ereport(ERROR)
+                .errcode(elog::errno::sqlstate_for_file_access(errnum))
+                .errmsg(format!(
+                    "could not read file \"{filename}\": {}",
+                    elog::errno::strerror(errnum)
+                ))
+                .finish(loc("basebackup_read_file"))?;
+        }
+        if rc == 0 {
+            break;
+        }
+        transferred += rc as usize;
     }
-    if !partial_read_ok && rc > 0 && rc as usize != nbytes {
-        ereport(ERROR)
-            .errcode(elog::errno::sqlstate_for_file_access(errnum))
-            .errmsg(format!("could not read file \"{filename}\": read {rc} of {nbytes}"))
-            .finish(loc("basebackup_read_file"))?;
-    }
-
-    Ok(rc)
+    Ok(transferred)
 }
 
 // push_to_sink (basebackup.c:1900): copy data into the sink buffer at
@@ -2020,14 +2015,14 @@ fn sendFile(
                 // It should be fine to treat this just as if the entire
                 // block had been truncated away - i.e. fill this and all
                 // later blocks with zeroes. WAL replay will fix things up.
-                if (cnt as usize) < BLCKSZ {
+                if cnt < BLCKSZ {
                     break;
                 }
             }
         }
 
         // Block-level checksums can't be verified on a partial read.
-        if verify_checksum && cnt > 0 && (cnt as usize % BLCKSZ) != 0 {
+        if verify_checksum && cnt % BLCKSZ != 0 {
             let _ = ereport(WARNING)
                 .errmsg(format!(
                     "could not verify checksum in file \"{readfilename_display}\", block {blkno}: read buffer size {cnt} and page size {BLCKSZ} differ"
@@ -2044,7 +2039,7 @@ fn sendFile(
         }
 
         // Update block number and # of bytes done for next loop iteration.
-        blkno += (cnt as usize / BLCKSZ) as u32;
+        blkno += (cnt / BLCKSZ) as u32;
         bytes_done += cnt as i64;
 
         // Make sure incremental files with block data are properly aligned
@@ -2056,9 +2051,9 @@ fn sendFile(
 
         // Archive the data we just read; also feed it to the checksum
         // machinery.
-        let chunk = ::mcx::std_vec_from_slice("basebackup", &sink.buffer_slice(cnt as usize))?;
+        let chunk = ::mcx::std_vec_from_slice("basebackup", &sink.buffer_slice(cnt))?;
         checksum_update(&mut ctx, &chunk)?;
-        bbsink_archive_contents(sink, state, cnt as usize)?;
+        bbsink_archive_contents(sink, state, cnt)?;
     }
 
     // Pad with zeros if truncated during send.
@@ -2915,7 +2910,7 @@ mod remediation_b086_tests {
         )
         .unwrap();
         fd::CloseTransientFile(fd);
-        assert_eq!(n as usize, types_core::BLCKSZ);
+        assert_eq!(n, types_core::BLCKSZ);
         // wait_event_names.txt WaitEventIO: BASEBACKUP_READ is index 3.
         const WAIT_EVENT_BASEBACKUP_READ: u32 = 0x0A00_0000 + 3;
         let events = WAIT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3027,23 +3022,17 @@ mod remediation_b086_tests {
         assert_eq!(rec.borrow().len() as i64, estimate);
     }
 
-    // basebackup.c:2126: a short read is an error unless partial_read_ok.
+    // PostgreSQL 61e93c08: fewer bytes than asked for mean the end of the file, never an error.
     #[test]
-    fn short_read_is_an_error_unless_partial_read_ok() {
+    fn a_read_is_short_only_at_the_end_of_the_file() {
         let _g = setup();
         let dir = TempDir::new("shortread");
         let file = format!("{}/f", dir.path());
         std::fs::write(&file, vec![9u8; 100]).unwrap();
         let fd = fd::OpenTransientFile(&file, libc::O_RDONLY).unwrap();
         let mut buf = vec![0u8; types_core::BLCKSZ];
-        assert_eq!(basebackup_read_file(fd, &mut buf, 0, &file, true).unwrap(), 100);
-        let err = basebackup_read_file(fd, &mut buf, 0, &file, false).unwrap_err();
-        assert_eq!(
-            err.message(),
-            format!("could not read file \"{file}\": read 100 of {}", types_core::BLCKSZ)
-        );
-        // EOF is never an error, even when a full read was requested.
-        assert_eq!(basebackup_read_file(fd, &mut buf, 100, &file, false).unwrap(), 0);
+        assert_eq!(basebackup_read_file(fd, &mut buf, 0, &file).unwrap(), 100);
+        assert_eq!(basebackup_read_file(fd, &mut buf, 100, &file).unwrap(), 0);
         fd::CloseTransientFile(fd);
     }
 

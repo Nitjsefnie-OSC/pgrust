@@ -54,6 +54,27 @@ fn alloc_is_aligned_and_zeroed() {
     unsafe { assert!(std::slice::from_raw_parts(q, 4096).iter().all(|&b| b == 0)) };
 }
 
+/// A structure sized for the most backends, a few of its entries touched, stays off huge pages.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_structure_lies_on_base_pages() {
+    if !std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
+        return;
+    }
+    let p = ShmemAlloc(8 << 20).unwrap() as usize;
+    let mut inside = false;
+    for l in std::fs::read_to_string("/proc/self/smaps").unwrap().lines() {
+        let ends = l.split_once(' ').and_then(|(r, _)| r.split_once('-'));
+        if let Some((Ok(lo), Ok(hi))) = ends.map(|(a, b)| (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))) {
+            inside = lo <= p && p < hi;
+        } else if let Some(f) = l.strip_prefix("VmFlags:").filter(|_| inside) {
+            assert!(f.split_whitespace().any(|f| f == "nh"), "{f}");
+            return;
+        }
+    }
+    panic!("no mapping holds {p:#x}");
+}
+
 #[test]
 fn alloc_overflow_is_oom() {
     let err = ShmemAlloc(usize::MAX - 7).unwrap_err();

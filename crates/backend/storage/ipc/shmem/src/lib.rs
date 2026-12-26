@@ -152,7 +152,16 @@ fn zeroed(layout: Layout) -> *mut u8 {
                 0,
             )
         };
-        return if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p.cast() };
+        if p == libc::MAP_FAILED {
+            return std::ptr::null_mut();
+        }
+        // a few touched entries would hold 2 MiB each on a THP=always host
+        #[cfg(target_os = "linux")]
+        // SAFETY: advice only, over the mapping just made.
+        unsafe {
+            libc::madvise(p, layout.size(), libc::MADV_NOHUGEPAGE)
+        };
+        return p.cast();
     }
     // SAFETY: the caller's layout has non-zero size.
     unsafe { std::alloc::alloc_zeroed(layout) }

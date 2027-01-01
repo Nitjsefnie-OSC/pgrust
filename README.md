@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **This project moved to [Nitjsefnie/pgrust](https://github.com/Nitjsefnie/pgrust); its image is
+> [`ghcr.io/nitjsefnie/pgrust`](https://github.com/Nitjsefnie/pgrust/pkgs/container/pgrust).**
+> The numbered versions of `ghcr.io/nitjsefnie-osc/pgrust` get no fixes and have known holes that are fixed in the
+> current releases. `latest` under the old name follows the current release. Please pull the new name.
+
 <h1 align="center">pgrust</h1>
 
 <p align="center">

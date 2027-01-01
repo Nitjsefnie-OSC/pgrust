@@ -1,0 +1,25 @@
+# The project moved to Nitjsefnie/pgrust. Whoever still pulls this repository's image by `latest` gets the current release:
+# each release runs this once, and the repository is archived again after it.
+name: copy the current image
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at the current release
+        # not as an index: the digest stays the one the release has
+        run: docker buildx imagetools create --prefer-index=false --tag ghcr.io/nitjsefnie-osc/pgrust:latest ghcr.io/nitjsefnie/pgrust:latest
